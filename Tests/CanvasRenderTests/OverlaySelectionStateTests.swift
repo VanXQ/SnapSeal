@@ -1,5 +1,7 @@
-import CoreGraphics
+import AppKit
+import CanvasModel
 import CaptureCore
+import CoreGraphics
 import Testing
 @testable import CanvasRender
 
@@ -260,4 +262,195 @@ import Testing
     let coordinator = CaptureSessionCoordinator()
     #expect(coordinator.autoCopyOnSelection == true)
     #expect(coordinator.isCapturing == false)
+}
+
+@Test func shouldAutoCopyOnReleaseHonorsCommandOverrideAndPhase() {
+    // Auto-copy ON + normal release after creating selection -> true
+    #expect(
+        CaptureOverlayView.shouldAutoCopyOnRelease(
+            autoCopyOnSelection: true,
+            wasCreatingSelection: true,
+            phaseAfterUp: .selected,
+            modifierFlags: []
+        ) == true
+    )
+
+    // Auto-copy ON + holding Command on release -> false (enters vector edit mode)
+    #expect(
+        CaptureOverlayView.shouldAutoCopyOnRelease(
+            autoCopyOnSelection: true,
+            wasCreatingSelection: true,
+            phaseAfterUp: .selected,
+            modifierFlags: [.command]
+        ) == false
+    )
+    #expect(
+        CaptureOverlayView.shouldAutoCopyOnRelease(
+            autoCopyOnSelection: true,
+            wasCreatingSelection: true,
+            phaseAfterUp: .selected,
+            modifierFlags: [.command, .shift]
+        ) == false
+    )
+
+    // Auto-copy OFF + normal release -> false
+    #expect(
+        CaptureOverlayView.shouldAutoCopyOnRelease(
+            autoCopyOnSelection: false,
+            wasCreatingSelection: true,
+            phaseAfterUp: .selected,
+            modifierFlags: []
+        ) == false
+    )
+
+    // Hovering / cancelled drag -> false
+    #expect(
+        CaptureOverlayView.shouldAutoCopyOnRelease(
+            autoCopyOnSelection: true,
+            wasCreatingSelection: true,
+            phaseAfterUp: .hovering,
+            modifierFlags: []
+        ) == false
+    )
+
+    // Moving or resizing existing selection (wasCreatingSelection == false) -> false
+    #expect(
+        CaptureOverlayView.shouldAutoCopyOnRelease(
+            autoCopyOnSelection: true,
+            wasCreatingSelection: false,
+            phaseAfterUp: .selected,
+            modifierFlags: []
+        ) == false
+    )
+}
+
+@MainActor
+private final class RecordingOverlayDelegate: CaptureOverlayViewDelegate {
+    var copiedBackings: [ImageBackingStore] = []
+    var savedBackings: [ImageBackingStore] = []
+    var pinnedResults: [(ImageBackingStore, CanvasDocument, CGRect)] = []
+    var cancelCount = 0
+
+    func overlayViewDidRequestHoverActivation(_ view: CaptureOverlayView) {}
+    func overlayViewDidRequestPointerActivation(_ view: CaptureOverlayView) {}
+    func overlayView(_ view: CaptureOverlayView, didCompleteCopy backing: ImageBackingStore) {
+        copiedBackings.append(backing)
+    }
+    func overlayView(_ view: CaptureOverlayView, didCompleteSave backing: ImageBackingStore) {
+        savedBackings.append(backing)
+    }
+    func overlayView(
+        _ view: CaptureOverlayView,
+        didCompletePin backing: ImageBackingStore,
+        document: CanvasDocument,
+        globalFrame: CGRect
+    ) {
+        pinnedResults.append((backing, document, globalFrame))
+    }
+    func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String) {}
+    func overlayViewDidCancel(_ view: CaptureOverlayView) {
+        cancelCount += 1
+    }
+}
+
+private func makeSolidDisplayBacking(width: Int, height: Int, scaleFactor: CGFloat = 2.0) -> ImageBackingStore {
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    for i in stride(from: 0, to: bytes.count, by: 4) {
+        bytes[i] = 0xE8
+        bytes[i + 1] = 0xEC
+        bytes[i + 2] = 0xF2
+        bytes[i + 3] = 0xFF
+    }
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    let image = bytes.withUnsafeMutableBytes { buffer -> CGImage in
+        let context = CGContext(
+            data: buffer.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        return context.makeImage()!
+    }
+    return ImageBackingStore(cgImage: image, scaleFactor: scaleFactor)
+}
+
+private func makeMouseEvent(type: NSEvent.EventType, location: CGPoint) throws -> NSEvent {
+    try #require(
+        NSEvent.mouseEvent(
+            with: type,
+            location: location,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: type == .leftMouseUp ? 0 : 1
+        )
+    )
+}
+
+@MainActor
+@Test func captureOverlayHandsOffUnflattenedCanvasDocumentOnPinAndCompositesOnCopy() throws {
+    let geometry = DisplayGeometry(
+        displayID: 1,
+        appKitFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
+        scaleFactor: 2.0,
+        primaryDisplayHeight: 300
+    )
+    let frameData = CapturedDisplayFrame(
+        geometry: geometry,
+        backingStore: makeSolidDisplayBacking(width: 800, height: 600, scaleFactor: 2.0)
+    )
+    let overlay = CaptureOverlayView(
+        frameData: frameData,
+        snapEngine: WindowSnapEngine(windows: [], excludedWindowIDs: []),
+        accessibilityEnabled: false,
+        autoCopyOnSelection: false
+    )
+    let delegate = RecordingOverlayDelegate()
+    overlay.delegate = delegate
+
+    let selectionRect = CGRect(x: 50, y: 40, width: 120, height: 80)
+    overlay.enterAnnotationEditing(for: selectionRect)
+
+    let canvas = try #require(overlay.annotationCanvasView)
+    #expect(canvas.mode == .captureSelection)
+    #expect(canvas.frame == selectionRect)
+
+    // Draw a rectangle directly in the embedded AnnotationCanvasView
+    canvas.selectTool(.rectangle)
+    canvas.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, location: CGPoint(x: 60, y: 50)))
+    canvas.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, location: CGPoint(x: 140, y: 100)))
+    canvas.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, location: CGPoint(x: 140, y: 100)))
+    #expect(canvas.document.items.count == 1)
+
+    // Hotkey ⌥V path: currentCroppedSelectionWithDocument preserves unflattened vector items + clean base backing
+    let (hotkeyBacking, hotkeyDocument, hotkeyGlobalFrame) = try #require(
+        overlay.currentCroppedSelectionWithDocument()
+    )
+    #expect(hotkeyDocument.items.count == 1)
+    #expect(hotkeyDocument == canvas.document)
+    #expect(hotkeyBacking.cgImage === canvas.backingStore.cgImage)
+    #expect(hotkeyGlobalFrame == selectionRect)
+
+    // Toolbar / T-key Pin path: delivers unflattened CanvasDocument + base backing to delegate
+    overlay.toolbarDidRequestPin()
+    #expect(delegate.pinnedResults.count == 1)
+    #expect(delegate.pinnedResults[0].1 == canvas.document)
+    #expect(delegate.pinnedResults[0].0.cgImage === canvas.backingStore.cgImage)
+    #expect(delegate.pinnedResults[0].2 == selectionRect)
+
+    // Toolbar Copy path: composites vector annotations into exported backing store
+    overlay.toolbarDidRequestCopy()
+    #expect(delegate.copiedBackings.count == 1)
+    #expect(delegate.copiedBackings[0].cgImage !== canvas.backingStore.cgImage)
+    #expect(delegate.copiedBackings[0].pixelSize == canvas.backingStore.pixelSize)
+
+    // Teardown cleanly detaches annotation canvas
+    overlay.teardown()
+    #expect(overlay.annotationCanvasView == nil)
 }

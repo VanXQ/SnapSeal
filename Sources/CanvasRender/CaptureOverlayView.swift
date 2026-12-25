@@ -11,7 +11,12 @@ protocol CaptureOverlayViewDelegate: AnyObject {
     func overlayViewDidRequestPointerActivation(_ view: CaptureOverlayView)
     func overlayView(_ view: CaptureOverlayView, didCompleteCopy backing: ImageBackingStore)
     func overlayView(_ view: CaptureOverlayView, didCompleteSave backing: ImageBackingStore)
-    func overlayView(_ view: CaptureOverlayView, didCompletePin backing: ImageBackingStore, globalFrame: CGRect)
+    func overlayView(
+        _ view: CaptureOverlayView,
+        didCompletePin backing: ImageBackingStore,
+        document: CanvasDocument,
+        globalFrame: CGRect
+    )
     func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String)
     func overlayViewDidCancel(_ view: CaptureOverlayView)
 }
@@ -20,7 +25,7 @@ protocol CaptureOverlayViewDelegate: AnyObject {
 /// and renders dim mask, selection border, handles, dimension badge, and pixel loupe as lightweight
 /// vector/tile layers so mouse movement never allocates or repaints a full-screen 5K backing store.
 @MainActor
-final class CaptureOverlayView: NSView {
+final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingToolbarPanelDelegate {
     private static let relevantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
     private static let handleSize: CGFloat = 7
 
@@ -31,8 +36,27 @@ final class CaptureOverlayView: NSView {
     private(set) var state: OverlaySelectionState
     private(set) var currentSampledColor: SampledPixelColor?
     private(set) var isActiveOverlay: Bool = false
+    private(set) var annotationCanvasView: AnnotationCanvasView?
+    private var toolbarPanel: FloatingToolbarPanel?
     private var trackingAreaRef: NSTrackingArea?
     weak var delegate: (any CaptureOverlayViewDelegate)?
+
+    var auxiliaryWindowID: CGWindowID? {
+        guard let num = toolbarPanel?.windowNumber, num > 0 else { return nil }
+        return CGWindowID(num)
+    }
+
+    internal nonisolated static func shouldAutoCopyOnRelease(
+        autoCopyOnSelection: Bool,
+        wasCreatingSelection: Bool,
+        phaseAfterUp: SelectionPhase,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> Bool {
+        autoCopyOnSelection
+            && wasCreatingSelection
+            && phaseAfterUp == .selected
+            && !modifierFlags.contains(.command)
+    }
 
     private let backgroundLayer = CALayer()
     private let dimMaskLayer = CAShapeLayer()
@@ -112,6 +136,7 @@ final class CaptureOverlayView: NSView {
     }
 
     func teardown() {
+        exitAnnotationEditing()
         delegate = nil
         if let existing = trackingAreaRef {
             removeTrackingArea(existing)
@@ -172,6 +197,7 @@ final class CaptureOverlayView: NSView {
     }
 
     func resetToHovering() {
+        exitAnnotationEditing()
         state = OverlaySelectionState(displayBounds: bounds)
         currentSampledColor = nil
         updateVisualLayers()
@@ -189,6 +215,81 @@ final class CaptureOverlayView: NSView {
         }
         let globalRect = frameData.geometry.localAppKitRectToGlobalAppKitRect(localRect)
         return (cropped, globalRect)
+    }
+
+    func currentCroppedSelectionWithDocument() -> (ImageBackingStore, CanvasDocument, CGRect)? {
+        if let canvasView = annotationCanvasView {
+            canvasView.commitActiveTextIfNeeded()
+            let localRect = state.selectionRect ?? canvasView.frame
+            let globalRect = frameData.geometry.localAppKitRectToGlobalAppKitRect(localRect)
+            return (canvasView.backingStore, canvasView.document, globalRect)
+        }
+        guard let (backing, globalRect) = currentCroppedSelection() else {
+            return nil
+        }
+        let document = CanvasDocument(
+            baseImageSize: backing.pixelSize,
+            baseScaleFactor: backing.scaleFactor
+        )
+        return (backing, document, globalRect)
+    }
+
+    internal func enterAnnotationEditing(for selectionRect: CGRect) {
+        exitAnnotationEditing()
+        guard selectionRect.width >= 2, selectionRect.height >= 2 else {
+            updateVisualLayers()
+            return
+        }
+        let pixelRect = frameData.geometry.localAppKitRectToPixelRect(selectionRect)
+        guard let cropped = frameData.backingStore.cropped(to: pixelRect) else {
+            updateVisualLayers()
+            return
+        }
+
+        let document = CanvasDocument(
+            baseImageSize: cropped.pixelSize,
+            baseScaleFactor: cropped.scaleFactor
+        )
+        let canvasView = AnnotationCanvasView(
+            frame: selectionRect,
+            backingStore: cropped,
+            document: document,
+            mode: .captureSelection
+        )
+        canvasView.layer?.borderWidth = 1.5
+        canvasView.layer?.borderColor = NSColor.systemBlue.cgColor
+        canvasView.delegate = self
+
+        addSubview(canvasView, positioned: .below, relativeTo: dimensionBadgeView)
+        annotationCanvasView = canvasView
+
+        let app: NSApplication? = NSApp
+        if app != nil {
+            let toolbar = FloatingToolbarPanel(
+                mode: .captureSelection,
+                initialState: canvasView.toolbarState
+            )
+            toolbar.toolbarDelegate = self
+            let globalRect = frameData.geometry.localAppKitRectToGlobalAppKitRect(selectionRect)
+            toolbar.position(near: globalRect)
+            toolbar.orderFrontRegardless()
+            toolbarPanel = toolbar
+        }
+
+        window?.makeFirstResponder(canvasView)
+        updateVisualLayers()
+    }
+
+    private func exitAnnotationEditing() {
+        if let canvasView = annotationCanvasView {
+            canvasView.teardown()
+            canvasView.removeFromSuperview()
+            annotationCanvasView = nil
+        }
+        if let toolbar = toolbarPanel {
+            toolbar.dismiss()
+            toolbarPanel = nil
+        }
     }
 
     // MARK: - Layer Updates (Zero Full-Screen Repaints)
@@ -218,18 +319,22 @@ final class CaptureOverlayView: NSView {
 
             switch state.phase {
             case .selected, .movingSelection, .resizingHandle:
-                let half = Self.handleSize * 0.5
-                let handlePath = CGMutablePath()
-                for handle in SelectionHandle.allCases {
-                    let center = state.handleCenter(for: handle, in: activeRect)
-                    handlePath.addRect(CGRect(
-                        x: center.x - half,
-                        y: center.y - half,
-                        width: Self.handleSize,
-                        height: Self.handleSize
-                    ))
+                if annotationCanvasView != nil {
+                    handlesLayer.path = nil
+                } else {
+                    let half = Self.handleSize * 0.5
+                    let handlePath = CGMutablePath()
+                    for handle in SelectionHandle.allCases {
+                        let center = state.handleCenter(for: handle, in: activeRect)
+                        handlePath.addRect(CGRect(
+                            x: center.x - half,
+                            y: center.y - half,
+                            width: Self.handleSize,
+                            height: Self.handleSize
+                        ))
+                    }
+                    handlesLayer.path = handlePath
                 }
-                handlesLayer.path = handlePath
             case .hovering, .draggingFreeform:
                 handlesLayer.path = nil
             }
@@ -290,7 +395,14 @@ final class CaptureOverlayView: NSView {
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(self)
 
-        if event.clickCount == 2,
+        let wasEditingSelection = (annotationCanvasView != nil)
+        if wasEditingSelection {
+            exitAnnotationEditing()
+            state = OverlaySelectionState(displayBounds: bounds)
+        }
+
+        if !wasEditingSelection,
+           event.clickCount == 2,
            state.phase == .selected,
            let selection = state.selectionRect,
            selection.contains(point) {
@@ -298,7 +410,7 @@ final class CaptureOverlayView: NSView {
             return
         }
 
-        if state.phase == .hovering {
+        if !wasEditingSelection && state.phase == .hovering {
             refreshHover(at: point)
         }
 
@@ -320,18 +432,28 @@ final class CaptureOverlayView: NSView {
         state.endPointerUp(at: point)
         if state.phase == .hovering {
             refreshHover(at: point)
-        } else if autoCopyOnSelection && wasCreatingSelection && state.phase == .selected {
+        } else if Self.shouldAutoCopyOnRelease(
+            autoCopyOnSelection: autoCopyOnSelection,
+            wasCreatingSelection: wasCreatingSelection,
+            phaseAfterUp: state.phase,
+            modifierFlags: event.modifierFlags
+        ) {
             completeCopySelection()
         } else {
             sampleColor(at: state.cursorLocalPoint)
-            updateVisualLayers()
+            if state.phase == .selected, let selectionRect = state.selectionRect {
+                enterAnnotationEditing(for: selectionRect)
+            } else {
+                updateVisualLayers()
+            }
         }
     }
 
     // MARK: - Keyboard Events
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard isActiveOverlay,
+        guard annotationCanvasView == nil,
+              isActiveOverlay,
               window?.isKeyWindow == true,
               event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
@@ -353,10 +475,18 @@ final class CaptureOverlayView: NSView {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if annotationCanvasView?.cancelActiveTextIfNeeded() == true {
+            return
+        }
         delegate?.overlayViewDidCancel(self)
     }
 
     override func keyDown(with event: NSEvent) {
+        if annotationCanvasView != nil {
+            super.keyDown(with: event)
+            return
+        }
+
         let modifiers = event.modifierFlags.intersection(Self.relevantModifiers)
         let key = event.charactersIgnoringModifiers?.lowercased()
 
@@ -455,17 +585,109 @@ final class CaptureOverlayView: NSView {
     }
 
     private func completeCopySelection() {
+        if let canvasView = annotationCanvasView {
+            canvasView.commitActiveTextIfNeeded()
+            let composited = canvasView.compositedBackingStore()
+            delegate?.overlayView(self, didCompleteCopy: composited)
+            return
+        }
         guard let (backing, _) = currentCroppedSelection() else { return }
         delegate?.overlayView(self, didCompleteCopy: backing)
     }
 
     private func completeSaveSelection() {
+        if let canvasView = annotationCanvasView {
+            canvasView.commitActiveTextIfNeeded()
+            let composited = canvasView.compositedBackingStore()
+            delegate?.overlayView(self, didCompleteSave: composited)
+            return
+        }
         guard let (backing, _) = currentCroppedSelection() else { return }
         delegate?.overlayView(self, didCompleteSave: backing)
     }
 
     private func completePinSelection() {
-        guard let (backing, globalFrame) = currentCroppedSelection() else { return }
-        delegate?.overlayView(self, didCompletePin: backing, globalFrame: globalFrame)
+        guard let (backing, document, globalFrame) = currentCroppedSelectionWithDocument() else { return }
+        delegate?.overlayView(self, didCompletePin: backing, document: document, globalFrame: globalFrame)
+    }
+
+    // MARK: - AnnotationCanvasViewDelegate
+
+    func annotationCanvas(_ view: AnnotationCanvasView, didUpdateDocument document: CanvasDocument) {
+        // Document stays live inside AnnotationCanvasView until export or unflattened pin handoff.
+    }
+
+    func annotationCanvas(_ view: AnnotationCanvasView, didChangeToolbarState state: AnnotationToolbarState) {
+        toolbarPanel?.update(state: state)
+    }
+
+    func annotationCanvasDidRequestCopy(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        completeCopySelection()
+    }
+
+    func annotationCanvasDidRequestSave(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        completeSaveSelection()
+    }
+
+    func annotationCanvasDidRequestPin(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        completePinSelection()
+    }
+
+    func annotationCanvasDidRequestFinish(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        delegate?.overlayViewDidCancel(self)
+    }
+
+    // MARK: - FloatingToolbarPanelDelegate
+
+    func toolbarDidSelectTool(_ tool: AnnotationTool) {
+        annotationCanvasView?.selectTool(tool)
+    }
+
+    func toolbarDidSelectColor(_ color: RGBAColor) {
+        annotationCanvasView?.setColor(color)
+    }
+
+    func toolbarDidSelectLineWidth(_ width: CGFloat) {
+        annotationCanvasView?.setLineWidth(width)
+    }
+
+    func toolbarDidToggleFilled() {
+        annotationCanvasView?.toggleFilled()
+    }
+
+    func toolbarDidToggleTextCapsule() {
+        annotationCanvasView?.toggleTextCapsule()
+    }
+
+    func toolbarDidSelectRedactionStyle(_ style: RedactionStyle) {
+        annotationCanvasView?.setRedactionStyle(style)
+    }
+
+    func toolbarDidRequestUndo() {
+        annotationCanvasView?.undo()
+    }
+
+    func toolbarDidRequestRedo() {
+        annotationCanvasView?.redo()
+    }
+
+    func toolbarDidRequestPin() {
+        completePinSelection()
+    }
+
+    func toolbarDidRequestSave() {
+        completeSaveSelection()
+    }
+
+    func toolbarDidRequestCopy() {
+        completeCopySelection()
+    }
+
+    func toolbarDidRequestFinish() {
+        delegate?.overlayViewDidCancel(self)
     }
 }

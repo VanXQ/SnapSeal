@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
 
     func applicationWillTerminate(_ notification: Notification) {
         captureCoordinator.cancelCaptureSession()
+        pinBoardController.invalidateAll()
         hotKeyManager?.unregisterAll()
     }
 
@@ -105,12 +106,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     func captureCoordinator(
         _ coordinator: CaptureSessionCoordinator,
         didPinImage backing: ImageBackingStore,
+        document: CanvasDocument,
         globalFrame: CGRect
     ) {
-        let document = CanvasDocument(
-            baseImageSize: backing.pixelSize,
-            baseScaleFactor: backing.scaleFactor
-        )
         pinBoardController.pin(backingStore: backing, document: document, atGlobalFrame: globalFrame)
     }
 

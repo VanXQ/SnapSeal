@@ -13,6 +13,7 @@ public protocol CaptureSessionCoordinatorDelegate: AnyObject {
     func captureCoordinator(
         _ coordinator: CaptureSessionCoordinator,
         didPinImage backing: ImageBackingStore,
+        document: CanvasDocument,
         globalFrame: CGRect
     )
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didCopyHexColor hex: String)
@@ -45,6 +46,9 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             let num = window.windowNumber
             if num > 0 {
                 pendingExcludedWindowIDs.insert(CGWindowID(num))
+            }
+            if let toolbarID = window.overlayView.auxiliaryWindowID {
+                pendingExcludedWindowIDs.insert(toolbarID)
             }
         }
 
@@ -94,11 +98,11 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         guard isCapturing else { return false }
         let candidateView = activeOverlayView ?? overlayWindows.first?.overlayView
         guard let view = candidateView,
-              let (backing, globalFrame) = view.currentCroppedSelection() else {
+              let (backing, document, globalFrame) = view.currentCroppedSelectionWithDocument() else {
             return false
         }
         cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
-        delegate?.captureCoordinator(self, didPinImage: backing, globalFrame: globalFrame)
+        delegate?.captureCoordinator(self, didPinImage: backing, document: document, globalFrame: globalFrame)
         return true
     }
 
@@ -282,9 +286,14 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         delegate?.captureCoordinator(self, didSaveImage: backing)
     }
 
-    func overlayView(_ view: CaptureOverlayView, didCompletePin backing: ImageBackingStore, globalFrame: CGRect) {
+    func overlayView(
+        _ view: CaptureOverlayView,
+        didCompletePin backing: ImageBackingStore,
+        document: CanvasDocument,
+        globalFrame: CGRect
+    ) {
         cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
-        delegate?.captureCoordinator(self, didPinImage: backing, globalFrame: globalFrame)
+        delegate?.captureCoordinator(self, didPinImage: backing, document: document, globalFrame: globalFrame)
     }
 
     func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String) {
