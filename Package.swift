@@ -25,7 +25,7 @@ let package = Package(
         ),
         .target(
             name: "PinBoard",
-            dependencies: ["CanvasModel"],
+            dependencies: ["CanvasModel", "CanvasRender"],
             path: "Sources/PinBoard"
         ),
         .target(
@@ -55,7 +55,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PinBoardTests",
-            dependencies: ["PinBoard", "CanvasModel"],
+            dependencies: ["PinBoard", "CanvasModel", "CanvasRender"],
             path: "Tests/PinBoardTests"
         ),
         .testTarget(

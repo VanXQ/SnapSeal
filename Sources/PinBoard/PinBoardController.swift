@@ -1,5 +1,6 @@
 import AppKit
 import CanvasModel
+import CanvasRender
 import CoreGraphics
 import Darwin
 import Foundation
@@ -100,6 +101,10 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     // MARK: - Pasteboard & Export Helpers
+
+    public nonisolated static func compositedBackingStore(for item: PinItem) -> ImageBackingStore {
+        CanvasCompositor.render(document: item.document, backingStore: item.backingStore)
+    }
 
     public static func copyImageToPasteboard(
         _ backing: ImageBackingStore,
@@ -281,14 +286,35 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         }
     }
 
+    func pinPanelDidToggleEditing(_ panel: PinPanel) {
+        guard let current = store.pin(for: panel.pinID) else { return }
+        if !current.isEditing {
+            let otherEditingIDs = store.activePins
+                .filter { $0.id != panel.pinID && $0.isEditing }
+                .map(\.id)
+            for otherID in otherEditingIDs {
+                if let exited = store.setEditing(id: otherID, isEditing: false) {
+                    panelsByID[otherID]?.apply(item: exited)
+                }
+            }
+        }
+        if let updated = store.toggleEditing(id: panel.pinID) {
+            panel.apply(item: updated)
+        }
+    }
+
+    func pinPanel(_ panel: PinPanel, didUpdateDocument document: CanvasDocument) {
+        store.updateDocument(id: panel.pinID, document: document)
+    }
+
     func pinPanelDidRequestCopy(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
-        Self.copyImageToPasteboard(item.backingStore)
+        Self.copyImageToPasteboard(Self.compositedBackingStore(for: item))
     }
 
     func pinPanelDidRequestSave(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
-        if Self.saveImageToDesktopPNG(item.backingStore) == nil {
+        if Self.saveImageToDesktopPNG(Self.compositedBackingStore(for: item)) == nil {
             NSSound.beep()
         }
     }

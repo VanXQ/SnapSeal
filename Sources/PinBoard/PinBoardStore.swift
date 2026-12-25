@@ -52,6 +52,40 @@ public struct PinBoardStore: Sendable {
     }
 
     @discardableResult
+    public mutating func updateDocument(id: UUID, document: CanvasDocument) -> PinItem? {
+        guard let index = indexOfPin(id: id) else {
+            return nil
+        }
+        activePins[index].document = document
+        return activePins[index]
+    }
+
+    @discardableResult
+    public mutating func setEditing(id: UUID, isEditing: Bool) -> PinItem? {
+        guard let index = indexOfPin(id: id) else {
+            return nil
+        }
+        if isEditing {
+            if activePins[index].isCollapsed {
+                expandCollapsedPin(at: index)
+            }
+            activePins[index].isClickThrough = false
+            activePins[index].isEditing = true
+        } else {
+            activePins[index].isEditing = false
+        }
+        return activePins[index]
+    }
+
+    @discardableResult
+    public mutating func toggleEditing(id: UUID) -> PinItem? {
+        guard let current = pin(for: id) else {
+            return nil
+        }
+        return setEditing(id: id, isEditing: !current.isEditing)
+    }
+
+    @discardableResult
     public mutating func updateFrame(id: UUID, frame: CGRect) -> PinItem? {
         guard let index = indexOfPin(id: id),
               frame.origin.x.isFinite,
@@ -138,29 +172,13 @@ public struct PinBoardStore: Sendable {
         }
 
         if activePins[index].isCollapsed {
-            let current = activePins[index].lastFrameOnScreen.standardized
-            let expandedSize: CGSize
-            if let previous = activePins[index].expandedFrameBeforeCollapse {
-                expandedSize = previous.standardized.size
-            } else {
-                expandedSize = CGSize(
-                    width: max(1, activePins[index].baseLogicalSize.width * activePins[index].zoom),
-                    height: max(1, activePins[index].baseLogicalSize.height * activePins[index].zoom)
-                )
-            }
-            activePins[index].isCollapsed = false
-            activePins[index].lastFrameOnScreen = CGRect(
-                x: current.minX,
-                y: current.maxY - expandedSize.height,
-                width: expandedSize.width,
-                height: expandedSize.height
-            ).standardized
-            activePins[index].expandedFrameBeforeCollapse = nil
+            expandCollapsedPin(at: index)
         } else {
             let expandedFrame = activePins[index].lastFrameOnScreen.standardized
             let badgeSize = PinItem.collapsedDimension
             activePins[index].expandedFrameBeforeCollapse = expandedFrame
             activePins[index].isCollapsed = true
+            activePins[index].isEditing = false
             activePins[index].lastFrameOnScreen = CGRect(
                 x: expandedFrame.minX,
                 y: expandedFrame.maxY - badgeSize,
@@ -178,6 +196,9 @@ public struct PinBoardStore: Sendable {
             return nil
         }
         activePins[index].isClickThrough.toggle()
+        if activePins[index].isClickThrough {
+            activePins[index].isEditing = false
+        }
         return activePins[index]
     }
 
@@ -215,8 +236,30 @@ public struct PinBoardStore: Sendable {
             return nil
         }
         reopened.isClickThrough = false
+        reopened.isEditing = false
         activePins.append(reopened)
         return reopened
+    }
+
+    private mutating func expandCollapsedPin(at index: Int) {
+        let current = activePins[index].lastFrameOnScreen.standardized
+        let expandedSize: CGSize
+        if let previous = activePins[index].expandedFrameBeforeCollapse {
+            expandedSize = previous.standardized.size
+        } else {
+            expandedSize = CGSize(
+                width: max(1, activePins[index].baseLogicalSize.width * activePins[index].zoom),
+                height: max(1, activePins[index].baseLogicalSize.height * activePins[index].zoom)
+            )
+        }
+        activePins[index].isCollapsed = false
+        activePins[index].lastFrameOnScreen = CGRect(
+            x: current.minX,
+            y: current.maxY - expandedSize.height,
+            width: expandedSize.width,
+            height: expandedSize.height
+        ).standardized
+        activePins[index].expandedFrameBeforeCollapse = nil
     }
 
     private func indexOfPin(id: UUID) -> Int? {

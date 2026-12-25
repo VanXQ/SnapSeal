@@ -1,5 +1,6 @@
 import AppKit
 import CanvasModel
+import CanvasRender
 import CoreGraphics
 import Foundation
 
@@ -10,6 +11,8 @@ protocol PinPanelDelegate: AnyObject {
     func pinPanel(_ panel: PinPanel, didAdjustOpacityBy delta: CGFloat)
     func pinPanelDidToggleCollapse(_ panel: PinPanel)
     func pinPanelDidToggleClickThrough(_ panel: PinPanel)
+    func pinPanelDidToggleEditing(_ panel: PinPanel)
+    func pinPanel(_ panel: PinPanel, didUpdateDocument document: CanvasDocument)
     func pinPanelDidRequestCopy(_ panel: PinPanel)
     func pinPanelDidRequestSave(_ panel: PinPanel)
     func pinPanelDidRequestClose(_ panel: PinPanel)
@@ -17,11 +20,13 @@ protocol PinPanelDelegate: AnyObject {
 
 /// Non-activating floating borderless panel that displays a pinned image across Spaces and full-screen apps.
 @MainActor
-final class PinPanel: NSPanel {
+final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPanelDelegate {
     let pinID: UUID
     weak var pinDelegate: (any PinPanelDelegate)?
 
     private let pinContentView: PinContentView
+    private var annotationCanvasView: AnnotationCanvasView?
+    private var toolbarPanel: FloatingToolbarPanel?
     private var lastLogicalSize: CGSize
     nonisolated(unsafe) private var backingObserver: (any NSObjectProtocol)?
 
@@ -73,6 +78,8 @@ final class PinPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func apply(item: PinItem) {
+        var effectiveItem = item
+
         let targetFrame = item.lastFrameOnScreen.standardized
         if targetFrame.width.isFinite, targetFrame.height.isFinite,
            targetFrame.width > 0, targetFrame.height > 0 {
@@ -81,16 +88,87 @@ final class PinPanel: NSPanel {
         }
         alphaValue = item.opacity
         ignoresMouseEvents = item.isClickThrough
-        pinContentView.update(item: item)
+
+        if effectiveItem.isEditing {
+            pinContentView.update(item: effectiveItem)
+            if annotationCanvasView == nil {
+                enterEditMode(with: effectiveItem)
+            } else {
+                toolbarPanel?.position(near: frame)
+            }
+        } else {
+            if let finalDocument = exitEditMode(commitAndSync: true) {
+                effectiveItem.document = finalDocument
+            }
+            pinContentView.update(item: effectiveItem)
+        }
         invalidateShadow()
     }
 
     func invalidate() {
+        exitEditMode(commitAndSync: false)
         if let observer = backingObserver {
             NotificationCenter.default.removeObserver(observer)
             backingObserver = nil
         }
         pinDelegate = nil
+    }
+
+    private func enterEditMode(with item: PinItem) {
+        let canvasView = AnnotationCanvasView(
+            frame: pinContentView.bounds,
+            backingStore: item.backingStore,
+            document: item.document,
+            mode: .pinEditing
+        )
+        canvasView.autoresizingMask = [.width, .height]
+        canvasView.layer?.cornerRadius = 4.0
+        canvasView.layer?.masksToBounds = true
+        canvasView.layer?.borderWidth = 1.5
+        canvasView.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        canvasView.delegate = self
+
+        pinContentView.addSubview(canvasView)
+        annotationCanvasView = canvasView
+
+        let toolbar = FloatingToolbarPanel(mode: .pinEditing, initialState: canvasView.toolbarState)
+        toolbar.toolbarDelegate = self
+        toolbar.position(near: frame)
+        toolbar.orderFrontRegardless()
+        toolbarPanel = toolbar
+
+        makeKeyAndOrderFront(nil)
+        makeFirstResponder(canvasView)
+    }
+
+    @discardableResult
+    private func exitEditMode(commitAndSync: Bool) -> CanvasDocument? {
+        var finalDocument: CanvasDocument?
+
+        if let canvasView = annotationCanvasView {
+            if commitAndSync {
+                canvasView.commitActiveTextIfNeeded()
+                finalDocument = canvasView.document
+            }
+            canvasView.teardown()
+            canvasView.removeFromSuperview()
+            annotationCanvasView = nil
+        }
+
+        if let toolbar = toolbarPanel {
+            toolbar.dismiss()
+            toolbarPanel = nil
+        }
+
+        if let finalDocument, commitAndSync {
+            pinDelegate?.pinPanel(self, didUpdateDocument: finalDocument)
+        }
+
+        if commitAndSync {
+            makeFirstResponder(pinContentView)
+        }
+
+        return finalDocument
     }
 
     private func handleBackingPropertiesDidChange() {
@@ -106,8 +184,97 @@ final class PinPanel: NSPanel {
                 pinDelegate?.pinPanelDidMove(self, to: preservedFrame)
             }
         }
+        toolbarPanel?.position(near: frame)
         pinContentView.needsDisplay = true
         invalidateShadow()
+    }
+
+    // MARK: - AnnotationCanvasViewDelegate
+
+    func annotationCanvas(_ view: AnnotationCanvasView, didUpdateDocument document: CanvasDocument) {
+        pinDelegate?.pinPanel(self, didUpdateDocument: document)
+    }
+
+    func annotationCanvas(_ view: AnnotationCanvasView, didChangeToolbarState state: AnnotationToolbarState) {
+        toolbarPanel?.update(state: state)
+    }
+
+    func annotationCanvasDidRequestCopy(_ view: AnnotationCanvasView) {
+        pinDelegate?.pinPanel(self, didUpdateDocument: view.document)
+        pinDelegate?.pinPanelDidRequestCopy(self)
+    }
+
+    func annotationCanvasDidRequestSave(_ view: AnnotationCanvasView) {
+        pinDelegate?.pinPanel(self, didUpdateDocument: view.document)
+        pinDelegate?.pinPanelDidRequestSave(self)
+    }
+
+    func annotationCanvasDidRequestPin(_ view: AnnotationCanvasView) {
+        // Already floating as a desktop pin.
+    }
+
+    func annotationCanvasDidRequestFinish(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        pinDelegate?.pinPanelDidToggleEditing(self)
+    }
+
+    // MARK: - FloatingToolbarPanelDelegate
+
+    func toolbarDidSelectTool(_ tool: AnnotationTool) {
+        annotationCanvasView?.selectTool(tool)
+    }
+
+    func toolbarDidSelectColor(_ color: RGBAColor) {
+        annotationCanvasView?.setColor(color)
+    }
+
+    func toolbarDidSelectLineWidth(_ width: CGFloat) {
+        annotationCanvasView?.setLineWidth(width)
+    }
+
+    func toolbarDidToggleFilled() {
+        annotationCanvasView?.toggleFilled()
+    }
+
+    func toolbarDidToggleTextCapsule() {
+        annotationCanvasView?.toggleTextCapsule()
+    }
+
+    func toolbarDidSelectRedactionStyle(_ style: RedactionStyle) {
+        annotationCanvasView?.setRedactionStyle(style)
+    }
+
+    func toolbarDidRequestUndo() {
+        annotationCanvasView?.undo()
+    }
+
+    func toolbarDidRequestRedo() {
+        annotationCanvasView?.redo()
+    }
+
+    func toolbarDidRequestPin() {
+        // Already floating as a desktop pin.
+    }
+
+    func toolbarDidRequestSave() {
+        if let canvasView = annotationCanvasView {
+            canvasView.commitActiveTextIfNeeded()
+            pinDelegate?.pinPanel(self, didUpdateDocument: canvasView.document)
+        }
+        pinDelegate?.pinPanelDidRequestSave(self)
+    }
+
+    func toolbarDidRequestCopy() {
+        if let canvasView = annotationCanvasView {
+            canvasView.commitActiveTextIfNeeded()
+            pinDelegate?.pinPanel(self, didUpdateDocument: canvasView.document)
+        }
+        pinDelegate?.pinPanelDidRequestCopy(self)
+    }
+
+    func toolbarDidRequestFinish() {
+        guard annotationCanvasView != nil else { return }
+        pinDelegate?.pinPanelDidToggleEditing(self)
     }
 }
 
@@ -116,6 +283,8 @@ final class PinContentView: NSView {
     private static let chordModifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
 
     private var item: PinItem
+    private var cachedCompositeImage: CGImage?
+    private var cachedRenderedItems: [AnnotationItem]?
     private var dragStartMouseLocation: CGPoint?
     private var dragStartWindowOrigin: CGPoint?
     private var hoverTrackingArea: NSTrackingArea?
@@ -160,7 +329,30 @@ final class PinContentView: NSView {
 
     func update(item: PinItem) {
         self.item = item
+        if item.isEditing || item.document.items.isEmpty || cachedRenderedItems != item.document.items {
+            cachedCompositeImage = nil
+            cachedRenderedItems = nil
+        }
         needsDisplay = true
+    }
+
+    private func resolvedDisplayImage() -> CGImage {
+        let items = item.document.items
+        if items.isEmpty {
+            cachedCompositeImage = nil
+            cachedRenderedItems = nil
+            return item.backingStore.cgImage
+        }
+        if let cached = cachedCompositeImage, cachedRenderedItems == items {
+            return cached
+        }
+        let rendered = CanvasCompositor.render(
+            document: item.document,
+            backingStore: item.backingStore
+        )
+        cachedCompositeImage = rendered.cgImage
+        cachedRenderedItems = items
+        return rendered.cgImage
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -182,7 +374,7 @@ final class PinContentView: NSView {
         ctx.clip()
         ctx.interpolationQuality = .high
 
-        let cgImage = item.backingStore.cgImage
+        let cgImage = resolvedDisplayImage()
         if item.isCollapsed {
             let imageSize = CGSize(width: cgImage.width, height: cgImage.height)
             let drawRect = Self.aspectFillRect(for: imageSize, in: bounds)
@@ -232,6 +424,7 @@ final class PinContentView: NSView {
         super.mouseEntered(with: event)
         let app: NSApplication? = NSApp
         guard !item.isClickThrough,
+              !item.isEditing,
               let panel = pinPanel,
               let app,
               app.isActive || app.keyWindow is PinPanel else {
@@ -331,7 +524,8 @@ final class PinContentView: NSView {
     // MARK: - Keyboard Events
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard let panel = pinPanel,
+        guard !item.isEditing,
+              let panel = pinPanel,
               panel.isKeyWindow,
               event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
@@ -373,6 +567,9 @@ final class PinContentView: NSView {
                 panel.pinDelegate?.pinPanelDidRequestSave(panel)
                 return
             }
+        } else if modifiers.isEmpty, chars == "e" {
+            panel.pinDelegate?.pinPanelDidToggleEditing(panel)
+            return
         } else if modifiers.isEmpty, chars == "x" {
             panel.pinDelegate?.pinPanelDidToggleClickThrough(panel)
             return
@@ -405,6 +602,17 @@ final class PinContentView: NSView {
 
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu(title: "Pin Actions")
+
+        let editItem = NSMenuItem(
+            title: item.isEditing ? "Finish Editing (E)" : "Edit Annotations (E)",
+            action: #selector(handleToggleEditingMenuAction(_:)),
+            keyEquivalent: "e"
+        )
+        editItem.keyEquivalentModifierMask = []
+        editItem.target = self
+        menu.addItem(editItem)
+
+        menu.addItem(.separator())
 
         let copyItem = NSMenuItem(
             title: "Copy Image",
@@ -455,6 +663,11 @@ final class PinContentView: NSView {
         menu.addItem(closeItem)
 
         return menu
+    }
+
+    @objc private func handleToggleEditingMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidToggleEditing(panel)
     }
 
     @objc private func handleCopyMenuAction(_ sender: Any?) {
