@@ -74,9 +74,11 @@ if (( ${#MATCHING_HASHES[@]} > 1 )); then
     exit 1
 elif (( ${#MATCHING_HASHES[@]} == 1 )); then
     CERT_HASH="${MATCHING_HASHES[0]}"
-    # Pin Designated Requirement to Bundle ID, trusted anchor, and exact leaf certificate SHA-1 hash
-    # so rebuilds never reset TCC Screen Recording permission.
-    REQ="=designated => identifier \"${BUNDLE_ID}\" and anchor trusted and certificate leaf = H\"${CERT_HASH}\""
+    # Pin Designated Requirement to Bundle ID + exact leaf certificate SHA-1 hash
+    # (matching codesign's native self-signed DR). Do NOT include `anchor trusted`:
+    # Screen Recording TCC is evaluated by system `tccd` (root), which does not read
+    # user login.keychain-db trust settings and would reject `anchor trusted` even after granting.
+    REQ="=designated => identifier \"${BUNDLE_ID}\" and certificate leaf = H\"${CERT_HASH}\""
     codesign --force --sign "$CERT_HASH" \
         --identifier "$BUNDLE_ID" \
         --entitlements "${ROOT_DIR}/packaging/SnapSeal.entitlements" \
@@ -95,6 +97,11 @@ else
 fi
 
 codesign --verify --deep --strict --verbose=2 "$DIST_APP"
+ACTUAL_DR="$(codesign -d -r - "$DIST_APP" 2>&1)"
+if [[ "$ACTUAL_DR" == *"anchor trusted"* ]]; then
+    echo "Error: Designated Requirement must not contain 'anchor trusted' for login-keychain self-signed certs (root tccd rejects it)." >&2
+    exit 1
+fi
 echo "Bundle size: $(du -sh "$DIST_APP" | awk '{print $1}')"
 
 if [[ "$DO_INSTALL" == true ]]; then
