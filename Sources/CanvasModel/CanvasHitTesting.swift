@@ -12,7 +12,13 @@ public struct ViewportTransform: Sendable, Equatable {
             width: imagePixelSize.width.isFinite ? max(0, imagePixelSize.width) : 0,
             height: imagePixelSize.height.isFinite ? max(0, imagePixelSize.height) : 0
         )
-        self.viewBounds = viewBounds.standardized
+        if viewBounds.isNull || viewBounds.isInfinite ||
+            !viewBounds.origin.x.isFinite || !viewBounds.origin.y.isFinite ||
+            !viewBounds.size.width.isFinite || !viewBounds.size.height.isFinite {
+            self.viewBounds = .zero
+        } else {
+            self.viewBounds = viewBounds.standardized
+        }
     }
 
     public var scaleX: CGFloat {
@@ -84,7 +90,7 @@ public enum CanvasHitTesting {
     public static let minLoupeRadiusPx: CGFloat = 24.0
     public static let maxLoupeRadiusPx: CGFloat = 400.0
 
-    private static let bezierHitSampleSegments = 16
+    private static let bezierHitSampleSegments = 32
 
     public static func boundingPixelRect(of item: AnnotationItem, scaleFactor: CGFloat) -> CGRect {
         let safeScale = max(1.0, scaleFactor.isFinite ? scaleFactor : 1.0)
@@ -195,9 +201,10 @@ public enum CanvasHitTesting {
             return [(.badgeTail, handlePoint)]
 
         case .loupe(let sourceCenter, let displayCenter, let radius, _):
+            let safeRadius = max(1.0, radius.isFinite ? radius : minLoupeRadiusPx)
             return [
                 (.loupeSource, sourceCenter),
-                (.loupeRadius, CGPoint(x: displayCenter.x + radius, y: displayCenter.y))
+                (.loupeRadius, CGPoint(x: displayCenter.x + safeRadius, y: displayCenter.y))
             ]
 
         case .highlighter, .text:
@@ -423,8 +430,9 @@ public enum CanvasHitTesting {
         )
     }
 
-    private static func stepBadgeRadius(scaleFactor: CGFloat) -> CGFloat {
-        max(14.0 * scaleFactor, 16.0)
+    public static func stepBadgeRadius(scaleFactor: CGFloat) -> CGFloat {
+        let safeScale = max(1.0, scaleFactor.isFinite ? scaleFactor : 1.0)
+        return max(14.0 * safeScale, 16.0)
     }
 
     private static func textBoundingRect(
@@ -626,7 +634,8 @@ public enum CanvasHitTesting {
 
         case .highlighter(let points, let width):
             guard !points.isEmpty else { return false }
-            let hitTol = max(tol, max(1.0, width) * 0.5)
+            let safeWidth = max(1.0, width.isFinite ? width : 1.0)
+            let hitTol = max(tol, safeWidth * 0.5)
             if points.count == 1 {
                 return hypot(point.x - points[0].x, point.y - points[0].y) <= hitTol
             }
@@ -650,8 +659,8 @@ public enum CanvasHitTesting {
             return rect.standardized.insetBy(dx: -tol, dy: -tol).contains(point)
 
         case .loupe(let sourceCenter, let displayCenter, let radius, let magnification):
-            let displayR = max(1.0, radius)
-            let sourceR = displayR / max(1.0, magnification)
+            let displayR = max(1.0, radius.isFinite ? radius : minLoupeRadiusPx)
+            let sourceR = displayR / max(1.0, magnification.isFinite ? magnification : 1.0)
             let inDisplay = hypot(point.x - displayCenter.x, point.y - displayCenter.y) <= displayR + tol
             let inSource = hypot(point.x - sourceCenter.x, point.y - sourceCenter.y) <= sourceR + tol
             return inDisplay || inSource
@@ -667,6 +676,11 @@ public enum CanvasHitTesting {
         to clampedPoint: CGPoint,
         imageBounds: CGSize
     ) -> CGRect? {
+        guard !rect.isNull, !rect.isInfinite,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite else {
+            return nil
+        }
         let r = rect.standardized
         let minW = min(minimumRectDimensionPx, imageBounds.width)
         let minH = min(minimumRectDimensionPx, imageBounds.height)
