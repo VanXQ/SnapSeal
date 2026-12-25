@@ -2,6 +2,7 @@ import AppKit
 import CanvasModel
 import CoreGraphics
 import Foundation
+import RedactionCore
 
 public enum AnnotationCanvasMode: Sendable, Equatable {
     case captureSelection
@@ -16,6 +17,12 @@ public protocol AnnotationCanvasViewDelegate: AnyObject {
     func annotationCanvasDidRequestSave(_ view: AnnotationCanvasView)
     func annotationCanvasDidRequestPin(_ view: AnnotationCanvasView)
     func annotationCanvasDidRequestFinish(_ view: AnnotationCanvasView)
+    func annotationCanvasDidRequestOCR(_ view: AnnotationCanvasView)
+}
+
+@MainActor
+public extension AnnotationCanvasViewDelegate {
+    func annotationCanvasDidRequestOCR(_ view: AnnotationCanvasView) {}
 }
 
 /// Shared interactive vector annotation canvas used in both capture selection editing
@@ -29,15 +36,28 @@ public final class AnnotationCanvasView: NSView {
     private static let itemHitTolerancePt: CGFloat = 8.0
     private static let defaultTextLogicalFontSize: CGFloat = 18.0
 
+    public typealias RedactionScanner = @Sendable (ImageBackingStore, RedactionConfig) async throws -> [RedactionCandidate]
+    public typealias RedactionConfigProvider = @MainActor () -> RedactionConfig
+
     public let backingStore: ImageBackingStore
     public let mode: AnnotationCanvasMode
     public weak var delegate: (any AnnotationCanvasViewDelegate)?
+
+    private let redactionConfigProvider: RedactionConfigProvider
+    private let redactionScanner: RedactionScanner
+    private var redactionScanTask: Task<Void, Never>?
+    private var redactionScanToken: UInt64 = 0
+    private var isTornDown: Bool = false
+
+    public private(set) var isScanningRedactions: Bool = false
+    public private(set) var isHighlightingUncoveredCandidates: Bool = false
+    public private(set) var highRiskGuardPrompt: HighRiskGuardPrompt?
 
     private var undoStack: CanvasUndoStack
     private var activeTool: AnnotationTool
     private var activeStyle: AnnotationStyle
     private var textCapsuleBackground: Bool = false
-    private var activeRedactionStyle: RedactionStyle = .smartFill
+    private var activeRedactionStyle: RedactionStyle
 
     private var cachedCompositeImage: CGImage?
     private var cachedRenderedItems: [AnnotationItem]?
@@ -61,7 +81,9 @@ public final class AnnotationCanvasView: NSView {
     }
 
     public var toolbarState: AnnotationToolbarState {
-        AnnotationToolbarState(
+        let uncovered = document.uncoveredCandidates()
+        let uncoveredHigh = uncovered.reduce(0) { $0 + ($1.severity == .high ? 1 : 0) }
+        return AnnotationToolbarState(
             activeTool: activeTool,
             selectedPayloadKind: activeTool == .select ? currentSelectedPayloadKind : nil,
             strokeColor: activeStyle.strokeColor,
@@ -71,7 +93,12 @@ public final class AnnotationCanvasView: NSView {
             redactionStyle: activeRedactionStyle,
             canUndo: canUndo,
             canRedo: canRedo,
-            mode: mode
+            mode: mode,
+            isScanningRedactions: isScanningRedactions,
+            uncoveredRedactionCount: uncovered.count,
+            uncoveredHighRiskCount: uncoveredHigh,
+            isHighlightingUncoveredCandidates: isHighlightingUncoveredCandidates,
+            highRiskGuardPrompt: highRiskGuardPrompt
         )
     }
 
@@ -79,19 +106,31 @@ public final class AnnotationCanvasView: NSView {
         frame: CGRect,
         backingStore: ImageBackingStore,
         document: CanvasDocument,
-        mode: AnnotationCanvasMode
+        mode: AnnotationCanvasMode,
+        redactionConfigProvider: @escaping RedactionConfigProvider = { RedactionConfigStore.shared.currentResult().config },
+        redactionScanner: @escaping RedactionScanner = { backing, config in
+            try await VisionOCRService.scanRedactionCandidates(in: backing, config: config)
+        },
+        autoStartRedactionScan: Bool = true
     ) {
         self.backingStore = backingStore
         self.mode = mode
+        self.redactionConfigProvider = redactionConfigProvider
+        self.redactionScanner = redactionScanner
         self.undoStack = CanvasUndoStack(initial: document)
         self.activeTool = document.items.isEmpty ? .rectangle : .select
         self.activeStyle = AnnotationStyle(strokeColor: .accentRed, lineWidth: 4.0, filled: false)
+        self.activeRedactionStyle = redactionConfigProvider().defaultStyle
         super.init(frame: frame)
 
         wantsLayer = true
         if let selectedID = document.selectedItemID,
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
+        }
+
+        if autoStartRedactionScan && document.redactionCandidates.isEmpty {
+            startBackgroundRedactionScan()
         }
     }
 
@@ -260,6 +299,7 @@ public final class AnnotationCanvasView: NSView {
         commitActiveTextIfNeeded()
         interaction = .idle
         guard undoStack.undo() != nil else { return }
+        highRiskGuardPrompt = nil
         if let selectedID = document.selectedItemID,
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
@@ -272,12 +312,174 @@ public final class AnnotationCanvasView: NSView {
         commitActiveTextIfNeeded()
         interaction = .idle
         guard undoStack.redo() != nil else { return }
+        highRiskGuardPrompt = nil
         if let selectedID = document.selectedItemID,
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
         }
         needsDisplay = true
         notifyDocumentAndToolbarChanged()
+    }
+
+    // MARK: - Smart Redaction & High-Risk Copy/Save Guard
+
+    public func startBackgroundRedactionScan() {
+        guard !isTornDown else { return }
+        redactionScanTask?.cancel()
+        redactionScanToken &+= 1
+        let token = redactionScanToken
+        let backing = backingStore
+        let config = redactionConfigProvider()
+        let scanner = redactionScanner
+
+        isScanningRedactions = true
+        notifyToolbarStateChanged()
+
+        redactionScanTask = Task { @MainActor [weak self] in
+            do {
+                let candidates = try await scanner(backing, config)
+                guard let self,
+                      !self.isTornDown,
+                      !Task.isCancelled,
+                      self.redactionScanToken == token else {
+                    return
+                }
+                self.redactionScanTask = nil
+                self.undoStack.updateRedactionCandidates(candidates)
+                self.isScanningRedactions = false
+                if self.isHighlightingUncoveredCandidates, self.document.uncoveredCandidates().isEmpty {
+                    self.isHighlightingUncoveredCandidates = false
+                }
+                if self.isHighlightingUncoveredCandidates {
+                    self.needsDisplay = true
+                }
+                self.notifyDocumentAndToolbarChanged()
+            } catch {
+                guard let self,
+                      !self.isTornDown,
+                      self.redactionScanToken == token else {
+                    return
+                }
+                self.redactionScanTask = nil
+                self.isScanningRedactions = false
+                self.notifyToolbarStateChanged()
+            }
+        }
+    }
+
+    public func handleSmartRedactShortcut() {
+        let uncovered = document.uncoveredCandidates()
+        let hasAutoRedaction = document.items.contains { item in
+            if case .redaction(_, _, .auto, _) = item.payload {
+                return true
+            }
+            return false
+        }
+
+        if !uncovered.isEmpty && !hasAutoRedaction {
+            _ = applySmartRedaction(forceApply: true)
+        } else if hasAutoRedaction {
+            isHighlightingUncoveredCandidates.toggle()
+            needsDisplay = true
+            notifyToolbarStateChanged()
+        } else if !uncovered.isEmpty {
+            _ = applySmartRedaction(forceApply: true)
+        }
+    }
+
+    @discardableResult
+    public func applySmartRedaction(forceApply: Bool = true) -> Int {
+        commitActiveTextIfNeeded()
+        var next = document
+        let added = next.applyRedactionCandidates(style: activeRedactionStyle)
+        if added > 0 {
+            highRiskGuardPrompt = nil
+            isHighlightingUncoveredCandidates = false
+            commitDocument(next)
+            return added
+        }
+        if !forceApply {
+            isHighlightingUncoveredCandidates.toggle()
+            needsDisplay = true
+            notifyToolbarStateChanged()
+        }
+        return 0
+    }
+
+    public func requestGuardedCopy() {
+        requestGuardedExport(action: .copy)
+    }
+
+    public func requestGuardedSave() {
+        requestGuardedExport(action: .save)
+    }
+
+    public func confirmRedactAndProceed() {
+        guard let prompt = highRiskGuardPrompt else { return }
+        commitActiveTextIfNeeded()
+        highRiskGuardPrompt = nil
+        isHighlightingUncoveredCandidates = false
+
+        var next = document
+        let added = next.applyRedactionCandidates(style: activeRedactionStyle)
+        if added > 0 {
+            commitDocument(next)
+        } else {
+            needsDisplay = true
+            notifyToolbarStateChanged()
+        }
+        dispatchExport(prompt.pendingAction)
+    }
+
+    public func confirmProceedWithoutRedacting() {
+        guard let prompt = highRiskGuardPrompt else { return }
+        commitActiveTextIfNeeded()
+        highRiskGuardPrompt = nil
+        isHighlightingUncoveredCandidates = false
+        needsDisplay = true
+        notifyToolbarStateChanged()
+        dispatchExport(prompt.pendingAction)
+    }
+
+    public func cancelHighRiskGuard() {
+        guard highRiskGuardPrompt != nil else { return }
+        highRiskGuardPrompt = nil
+        isHighlightingUncoveredCandidates = false
+        needsDisplay = true
+        notifyToolbarStateChanged()
+    }
+
+    private func requestGuardedExport(action: HighRiskExportAction) {
+        commitActiveTextIfNeeded()
+        let config = redactionConfigProvider()
+        let uncoveredHigh = document.uncoveredHighRiskCandidates().count
+        if config.enableHighRiskCopyGuard && uncoveredHigh > 0 {
+            highRiskGuardPrompt = HighRiskGuardPrompt(
+                uncoveredHighRiskCount: uncoveredHigh,
+                pendingAction: action
+            )
+            isHighlightingUncoveredCandidates = true
+            needsDisplay = true
+            notifyToolbarStateChanged()
+            return
+        }
+
+        let hadPrompt = highRiskGuardPrompt != nil
+        highRiskGuardPrompt = nil
+        if hadPrompt {
+            needsDisplay = true
+            notifyToolbarStateChanged()
+        }
+        dispatchExport(action)
+    }
+
+    private func dispatchExport(_ action: HighRiskExportAction) {
+        switch action {
+        case .copy:
+            delegate?.annotationCanvasDidRequestCopy(self)
+        case .save:
+            delegate?.annotationCanvasDidRequestSave(self)
+        }
     }
 
     public func deleteSelectedItem() {
@@ -348,6 +550,12 @@ public final class AnnotationCanvasView: NSView {
     }
 
     public func teardown() {
+        isTornDown = true
+        redactionScanTask?.cancel()
+        redactionScanTask = nil
+        isScanningRedactions = false
+        highRiskGuardPrompt = nil
+        isHighlightingUncoveredCandidates = false
         teardownTextSession(restoreFirstResponder: false)
         interaction = .idle
         cachedCompositeImage = nil
@@ -372,9 +580,35 @@ public final class AnnotationCanvasView: NSView {
         context.draw(compositeImage, in: bounds)
         context.restoreGState()
 
+        if isHighlightingUncoveredCandidates {
+            drawUncoveredCandidateHighlights(in: context)
+        }
+
         if let selectedItem = activeSelectedItemForChrome(from: renderItems) {
             drawSelectionChrome(for: selectedItem, in: context)
         }
+    }
+
+    private func drawUncoveredCandidateHighlights(in context: CGContext) {
+        let uncovered = document.uncoveredCandidates()
+        guard !uncovered.isEmpty else { return }
+
+        let viewport = currentViewport()
+        context.saveGState()
+        for candidate in uncovered {
+            let viewRect = viewport.pixelRectToViewRect(candidate.pixelRect).standardized
+            guard viewRect.width > 0.5, viewRect.height > 0.5 else { continue }
+            let tintColor: NSColor = candidate.severity == .high ? .systemRed : .systemOrange
+
+            context.setFillColor(tintColor.withAlphaComponent(0.12).cgColor)
+            context.fill(viewRect)
+
+            context.setStrokeColor(tintColor.withAlphaComponent(0.92).cgColor)
+            context.setLineWidth(1.75)
+            context.setLineDash(phase: 0, lengths: [5.0, 3.0])
+            context.stroke(viewRect)
+        }
+        context.restoreGState()
     }
 
     private func effectiveRenderItems() -> [AnnotationItem] {
@@ -741,12 +975,10 @@ public final class AnnotationCanvasView: NSView {
                 undo()
                 return true
             case "c":
-                commitActiveTextIfNeeded()
-                delegate?.annotationCanvasDidRequestCopy(self)
+                requestGuardedCopy()
                 return true
             case "s":
-                commitActiveTextIfNeeded()
-                delegate?.annotationCanvasDidRequestSave(self)
+                requestGuardedSave()
                 return true
             default:
                 break
@@ -760,6 +992,10 @@ public final class AnnotationCanvasView: NSView {
     }
 
     override public func cancelOperation(_ sender: Any?) {
+        if highRiskGuardPrompt != nil {
+            cancelHighRiskGuard()
+            return
+        }
         if cancelActiveTextIfNeeded() {
             return
         }
@@ -782,6 +1018,22 @@ public final class AnnotationCanvasView: NSView {
         let modifiers = event.modifierFlags.intersection(Self.relevantModifiers)
         let key = event.charactersIgnoringModifiers?.lowercased()
 
+        if highRiskGuardPrompt != nil {
+            switch event.keyCode {
+            case 53: // Esc
+                cancelHighRiskGuard()
+                return true
+            case 36 where modifiers.isEmpty, 76 where modifiers.isEmpty: // Return / keypad Enter
+                confirmRedactAndProceed()
+                return true
+            case 36 where modifiers == .shift, 76 where modifiers == .shift: // ⇧Return / ⇧Enter
+                confirmProceedWithoutRedacting()
+                return true
+            default:
+                break
+            }
+        }
+
         switch event.keyCode {
         case 53: // Esc
             if cancelActiveTextIfNeeded() {
@@ -795,12 +1047,12 @@ public final class AnnotationCanvasView: NSView {
             return true
 
         case 36 where modifiers.isEmpty, 76 where modifiers.isEmpty: // Return / keypad Enter
-            commitActiveTextIfNeeded()
             switch mode {
             case .pinEditing:
+                commitActiveTextIfNeeded()
                 delegate?.annotationCanvasDidRequestFinish(self)
             case .captureSelection:
-                delegate?.annotationCanvasDidRequestCopy(self)
+                requestGuardedCopy()
             }
             return true
 
@@ -814,12 +1066,10 @@ public final class AnnotationCanvasView: NSView {
                 undo()
                 return true
             case "c":
-                commitActiveTextIfNeeded()
-                delegate?.annotationCanvasDidRequestCopy(self)
+                requestGuardedCopy()
                 return true
             case "s":
-                commitActiveTextIfNeeded()
-                delegate?.annotationCanvasDidRequestSave(self)
+                requestGuardedSave()
                 return true
             default:
                 return false
@@ -835,6 +1085,15 @@ public final class AnnotationCanvasView: NSView {
             if let digit = Int(key), (1...9).contains(digit),
                let tool = AnnotationTool.fromShortcutDigit(digit, currentTool: activeTool) {
                 selectTool(tool)
+                return true
+            }
+            if key == "r" {
+                handleSmartRedactShortcut()
+                return true
+            }
+            if key == "o" {
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestOCR(self)
                 return true
             }
             if key == "t", mode == .captureSelection {
@@ -1204,6 +1463,7 @@ public final class AnnotationCanvasView: NSView {
     }
 
     private func commitDocument(_ next: CanvasDocument) {
+        highRiskGuardPrompt = nil
         undoStack.commit(next)
         needsDisplay = true
         notifyDocumentAndToolbarChanged()

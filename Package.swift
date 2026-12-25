@@ -66,7 +66,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CanvasRenderTests",
-            dependencies: ["CanvasRender", "CaptureCore", "CanvasModel"],
+            dependencies: ["CanvasRender", "CaptureCore", "CanvasModel", "RedactionCore"],
             path: "Tests/CanvasRenderTests"
         ),
         .testTarget(

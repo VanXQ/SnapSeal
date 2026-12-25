@@ -4,6 +4,21 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
+public enum HighRiskExportAction: Sendable, Equatable {
+    case copy
+    case save
+}
+
+public struct HighRiskGuardPrompt: Sendable, Equatable {
+    public let uncoveredHighRiskCount: Int
+    public let pendingAction: HighRiskExportAction
+
+    public init(uncoveredHighRiskCount: Int, pendingAction: HighRiskExportAction) {
+        self.uncoveredHighRiskCount = max(0, uncoveredHighRiskCount)
+        self.pendingAction = pendingAction
+    }
+}
+
 /// Immutable snapshot of all toolbar controls synchronized between `AnnotationCanvasView`
 /// and `FloatingToolbarPanel`.
 public struct AnnotationToolbarState: Sendable, Equatable {
@@ -17,6 +32,11 @@ public struct AnnotationToolbarState: Sendable, Equatable {
     public var canUndo: Bool
     public var canRedo: Bool
     public var mode: AnnotationCanvasMode
+    public var isScanningRedactions: Bool
+    public var uncoveredRedactionCount: Int
+    public var uncoveredHighRiskCount: Int
+    public var isHighlightingUncoveredCandidates: Bool
+    public var highRiskGuardPrompt: HighRiskGuardPrompt?
 
     public init(
         activeTool: AnnotationTool = .rectangle,
@@ -28,7 +48,12 @@ public struct AnnotationToolbarState: Sendable, Equatable {
         redactionStyle: RedactionStyle = .smartFill,
         canUndo: Bool = false,
         canRedo: Bool = false,
-        mode: AnnotationCanvasMode
+        mode: AnnotationCanvasMode,
+        isScanningRedactions: Bool = false,
+        uncoveredRedactionCount: Int = 0,
+        uncoveredHighRiskCount: Int = 0,
+        isHighlightingUncoveredCandidates: Bool = false,
+        highRiskGuardPrompt: HighRiskGuardPrompt? = nil
     ) {
         self.activeTool = activeTool
         self.selectedPayloadKind = selectedPayloadKind
@@ -40,6 +65,11 @@ public struct AnnotationToolbarState: Sendable, Equatable {
         self.canUndo = canUndo
         self.canRedo = canRedo
         self.mode = mode
+        self.isScanningRedactions = isScanningRedactions
+        self.uncoveredRedactionCount = max(0, uncoveredRedactionCount)
+        self.uncoveredHighRiskCount = max(0, uncoveredHighRiskCount)
+        self.isHighlightingUncoveredCandidates = isHighlightingUncoveredCandidates
+        self.highRiskGuardPrompt = highRiskGuardPrompt
     }
 }
 
@@ -53,10 +83,24 @@ public protocol FloatingToolbarPanelDelegate: AnyObject {
     func toolbarDidSelectRedactionStyle(_ style: RedactionStyle)
     func toolbarDidRequestUndo()
     func toolbarDidRequestRedo()
+    func toolbarDidRequestSmartRedact()
+    func toolbarDidRequestOCR()
+    func toolbarDidConfirmRedactAndProceed()
+    func toolbarDidConfirmProceedWithoutRedacting()
+    func toolbarDidCancelHighRiskGuard()
     func toolbarDidRequestPin()
     func toolbarDidRequestSave()
     func toolbarDidRequestCopy()
     func toolbarDidRequestFinish()
+}
+
+@MainActor
+public extension FloatingToolbarPanelDelegate {
+    func toolbarDidRequestSmartRedact() {}
+    func toolbarDidRequestOCR() {}
+    func toolbarDidConfirmRedactAndProceed() {}
+    func toolbarDidConfirmProceedWithoutRedacting() {}
+    func toolbarDidCancelHighRiskGuard() {}
 }
 
 /// Non-activating translucent floating capsule toolbar shared between capture selection editing
@@ -124,6 +168,21 @@ public final class FloatingToolbarPanel: NSPanel {
         model.onRedo = { [weak self] in
             self?.toolbarDelegate?.toolbarDidRequestRedo()
         }
+        model.onSmartRedact = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestSmartRedact()
+        }
+        model.onOCR = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestOCR()
+        }
+        model.onConfirmRedactAndProceed = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidConfirmRedactAndProceed()
+        }
+        model.onConfirmProceedWithoutRedacting = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidConfirmProceedWithoutRedacting()
+        }
+        model.onCancelHighRiskGuard = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidCancelHighRiskGuard()
+        }
         model.onPin = { [weak self] in
             self?.toolbarDelegate?.toolbarDidRequestPin()
         }
@@ -144,15 +203,22 @@ public final class FloatingToolbarPanel: NSPanel {
     override public var canBecomeMain: Bool { false }
 
     public func update(state: AnnotationToolbarState) {
-        let previousTool = viewModel.state.activeTool
-        let previousSelectedKind = viewModel.state.selectedPayloadKind
-        let previousMode = viewModel.state.mode
+        let previous = viewModel.state
         viewModel.state = state
 
-        // Contextual controls may change width when switching tools, selection kind, or mode.
-        if (previousTool != state.activeTool
-            || previousSelectedKind != state.selectedPayloadKind
-            || previousMode != state.mode),
+        // Contextual controls, redaction badge counts, or the high-risk confirmation bar
+        // may change panel width or height.
+        let needsRelayout =
+            previous.activeTool != state.activeTool
+            || previous.selectedPayloadKind != state.selectedPayloadKind
+            || previous.mode != state.mode
+            || previous.isScanningRedactions != state.isScanningRedactions
+            || previous.uncoveredRedactionCount != state.uncoveredRedactionCount
+            || previous.uncoveredHighRiskCount != state.uncoveredHighRiskCount
+            || previous.isHighlightingUncoveredCandidates != state.isHighlightingUncoveredCandidates
+            || previous.highRiskGuardPrompt != state.highRiskGuardPrompt
+
+        if needsRelayout,
            let anchor = lastAnchorGlobalRect,
            isVisible {
             hostingView.invalidateIntrinsicContentSize()
@@ -347,6 +413,11 @@ private final class FloatingToolbarViewModel: ObservableObject {
     var onSelectRedactionStyle: ((RedactionStyle) -> Void)?
     var onUndo: (() -> Void)?
     var onRedo: (() -> Void)?
+    var onSmartRedact: (() -> Void)?
+    var onOCR: (() -> Void)?
+    var onConfirmRedactAndProceed: (() -> Void)?
+    var onConfirmProceedWithoutRedacting: (() -> Void)?
+    var onCancelHighRiskGuard: (() -> Void)?
     var onPin: (() -> Void)?
     var onSave: (() -> Void)?
     var onCopy: (() -> Void)?
@@ -367,23 +438,166 @@ private struct FloatingToolbarContentView: View {
     @ObservedObject var viewModel: FloatingToolbarViewModel
 
     var body: some View {
-        HStack(spacing: 4) {
-            toolButtonsSection
-            toolbarDivider
-            styleControlsSection
-            contextualControlsSection
-            toolbarDivider
-            historySection
-            toolbarDivider
-            actionsSection
+        VStack(spacing: 0) {
+            if let prompt = viewModel.state.highRiskGuardPrompt {
+                highRiskGuardBar(prompt: prompt)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.14))
+                    .frame(height: 1)
+            }
+
+            HStack(spacing: 4) {
+                toolButtonsSection
+                toolbarDivider
+                styleControlsSection
+                contextualControlsSection
+                toolbarDivider
+                historySection
+                toolbarDivider
+                smartToolsSection
+                toolbarDivider
+                actionsSection
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
         .fixedSize()
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
         )
+    }
+
+    private func highRiskGuardBar(prompt: HighRiskGuardPrompt) -> some View {
+        let count = prompt.uncoveredHighRiskCount
+        let noun = count == 1 ? "secret" : "secrets"
+        let primaryTitle = prompt.pendingAction == .copy ? "Redact & Copy (⏎)" : "Redact & Save (⏎)"
+        let secondaryTitle = prompt.pendingAction == .copy ? "Copy Anyway (⇧⏎)" : "Save Anyway (⇧⏎)"
+
+        return HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.red)
+
+            Text("Detected \(count) unredacted \(noun)")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.primary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                viewModel.onConfirmRedactAndProceed?()
+            } label: {
+                Text(primaryTitle)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor, in: Capsule(style: .continuous))
+                    .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                viewModel.onConfirmProceedWithoutRedacting?()
+            } label: {
+                Text(secondaryTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.10), in: Capsule(style: .continuous))
+                    .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                viewModel.onCancelHighRiskGuard?()
+            } label: {
+                Text("Cancel (Esc)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.11))
+    }
+
+    private var smartToolsSection: some View {
+        HStack(spacing: 2) {
+            smartRedactButton
+
+            ToolbarIconButton(
+                systemImage: "text.viewfinder",
+                isActive: false,
+                isEnabled: true,
+                isAccentAction: false,
+                tooltip: "Extract Text via OCR (O)"
+            ) {
+                viewModel.onOCR?()
+            }
+        }
+    }
+
+    private var smartRedactButton: some View {
+        let count = viewModel.state.uncoveredRedactionCount
+        let highCount = viewModel.state.uncoveredHighRiskCount
+        let isScanning = viewModel.state.isScanningRedactions
+        let isHighlighting = viewModel.state.isHighlightingUncoveredCandidates
+
+        let symbol = count > 0 ? "lock.shield.fill" : "lock.shield"
+        let badgeTint: Color = highCount > 0 ? .red : .orange
+
+        let foreground: Color
+        let background: Color
+        if isHighlighting {
+            foreground = .white
+            background = count > 0 ? badgeTint : Color.accentColor
+        } else if count > 0 {
+            foreground = badgeTint
+            background = badgeTint.opacity(0.14)
+        } else {
+            foreground = Color.primary.opacity(isScanning ? 0.55 : 1.0)
+            background = .clear
+        }
+
+        let tooltip: String
+        if count > 0 {
+            tooltip = "Smart Redact — \(count) detected (R)"
+        } else if isScanning {
+            tooltip = "Scanning for sensitive text… (R)"
+        } else {
+            tooltip = "Smart Redact (R)"
+        }
+
+        return Button {
+            viewModel.onSmartRedact?()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: .medium))
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                }
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, count > 0 ? 6 : 0)
+            .frame(minWidth: 26, minHeight: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(background)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
     }
 
     // MARK: - Sections

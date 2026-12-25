@@ -18,7 +18,13 @@ protocol CaptureOverlayViewDelegate: AnyObject {
         globalFrame: CGRect
     )
     func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String)
+    func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore)
     func overlayViewDidCancel(_ view: CaptureOverlayView)
+}
+
+@MainActor
+extension CaptureOverlayViewDelegate {
+    func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore) {}
 }
 
 /// Zero-copy layered overlay view: hosts the frozen display CGImage directly on a static CALayer
@@ -475,6 +481,10 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if annotationCanvasView?.highRiskGuardPrompt != nil {
+            annotationCanvasView?.cancelHighRiskGuard()
+            return
+        }
         if annotationCanvasView?.cancelActiveTextIfNeeded() == true {
             return
         }
@@ -547,6 +557,12 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
             if key == "c" {
                 if let sampled = currentSampledColor {
                     delegate?.overlayView(self, didCopyHex: sampled.hexString)
+                }
+                return
+            }
+            if key == "o" {
+                if let (backing, _) = currentCroppedSelection() {
+                    delegate?.overlayView(self, didRequestOCR: backing)
                 }
                 return
             }
@@ -641,6 +657,12 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         delegate?.overlayViewDidCancel(self)
     }
 
+    func annotationCanvasDidRequestOCR(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        let composited = view.compositedBackingStore()
+        delegate?.overlayView(self, didRequestOCR: composited)
+    }
+
     // MARK: - FloatingToolbarPanelDelegate
 
     func toolbarDidSelectTool(_ tool: AnnotationTool) {
@@ -675,16 +697,51 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         annotationCanvasView?.redo()
     }
 
+    func toolbarDidRequestSmartRedact() {
+        guard let canvasView = annotationCanvasView else { return }
+        if !canvasView.document.uncoveredCandidates().isEmpty {
+            _ = canvasView.applySmartRedaction(forceApply: true)
+        } else {
+            canvasView.handleSmartRedactShortcut()
+        }
+    }
+
+    func toolbarDidRequestOCR() {
+        if let view = annotationCanvasView {
+            annotationCanvasDidRequestOCR(view)
+        }
+    }
+
+    func toolbarDidConfirmRedactAndProceed() {
+        annotationCanvasView?.confirmRedactAndProceed()
+    }
+
+    func toolbarDidConfirmProceedWithoutRedacting() {
+        annotationCanvasView?.confirmProceedWithoutRedacting()
+    }
+
+    func toolbarDidCancelHighRiskGuard() {
+        annotationCanvasView?.cancelHighRiskGuard()
+    }
+
     func toolbarDidRequestPin() {
         completePinSelection()
     }
 
     func toolbarDidRequestSave() {
-        completeSaveSelection()
+        if let canvasView = annotationCanvasView {
+            canvasView.requestGuardedSave()
+        } else {
+            completeSaveSelection()
+        }
     }
 
     func toolbarDidRequestCopy() {
-        completeCopySelection()
+        if let canvasView = annotationCanvasView {
+            canvasView.requestGuardedCopy()
+        } else {
+            completeCopySelection()
+        }
     }
 
     func toolbarDidRequestFinish() {

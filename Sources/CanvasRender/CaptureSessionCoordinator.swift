@@ -17,7 +17,13 @@ public protocol CaptureSessionCoordinatorDelegate: AnyObject {
         globalFrame: CGRect
     )
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didCopyHexColor hex: String)
+    func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didRequestOCRFor backing: ImageBackingStore)
     func captureCoordinatorDidRequireScreenRecordingPermission(_ coordinator: CaptureSessionCoordinator)
+}
+
+@MainActor
+public extension CaptureSessionCoordinatorDelegate {
+    func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didRequestOCRFor backing: ImageBackingStore) {}
 }
 
 @MainActor
@@ -299,6 +305,11 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String) {
         cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
         delegate?.captureCoordinator(self, didCopyHexColor: hex)
+    }
+
+    func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore) {
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
+        delegate?.captureCoordinator(self, didRequestOCRFor: backing)
     }
 
     func overlayViewDidCancel(_ view: CaptureOverlayView) {
