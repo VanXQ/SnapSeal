@@ -77,7 +77,7 @@ public enum SensitiveTextMatcher {
                 .high,
                 .specificBuiltIn,
                 0,
-                #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#
+                #"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])"#
             ),
             (
                 "google-api-key",
@@ -109,7 +109,7 @@ public enum SensitiveTextMatcher {
                 .high,
                 .specificBuiltIn,
                 0,
-                #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"#
+                #"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"#
             ),
             // Medium severity (direct regex without extra validator beyond allowlist)
             (
@@ -136,15 +136,15 @@ public enum SensitiveTextMatcher {
     }()
 
     private static let bearerRegex: NSRegularExpression? = compile(
-        #"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{16,})"#
+        #"(?<![A-Za-z0-9_])(?i:Bearer)[ \t]+([A-Za-z0-9._~+/=-]{16,})"#
     )
 
     private static let kvSecretRegex: NSRegularExpression? = compile(
-        #"(?i)(?:(?<![A-Za-z0-9_-])|(?<=[_-]))(password|passwd|pwd|secret|api_key|api-key|apikey|access_token|auth_token|private_key|client_secret|token)(?:["'`]?)[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|([^\s"'`,;}\])&]+))"#
+        #"(?:(?<![A-Za-z0-9_-])|(?<=[_-]))(?i:(password|passwd|pwd|secret|api_key|api-key|apikey|access_token|auth_token|private_key|client_secret|token))(?:["'`]?)[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|([!#$%(*+\-./0-9:<=>?@A-Z\[\\^_a-z{~]+))"#
     )
 
     private static let emailRegex: NSRegularExpression? = compile(
-        #"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"#
+        #"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"#
     )
 
     private static let cnIDCardRegex: NSRegularExpression? = compile(
@@ -152,7 +152,7 @@ public enum SensitiveTextMatcher {
     )
 
     private static let ipv4Regex: NSRegularExpression? = compile(
-        #"(?<![0-9A-Za-z.])((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![0-9A-Za-z.])"#
+        #"(?<![0-9A-Za-z.])((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![0-9A-Za-z]|\.[0-9A-Za-z])"#
     )
 
     private static let ipv6Regex: NSRegularExpression? = compile(
@@ -160,7 +160,7 @@ public enum SensitiveTextMatcher {
     )
 
     private static let macOSHomeUserRegex: NSRegularExpression? = compile(
-        #"/Users/([A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?)(?=/|\b|$)"#
+        #"/Users/([A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?)(?![A-Za-z0-9_-])"#
     )
 
     private static let placeholderExactValues: Set<String> = [
@@ -180,7 +180,8 @@ public enum SensitiveTextMatcher {
         "example_password", "example-password",
         "null", "none", "nil", "true", "false", "undefined",
         "redacted", "masked", "hidden", "omitted",
-        "todo", "tbd", "n/a", "empty", "replace_me", "replace-me"
+        "todo", "tbd", "n/a", "empty", "replace_me", "replace-me",
+        "bearer", "basic", "token"
     ]
 
     private static let excludedMacOSUsers: Set<String> = [
@@ -235,6 +236,7 @@ public enum SensitiveTextMatcher {
                 }
                 let value = String(text[swiftRange])
                 guard value.count >= 16,
+                      Set(value.lowercased()).count > 1,
                       !isPlaceholderSecretValue(value),
                       !isAllowlisted(value, allowlist: allowlist) else {
                     continue
@@ -264,10 +266,22 @@ public enum SensitiveTextMatcher {
                     continue
                 }
                 let keyLower = text[keyRange].lowercased()
-                let valueNSRange = firstMatchedGroup(in: result, indices: 2...5)
-                guard let valueNSRange,
-                      let swiftRange = Range(valueNSRange, in: text) else {
+                guard let matchedGroup = firstMatchedGroup(in: result, indices: 2...5),
+                      var swiftRange = Range(matchedGroup.range, in: text) else {
                     continue
+                }
+
+                // For unquoted values (capture group 5), trim trailing sentence punctuation.
+                if matchedGroup.index == 5 {
+                    while swiftRange.lowerBound < swiftRange.upperBound {
+                        let prev = text.index(before: swiftRange.upperBound)
+                        let ch = text[prev]
+                        if ch == "." || ch == ":" {
+                            swiftRange = swiftRange.lowerBound..<prev
+                        } else {
+                            break
+                        }
+                    }
                 }
 
                 let value = String(text[swiftRange])
@@ -290,7 +304,7 @@ public enum SensitiveTextMatcher {
                             matchedText: value
                         ),
                         specificity: .genericWrapper,
-                        utf16Length: valueNSRange.length
+                        utf16Length: text.utf16.distance(from: swiftRange.lowerBound, to: swiftRange.upperBound)
                     )
                 )
             }
@@ -582,8 +596,11 @@ public enum SensitiveTextMatcher {
             if matchesAllowlistEntry(normalizedValue, entry: entry) {
                 return true
             }
-            if let emailDomain, matchesAllowlistEntry(emailDomain, entry: entry) {
-                return true
+            if let emailDomain {
+                let domainEntry = entry.hasPrefix("@") ? String(entry.dropFirst()) : entry
+                if !domainEntry.isEmpty, matchesAllowlistEntry(emailDomain, entry: domainEntry) {
+                    return true
+                }
             }
         }
         return false
@@ -642,11 +659,11 @@ public enum SensitiveTextMatcher {
     private static func firstMatchedGroup(
         in result: NSTextCheckingResult,
         indices: ClosedRange<Int>
-    ) -> NSRange? {
+    ) -> (index: Int, range: NSRange)? {
         for index in indices where index < result.numberOfRanges {
             let range = result.range(at: index)
             if range.location != NSNotFound && range.length > 0 {
-                return range
+                return (index, range)
             }
         }
         return nil
@@ -791,10 +808,10 @@ public enum SensitiveTextMatcher {
             return true
         }
         if lower == "deleted" {
-            let suffix = text[upperBound...]
+            let suffix = text[upperBound...].prefix(7)
             if suffix.lowercased().hasPrefix(" users") {
-                let afterUsersIndex = suffix.index(suffix.startIndex, offsetBy: 6)
-                if afterUsersIndex == suffix.endIndex {
+                guard let afterUsersIndex = suffix.index(suffix.startIndex, offsetBy: 6, limitedBy: suffix.endIndex),
+                      afterUsersIndex < suffix.endIndex else {
                     return true
                 }
                 let nextChar = suffix[afterUsersIndex]

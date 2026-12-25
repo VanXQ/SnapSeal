@@ -565,3 +565,88 @@ private func makeChineseID(prefix17: String) -> String {
     #expect(!SensitiveTextMatcher.isValidChineseIDCard("11010519990100001X")) // day 00
     #expect(!SensitiveTextMatcher.isValidChineseIDCard("11010519990101001A")) // non-X letter
 }
+
+// MARK: - Code Review Regressions (CJK Boundaries, Trailing Periods, KV Delimiters, Polish)
+
+@Test func detectsCJKAdjacentSecretsAcrossAllBuiltInRules() {
+    let googleKey = "\("AIza")SyD-1234567890abcdefGHIJKLMNOPQRSTU" // 4 + 35 = 39 chars
+    let slackToken = ["xoxb", "1234567890", "123456789012", "aBcDeFgHiJkLmNoPqRsTuVwX"].joined(separator: "-")
+    let cases: [(text: String, expectedRuleID: String, expectedMatch: String)] = [
+        ("密钥\("AKIA")IOSFODNN7EXAMPLE已过期", "aws-access-key", "\("AKIA")IOSFODNN7EXAMPLE"),
+        ("密钥\(googleKey)已泄露", "google-api-key", googleKey),
+        ("令牌\(slackToken)过期", "slack-token", slackToken),
+        ("凭证Bearer OpaqueTok_9a8b7c6d5e4f3g2h", "bearer-token", "OpaqueTok_9a8b7c6d5e4f3g2h"),
+        ("路径/Users/van_xq请查收", "macos-home-user", "van_xq"),
+        ("我的password=MyS3cr3tPass", "kv-secret", "MyS3cr3tPass")
+    ]
+
+    for testCase in cases {
+        let matches = SensitiveTextMatcher.matches(in: testCase.text)
+        assertRangesValid(matches, in: testCase.text)
+        #expect(matches.count == 1)
+        #expect(matches.first?.ruleID == testCase.expectedRuleID)
+        #expect(matches.first?.matchedText == testCase.expectedMatch)
+    }
+}
+
+@Test func preservesTrailingSentencePeriodsForEmailsIPv4AndMacOSUsers() {
+    let emailText = "Contact alice@corp.io. Also alice@corp.co.uk and invalid alice@corp.co.1"
+    let emailMatches = SensitiveTextMatcher.matches(in: emailText)
+    assertRangesValid(emailMatches, in: emailText)
+    #expect(emailMatches.map(\.ruleID) == ["email-address", "email-address"])
+    #expect(emailMatches.map(\.matchedText) == ["alice@corp.io", "alice@corp.co.uk"])
+
+    let ipv4Text = "Host is 10.0.1.25. Reject 1.2.3.4.5 and 1.2.3.4.a."
+    let ipv4Matches = SensitiveTextMatcher.matches(in: ipv4Text)
+    assertRangesValid(ipv4Matches, in: ipv4Text)
+    #expect(ipv4Matches.map(\.ruleID) == ["ipv4-address"])
+    #expect(ipv4Matches.map(\.matchedText) == ["10.0.1.25"])
+
+    let userText = "Home directory is /Users/van_xq. Also /Users/alice.smith."
+    let userMatches = SensitiveTextMatcher.matches(in: userText)
+    assertRangesValid(userMatches, in: userText)
+    #expect(userMatches.map(\.ruleID) == ["macos-home-user", "macos-home-user"])
+    #expect(userMatches.map(\.matchedText) == ["van_xq", "alice.smith"])
+}
+
+@Test func stopsUnquotedKVSecretAtCJKPunctuationAndSuppressesAuthSchemeKeywords() {
+    let text1 = "password=MyS3cr3tPass，请保管"
+    let matches1 = SensitiveTextMatcher.matches(in: text1)
+    assertRangesValid(matches1, in: text1)
+    #expect(matches1.map(\.ruleID) == ["kv-secret"])
+    #expect(matches1.map(\.matchedText) == ["MyS3cr3tPass"])
+
+    let text2 = "password=MyS3cr3tPass｜📱手机：13812345678"
+    let matches2 = SensitiveTextMatcher.matches(in: text2)
+    assertRangesValid(matches2, in: text2)
+    #expect(matches2.map(\.ruleID) == ["kv-secret", "cn-mobile-phone"])
+    #expect(matches2.map(\.matchedText) == ["MyS3cr3tPass", "13812345678"])
+
+    // Quoted KV values remain Unicode-capable; unquoted trailing period is trimmed
+    let text3 = #"password="我的密码1234" and token=abc123def456."#
+    let matches3 = SensitiveTextMatcher.matches(in: text3)
+    assertRangesValid(matches3, in: text3)
+    #expect(matches3.map(\.ruleID) == ["kv-secret", "kv-secret"])
+    #expect(matches3.map(\.matchedText) == ["我的密码1234", "abc123def456"])
+
+    // auth_token: Bearer <token> must redact ONLY the token, not "Bearer"
+    let bearerKV = "auth_token: Bearer OpaqueTok_9a8b7c6d5e4f3g2h"
+    let bearerMatches = SensitiveTextMatcher.matches(in: bearerKV)
+    assertRangesValid(bearerMatches, in: bearerKV)
+    #expect(bearerMatches.count == 1)
+    #expect(bearerMatches[0].ruleID == "bearer-token")
+    #expect(bearerMatches[0].matchedText == "OpaqueTok_9a8b7c6d5e4f3g2h")
+}
+
+@Test func supportsAtPrefixedEmailDomainAllowlistAndRejectsRepeatedBearerChars() {
+    let atDomainConfig = RedactionConfig(allowlist: ["@corp.example", "@"])
+    let emailText = "alice@corp.example and bob@other.io"
+    let emailMatches = SensitiveTextMatcher.matches(in: emailText, config: atDomainConfig)
+    assertRangesValid(emailMatches, in: emailText)
+    #expect(emailMatches.map(\.matchedText) == ["bob@other.io"])
+    #expect(SensitiveTextMatcher.isAllowlisted("alice@example.com", allowlist: ["@example.com"]))
+    #expect(!SensitiveTextMatcher.isAllowlisted("alice@notexample.com", allowlist: ["@example.com"]))
+
+    let repeatedBearer = "Authorization: Bearer aaaaaaaaaaaaaaaa and Bearer AAAAAAAAAAAAAAAA"
+    #expect(SensitiveTextMatcher.matches(in: repeatedBearer).isEmpty)
+}
