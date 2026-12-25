@@ -10,6 +10,7 @@ let package = Package(
         .executable(name: "SnapSeal", targets: ["SnapSealApp"]),
         .library(name: "CanvasModel", targets: ["CanvasModel"]),
         .library(name: "CaptureCore", targets: ["CaptureCore"]),
+        .library(name: "RedactionCore", targets: ["RedactionCore"]),
         .library(name: "PinBoard", targets: ["PinBoard"]),
         .library(name: "CanvasRender", targets: ["CanvasRender"])
     ],
@@ -24,18 +25,23 @@ let package = Package(
             path: "Sources/CaptureCore"
         ),
         .target(
+            name: "RedactionCore",
+            dependencies: ["CanvasModel"],
+            path: "Sources/RedactionCore"
+        ),
+        .target(
             name: "PinBoard",
-            dependencies: ["CanvasModel", "CanvasRender"],
+            dependencies: ["CanvasModel", "CanvasRender", "RedactionCore"],
             path: "Sources/PinBoard"
         ),
         .target(
             name: "CanvasRender",
-            dependencies: ["CanvasModel", "CaptureCore"],
+            dependencies: ["CanvasModel", "CaptureCore", "RedactionCore"],
             path: "Sources/CanvasRender"
         ),
         .executableTarget(
             name: "SnapSealApp",
-            dependencies: ["CanvasModel", "CaptureCore", "PinBoard", "CanvasRender"],
+            dependencies: ["CanvasModel", "CaptureCore", "PinBoard", "CanvasRender", "RedactionCore"],
             path: "Sources/SnapSealApp",
             linkerSettings: [
                 .linkedFramework("Carbon"),
@@ -62,6 +68,11 @@ let package = Package(
             name: "CanvasRenderTests",
             dependencies: ["CanvasRender", "CaptureCore", "CanvasModel"],
             path: "Tests/CanvasRenderTests"
+        ),
+        .testTarget(
+            name: "RedactionCoreTests",
+            dependencies: ["RedactionCore", "CanvasModel", "CanvasRender"],
+            path: "Tests/RedactionCoreTests"
         )
     ],
     swiftLanguageModes: [.v6]
