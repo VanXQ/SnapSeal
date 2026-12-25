@@ -1,4 +1,6 @@
 import CoreGraphics
+import Foundation
+import ScreenCaptureKit
 import Testing
 @testable import CanvasModel
 @testable import CaptureCore
@@ -96,6 +98,42 @@ import Testing
     #expect(snapped == CGRect(x: 1520, y: 480, width: 400, height: 500))
 }
 
+@Test func verticallyOffsetNegativeYSecondaryDisplayMapsLocalToGlobalCorrectly() {
+    let primaryHeight: CGFloat = 1296
+    // Secondary display to the right and shifted downward by 200pt:
+    // AppKit x in [2304, 3816], y in [-200, 782]
+    // CG global y in [1296 - 782 = 514, 1296 - (-200) = 1496]
+    let rightLowerDisplay = DisplayGeometry(
+        displayID: 3,
+        appKitFrame: CGRect(x: 2304, y: -200, width: 1512, height: 982),
+        scaleFactor: 2.0,
+        primaryDisplayHeight: primaryHeight
+    )
+
+    // Window on rightLowerDisplay spanning past bottom edge:
+    // CG x in [2504, 3004], CG y in [1196, 1596] -> AppKit y in [-300, 100]
+    let lowerWindow = WindowCandidate(
+        windowID: 350,
+        ownerPID: 710,
+        ownerName: "Xcode",
+        title: "Editor",
+        cgBounds: CGRect(x: 2504, y: 1196, width: 500, height: 400),
+        layer: 0,
+        alpha: 1.0
+    )
+
+    let engine = WindowSnapEngine(windows: [lowerWindow], excludedWindowIDs: [])
+    // Local point (300, 150) -> AppKit global (2604, -50) -> CG global (2604, 1346) inside lowerWindow
+    let snapped = engine.snapRectInLocalAppKit(
+        forLocalPoint: CGPoint(x: 300, y: 150),
+        on: rightLowerDisplay,
+        granularity: .window
+    )
+    // Clipped AppKit global: x in [2504, 3004], y in [-200, 100] (height 300)
+    // Local on rightLowerDisplay (origin 2304, -200): x=200, y=0, width=500, height=300
+    #expect(snapped == CGRect(x: 200, y: 0, width: 500, height: 300))
+}
+
 @Test func fullDisplayGranularityReturnsEntireDisplayBounds() {
     let display = DisplayGeometry(
         displayID: 1,
@@ -170,7 +208,7 @@ import Testing
     #expect(fallback == CGRect(x: 0, y: 0, width: 1600, height: 1000))
 }
 
-@Test func elementGranularityUsesAccessibilityElementAndFallsBackToWindow() {
+@Test func clippedIntersectionSmallerThanFourPointsFallsThroughToNextCandidateOrFullDisplay() {
     let primaryHeight: CGFloat = 1000
     let display = DisplayGeometry(
         displayID: 1,
@@ -179,9 +217,76 @@ import Testing
         primaryDisplayHeight: primaryHeight
     )
 
-    let window = WindowCandidate(
-        windowID: 500,
-        ownerPID: 900,
+    // Sliver overlaps display only in x in [0, 3] (width = 3 < 4)
+    let tinySliver = WindowCandidate(
+        windowID: 410,
+        ownerPID: 810,
+        ownerName: "OffscreenApp",
+        title: "Sliver",
+        cgBounds: CGRect(x: -197, y: 100, width: 200, height: 400),
+        layer: 0,
+        alpha: 1.0
+    )
+    let underlyingWindow = WindowCandidate(
+        windowID: 411,
+        ownerPID: 811,
+        ownerName: "Terminal",
+        title: "Main",
+        cgBounds: CGRect(x: 0, y: 100, width: 500, height: 400),
+        layer: 0,
+        alpha: 1.0
+    )
+
+    // With an underlying window, falls through sliver to underlyingWindow
+    let engineWithUnderlying = WindowSnapEngine(
+        windows: [tinySliver, underlyingWindow],
+        excludedWindowIDs: []
+    )
+    // Local point (1, 700) -> CG (1, 300) is inside both tinySliver and underlyingWindow
+    let snappedToUnderlying = engineWithUnderlying.snapRectInLocalAppKit(
+        forLocalPoint: CGPoint(x: 1, y: 700),
+        on: display,
+        granularity: .window
+    )
+    #expect(snappedToUnderlying == CGRect(x: 0, y: 1000 - 500, width: 500, height: 400))
+
+    // Without an underlying window, falls through sliver to full display
+    let engineSliverOnly = WindowSnapEngine(
+        windows: [tinySliver],
+        excludedWindowIDs: []
+    )
+    let snappedToFull = engineSliverOnly.snapRectInLocalAppKit(
+        forLocalPoint: CGPoint(x: 1, y: 700),
+        on: display,
+        granularity: .window
+    )
+    #expect(snappedToFull == CGRect(x: 0, y: 0, width: 1600, height: 1000))
+}
+
+@Test func elementGranularityQueriesTargetWindowPIDSkipsOwnPIDAndFallsBackToWindow() {
+    let primaryHeight: CGFloat = 1000
+    let display = DisplayGeometry(
+        displayID: 1,
+        appKitFrame: CGRect(x: 0, y: 0, width: 1600, height: 1000),
+        scaleFactor: 2.0,
+        primaryDisplayHeight: primaryHeight
+    )
+
+    let ownPID = ProcessInfo.processInfo.processIdentifier
+    let targetPID: pid_t = ownPID == 900 ? 901 : 900
+
+    let ownPinWindow = WindowCandidate(
+        windowID: 501,
+        ownerPID: ownPID,
+        ownerName: "SnapSeal",
+        title: "SnapSealPin",
+        cgBounds: CGRect(x: 50, y: 50, width: 100, height: 100),
+        layer: 3,
+        alpha: 1.0
+    )
+    let notesWindow = WindowCandidate(
+        windowID: 502,
+        ownerPID: targetPID,
         ownerName: "Notes",
         title: "Note",
         cgBounds: CGRect(x: 100, y: 100, width: 800, height: 600),
@@ -189,33 +294,74 @@ import Testing
         alpha: 1.0
     )
 
-    let engineWithAXHit = WindowSnapEngine(
-        windows: [window],
+    final class CallRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [pid_t] = []
+
+        func record(_ pid: pid_t) {
+            lock.lock()
+            defer { lock.unlock() }
+            storage.append(pid)
+        }
+
+        var queriedPIDs: [pid_t] {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+    }
+    let recorder = CallRecorder()
+
+    let engine = WindowSnapEngine(
+        windows: [ownPinWindow, notesWindow],
         excludedWindowIDs: [],
-        accessibilityElementRectProvider: { cgPoint in
-            // Only return a sub-control rect when hovering near CG (200, 200)
+        accessibilityElementRectProvider: { cgPoint, pid in
+            recorder.record(pid)
             if cgPoint.x < 300 {
                 return CGRect(x: 150, y: 150, width: 120, height: 40)
+            }
+            if cgPoint.x < 450 {
+                // Non-finite AX rect should be rejected and fall back to window rect
+                return CGRect(x: CGFloat.nan, y: 150, width: 120, height: 40)
             }
             return nil
         }
     )
 
-    // CG (200, 200) -> AppKit (200, 800) hits AX element
-    let axRect = engineWithAXHit.snapRectInLocalAppKit(
+    // 1. Hovering own process pin window -> MUST skip AX (prevent self-IPC deadlock) and return pin window rect
+    let ownHit = engine.snapRectInLocalAppKit(
+        forLocalPoint: CGPoint(x: 80, y: 920), // CG (80, 80)
+        on: display,
+        granularity: .element
+    )
+    #expect(ownHit == CGRect(x: 50, y: 1000 - 150, width: 100, height: 100))
+    #expect(recorder.queriedPIDs.isEmpty)
+
+    // 2. Hovering external Notes window near CG (200, 200) -> queries targetPID and returns AX element rect
+    let axRect = engine.snapRectInLocalAppKit(
         forLocalPoint: CGPoint(x: 200, y: 800),
         on: display,
         granularity: .element
     )
     #expect(axRect == CGRect(x: 150, y: 1000 - 190, width: 120, height: 40))
+    #expect(recorder.queriedPIDs == [targetPID])
 
-    // CG (500, 300) -> AppKit (500, 700) gets nil from AX -> falls back cleanly to window rect
-    let fallbackToWindow = engineWithAXHit.snapRectInLocalAppKit(
-        forLocalPoint: CGPoint(x: 500, y: 700),
+    // 3. Invalid (NaN) AX rect -> falls back cleanly to Notes window rect
+    let invalidAXFallback = engine.snapRectInLocalAppKit(
+        forLocalPoint: CGPoint(x: 400, y: 700), // CG (400, 300)
         on: display,
         granularity: .element
     )
-    #expect(fallbackToWindow == CGRect(x: 100, y: 1000 - 700, width: 800, height: 600))
+    #expect(invalidAXFallback == CGRect(x: 100, y: 1000 - 700, width: 800, height: 600))
+
+    // 4. Nil AX result -> falls back cleanly to Notes window rect
+    let nilAXFallback = engine.snapRectInLocalAppKit(
+        forLocalPoint: CGPoint(x: 500, y: 700), // CG (500, 300)
+        on: display,
+        granularity: .element
+    )
+    #expect(nilAXFallback == CGRect(x: 100, y: 1000 - 700, width: 800, height: 600))
+    #expect(recorder.queriedPIDs == [targetPID, targetPID, targetPID])
 }
 
 @Test func elementGranularityClipsAccessibilityRectToNegativeOriginDisplayBounds() {
@@ -227,12 +373,24 @@ import Testing
         primaryDisplayHeight: primaryHeight
     )
 
+    let targetPID: pid_t = ProcessInfo.processInfo.processIdentifier == 777 ? 778 : 777
+    let windowOnLeft = WindowCandidate(
+        windowID: 550,
+        ownerPID: targetPID,
+        ownerName: "Browser",
+        title: "Tab",
+        cgBounds: CGRect(x: -500, y: 250, width: 700, height: 500),
+        layer: 0,
+        alpha: 1.0
+    )
+
     let engine = WindowSnapEngine(
-        windows: [],
+        windows: [windowOnLeft],
         excludedWindowIDs: [],
-        accessibilityElementRectProvider: { _ in
+        accessibilityElementRectProvider: { _, pid in
+            #expect(pid == targetPID)
             // Spans across boundary from x = -200 to x = +100, CG y in [300, 500]
-            CGRect(x: -200, y: 300, width: 300, height: 200)
+            return CGRect(x: -200, y: 300, width: 300, height: 200)
         }
     )
 
@@ -244,4 +402,80 @@ import Testing
     // Clipped global AppKit: x in [-200, 0], y in [1296-500=796, 1296-300=996]
     // Local on leftDisplay (-1920, 0): x = 1720, y = 796, width = 200, height = 200
     #expect(snapped == CGRect(x: 1720, y: 796, width: 200, height: 200))
+}
+
+@Test func parseWindowCandidatesFiltersLayersAlphaSizeAndSystemOwners() {
+    func makeRaw(
+        id: UInt32,
+        bounds: CGRect,
+        layer: Int,
+        alpha: Double = 1.0,
+        ownerPID: Int32 = 123,
+        ownerName: String = "App",
+        title: String = "Doc"
+    ) -> [String: Any] {
+        [
+            kCGWindowNumber as String: NSNumber(value: id),
+            kCGWindowBounds as String: bounds.dictionaryRepresentation as NSDictionary,
+            kCGWindowLayer as String: NSNumber(value: layer),
+            kCGWindowAlpha as String: NSNumber(value: alpha),
+            kCGWindowOwnerPID as String: NSNumber(value: ownerPID),
+            kCGWindowOwnerName as String: ownerName,
+            kCGWindowName as String: title
+        ]
+    }
+
+    let validRect = CGRect(x: 10, y: 20, width: 300, height: 200)
+    let rawList: [[String: Any]] = [
+        // Kept: normal (0), floating pin (3), utility (19)
+        makeRaw(id: 1, bounds: validRect, layer: Int(CGWindowLevelForKey(.normalWindow)), ownerName: "Terminal", title: "zsh"),
+        makeRaw(id: 2, bounds: validRect, layer: Int(CGWindowLevelForKey(.floatingWindow)), ownerName: "SnapSeal", title: "Pin"),
+        makeRaw(id: 3, bounds: validRect, layer: Int(CGWindowLevelForKey(.utilityWindow)), ownerName: "Palette", title: "Inspector"),
+        // Skipped: too small (< 8x8)
+        makeRaw(id: 4, bounds: CGRect(x: 0, y: 0, width: 7, height: 100), layer: 0),
+        makeRaw(id: 5, bounds: CGRect(x: 0, y: 0, width: 100, height: 7), layer: 0),
+        // Skipped: alpha <= 0.01
+        makeRaw(id: 6, bounds: validRect, layer: 0, alpha: 0.01),
+        makeRaw(id: 7, bounds: validRect, layer: 0, alpha: 0.0),
+        // Skipped: system layers above utilityWindow (Dock=20, MainMenu=24, StatusBar=25, below normal)
+        makeRaw(id: 8, bounds: validRect, layer: Int(CGWindowLevelForKey(.dockWindow)), ownerName: "Dock", title: "DockPanel"),
+        makeRaw(id: 9, bounds: validRect, layer: Int(CGWindowLevelForKey(.mainMenuWindow)), ownerName: "MenuBar", title: "Menu"),
+        makeRaw(id: 10, bounds: validRect, layer: Int(CGWindowLevelForKey(.statusWindow)), ownerName: "ControlCenter", title: "Status"),
+        makeRaw(id: 11, bounds: validRect, layer: Int(CGWindowLevelForKey(.normalWindow)) - 1),
+        // Skipped: Window Server & untitled Dock
+        makeRaw(id: 12, bounds: validRect, layer: 0, ownerName: "Window Server", title: "Backstop"),
+        makeRaw(id: 13, bounds: validRect, layer: 0, ownerName: "Dock", title: "")
+    ]
+
+    let parsed = WindowSnapEngine.parseWindowCandidates(from: rawList)
+    #expect(parsed.map(\.windowID) == [1, 2, 3])
+    #expect(parsed[0].ownerName == "Terminal")
+    #expect(parsed[1].layer == Int(CGWindowLevelForKey(.floatingWindow)))
+    #expect(parsed[2].layer == Int(CGWindowLevelForKey(.utilityWindow)))
+}
+
+@Test func displayCaptureServiceMapsCancellationUserDeclinedAndGenericErrors() {
+    // Preserves CancellationError untouched
+    let cancelled = DisplayCaptureService.mapCaptureError(CancellationError())
+    #expect(cancelled is CancellationError)
+
+    // Preserves CaptureError untouched
+    let existing = DisplayCaptureService.mapCaptureError(CaptureError.noDisplaysFound)
+    #expect(existing as? CaptureError == .noDisplaysFound)
+
+    // Maps SCStreamError.userDeclined -> CaptureError.screenRecordingDenied
+    let userDeclinedNSError = NSError(
+        domain: SCStreamErrorDomain,
+        code: SCStreamError.userDeclined.rawValue,
+        userInfo: [NSLocalizedDescriptionKey: "User declined screen capture"]
+    )
+    let mappedDeclined = DisplayCaptureService.mapCaptureError(userDeclinedNSError)
+    #expect(mappedDeclined as? CaptureError == .screenRecordingDenied)
+
+    // Wraps other errors in CaptureError.captureFailed
+    struct SampleFailure: LocalizedError {
+        var errorDescription: String? { "Stream interrupted" }
+    }
+    let mappedOther = DisplayCaptureService.mapCaptureError(SampleFailure())
+    #expect(mappedOther as? CaptureError == .captureFailed("Stream interrupted"))
 }

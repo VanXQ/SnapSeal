@@ -6,7 +6,7 @@ import Foundation
 public struct WindowSnapEngine: Sendable {
     public let windows: [WindowCandidate]
     public let excludedWindowIDs: Set<CGWindowID>
-    private let accessibilityElementRectProvider: (@Sendable (CGPoint) -> CGRect?)?
+    private let accessibilityElementRectProvider: (@Sendable (CGPoint, pid_t) -> CGRect?)?
 
     public init(windows: [WindowCandidate], excludedWindowIDs: Set<CGWindowID>) {
         self.windows = windows
@@ -17,7 +17,7 @@ public struct WindowSnapEngine: Sendable {
     internal init(
         windows: [WindowCandidate],
         excludedWindowIDs: Set<CGWindowID>,
-        accessibilityElementRectProvider: (@Sendable (CGPoint) -> CGRect?)?
+        accessibilityElementRectProvider: (@Sendable (CGPoint, pid_t) -> CGRect?)?
     ) {
         self.windows = windows
         self.excludedWindowIDs = excludedWindowIDs
@@ -30,6 +30,15 @@ public struct WindowSnapEngine: Sendable {
         guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return WindowSnapEngine(windows: [], excludedWindowIDs: excludedWindowIDs)
         }
+        return WindowSnapEngine(
+            windows: parseWindowCandidates(from: rawList),
+            excludedWindowIDs: excludedWindowIDs
+        )
+    }
+
+    internal static func parseWindowCandidates(from rawList: [[String: Any]]) -> [WindowCandidate] {
+        let minLayer = Int(CGWindowLevelForKey(.normalWindow))
+        let maxLayer = Int(CGWindowLevelForKey(.utilityWindow))
 
         var parsed: [WindowCandidate] = []
         parsed.reserveCapacity(rawList.count)
@@ -37,16 +46,21 @@ public struct WindowSnapEngine: Sendable {
         for info in rawList {
             guard let idNumber = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width >= 8,
-                  bounds.height >= 8 else {
+                  let rawBounds = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+            let bounds = rawBounds.standardized
+            guard bounds.origin.x.isFinite, bounds.origin.y.isFinite,
+                  bounds.width.isFinite, bounds.height.isFinite,
+                  bounds.width >= 8, bounds.height >= 8 else {
                 continue
             }
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
             guard alpha > 0.01 else { continue }
-            // Keep normal app windows (0) and floating pin panels (<= 25), skip menu/status/cursor overlays above floating range
-            guard layer >= 0 && layer <= 25 else { continue }
+            // Retain normal windows (0), floating pin panels (3), modal panels (8), and utility windows (19);
+            // exclude Dock (20), Main Menu (24), Status Bar (25), and higher system overlays.
+            guard layer >= minLayer && layer <= maxLayer else { continue }
 
             let ownerPID = pid_t((info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
             let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
@@ -66,7 +80,7 @@ public struct WindowSnapEngine: Sendable {
             ))
         }
 
-        return WindowSnapEngine(windows: parsed, excludedWindowIDs: excludedWindowIDs)
+        return parsed
     }
 
     public func snapRectInLocalAppKit(
@@ -85,45 +99,60 @@ public struct WindowSnapEngine: Sendable {
         )
         let cgPoint = display.globalAppKitPointToCGGlobalPoint(globalAppKitPoint)
 
-        if granularity == .element, let axCGRect = resolveAccessibilityElementRect(at: cgPoint) {
-            let globalAppKitRect = display.cgGlobalRectToGlobalAppKitRect(axCGRect)
-            let clipped = globalAppKitRect.intersection(display.appKitFrame)
-            if !clipped.isNull, clipped.width >= 4, clipped.height >= 4 {
-                return display.globalAppKitRectToLocalAppKitRect(clipped)
-            }
-        }
-
         for candidate in windows {
             guard !excludedWindowIDs.contains(candidate.windowID),
                   candidate.alpha > 0.01,
-                  candidate.cgBounds.contains(cgPoint) else {
+                  candidate.cgBounds.contains(cgPoint),
+                  let windowLocalRect = clippedLocalRect(fromCGRect: candidate.cgBounds, on: display) else {
                 continue
             }
-            let globalAppKitRect = display.cgGlobalRectToGlobalAppKitRect(candidate.cgBounds)
-            let clipped = globalAppKitRect.intersection(display.appKitFrame)
-            if !clipped.isNull, clipped.width >= 4, clipped.height >= 4 {
-                return display.globalAppKitRectToLocalAppKitRect(clipped)
+
+            if granularity == .element,
+               let axCGRect = resolveAccessibilityElementRect(at: cgPoint, ownerPID: candidate.ownerPID),
+               let axLocalRect = clippedLocalRect(fromCGRect: axCGRect, on: display) {
+                return axLocalRect
             }
+
+            return windowLocalRect
         }
 
         return fullLocal
     }
 
-    private func resolveAccessibilityElementRect(at cgPoint: CGPoint) -> CGRect? {
+    private func clippedLocalRect(fromCGRect cgRect: CGRect, on display: DisplayGeometry) -> CGRect? {
+        guard cgRect.origin.x.isFinite, cgRect.origin.y.isFinite,
+              cgRect.size.width.isFinite, cgRect.size.height.isFinite else {
+            return nil
+        }
+        let globalAppKitRect = display.cgGlobalRectToGlobalAppKitRect(cgRect)
+        let clipped = globalAppKitRect.intersection(display.appKitFrame)
+        guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else {
+            return nil
+        }
+        return display.globalAppKitRectToLocalAppKitRect(clipped)
+    }
+
+    private func resolveAccessibilityElementRect(at cgPoint: CGPoint, ownerPID: pid_t) -> CGRect? {
+        guard ownerPID > 0, ownerPID != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
         if let provider = accessibilityElementRectProvider {
-            return provider(cgPoint)
+            return provider(cgPoint, ownerPID)
         }
         guard AXIsProcessTrusted() else {
             return nil
         }
-        return Self.systemAccessibilityElementRect(at: cgPoint)
+        return Self.systemAccessibilityElementRect(at: cgPoint, ownerPID: ownerPID)
     }
 
-    private static func systemAccessibilityElementRect(at cgPoint: CGPoint) -> CGRect? {
-        let systemWide = AXUIElementCreateSystemWide()
+    private static func systemAccessibilityElementRect(at cgPoint: CGPoint, ownerPID: pid_t) -> CGRect? {
+        let appElement = AXUIElementCreateApplication(ownerPID)
+        AXUIElementSetMessagingTimeout(appElement, 0.05)
+
         var elementRef: AXUIElement?
-        let status = AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &elementRef)
+        let status = AXUIElementCopyElementAtPosition(appElement, Float(cgPoint.x), Float(cgPoint.y), &elementRef)
         guard status == .success, let element = elementRef else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.05)
 
         var posValue: CFTypeRef?
         var sizeValue: CFTypeRef?
@@ -140,6 +169,8 @@ public struct WindowSnapEngine: Sendable {
         var size = CGSize.zero
         guard AXValueGetValue(posAX as! AXValue, .cgPoint, &origin),
               AXValueGetValue(sizeAX as! AXValue, .cgSize, &size),
+              origin.x.isFinite, origin.y.isFinite,
+              size.width.isFinite, size.height.isFinite,
               size.width >= 4, size.height >= 4 else {
             return nil
         }

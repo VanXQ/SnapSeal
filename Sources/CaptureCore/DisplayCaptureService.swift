@@ -31,7 +31,7 @@ public struct CaptureSnapshot: Sendable {
     }
 }
 
-public enum CaptureError: Error, LocalizedError, Sendable {
+public enum CaptureError: Error, LocalizedError, Sendable, Equatable {
     case screenRecordingDenied
     case noDisplaysFound
     case captureFailed(String)
@@ -96,6 +96,20 @@ public struct DisplayCaptureService: Sendable {
         }
     }
 
+    internal static func mapCaptureError(_ error: Error) -> Error {
+        if error is CancellationError || error is CaptureError {
+            return error
+        }
+        if let scError = error as? SCStreamError, scError.code == .userDeclined {
+            return CaptureError.screenRecordingDenied
+        }
+        let nsError = error as NSError
+        if nsError.domain == SCStreamErrorDomain && nsError.code == SCStreamError.userDeclined.rawValue {
+            return CaptureError.screenRecordingDenied
+        }
+        return CaptureError.captureFailed(error.localizedDescription)
+    }
+
     /// Captures all connected displays at native HiDPI resolution concurrently, excluding only SnapSeal overlay windows
     /// so desktop pin panels remain visible in the frozen frame.
     public func captureAllDisplays(excludingOverlayWindowIDs excludedIDs: Set<CGWindowID>) async throws -> CaptureSnapshot {
@@ -115,10 +129,13 @@ public struct DisplayCaptureService: Sendable {
         do {
             shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
-            throw CaptureError.captureFailed(error.localizedDescription)
+            throw Self.mapCaptureError(error)
         }
 
-        let scDisplaysByID = Dictionary(uniqueKeysWithValues: shareable.displays.map { ($0.displayID, $0) })
+        let scDisplaysByID = Dictionary(
+            shareable.displays.map { ($0.displayID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let excludedSCWindows = shareable.windows.filter { excludedIDs.contains($0.windowID) }
 
         let requests: [DisplayCaptureRequest] = geometries.enumerated().compactMap { index, geometry in
@@ -127,6 +144,7 @@ public struct DisplayCaptureService: Sendable {
             let config = SCStreamConfiguration()
             config.width = max(1, Int(geometry.pixelSize.width))
             config.height = max(1, Int(geometry.pixelSize.height))
+            config.captureResolution = .best
             config.scalesToFit = false
             config.showsCursor = false
             config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -141,29 +159,33 @@ public struct DisplayCaptureService: Sendable {
         var indexedFrames: [(Int, CapturedDisplayFrame)] = []
         indexedFrames.reserveCapacity(requests.count)
 
-        try await withThrowingTaskGroup(of: (Int, CapturedDisplayFrame).self) { group in
-            for request in requests {
-                group.addTask {
-                    let cgImage = try await SCScreenshotManager.captureImage(
-                        contentFilter: request.filter,
-                        configuration: request.configuration
-                    )
-                    // Derive true scale factor from captured physical pixels vs AppKit logical points
-                    let actualScale = max(1.0, CGFloat(cgImage.width) / max(1.0, request.geometry.appKitFrame.width))
-                    let normalizedGeometry = DisplayGeometry(
-                        displayID: request.geometry.displayID,
-                        appKitFrame: request.geometry.appKitFrame,
-                        scaleFactor: actualScale,
-                        primaryDisplayHeight: request.geometry.primaryDisplayHeight
-                    )
-                    let backing = ImageBackingStore(cgImage: cgImage, scaleFactor: actualScale)
-                    return (request.index, CapturedDisplayFrame(geometry: normalizedGeometry, backingStore: backing))
+        do {
+            try await withThrowingTaskGroup(of: (Int, CapturedDisplayFrame).self) { group in
+                for request in requests {
+                    group.addTask {
+                        let cgImage = try await SCScreenshotManager.captureImage(
+                            contentFilter: request.filter,
+                            configuration: request.configuration
+                        )
+                        // Derive true scale factor from captured physical pixels vs AppKit logical points
+                        let actualScale = max(1.0, CGFloat(cgImage.width) / max(1.0, request.geometry.appKitFrame.width))
+                        let normalizedGeometry = DisplayGeometry(
+                            displayID: request.geometry.displayID,
+                            appKitFrame: request.geometry.appKitFrame,
+                            scaleFactor: actualScale,
+                            primaryDisplayHeight: request.geometry.primaryDisplayHeight
+                        )
+                        let backing = ImageBackingStore(cgImage: cgImage, scaleFactor: actualScale)
+                        return (request.index, CapturedDisplayFrame(geometry: normalizedGeometry, backingStore: backing))
+                    }
+                }
+
+                for try await item in group {
+                    indexedFrames.append(item)
                 }
             }
-
-            for try await item in group {
-                indexedFrames.append(item)
-            }
+        } catch {
+            throw Self.mapCaptureError(error)
         }
 
         let frames = indexedFrames.sorted { $0.0 < $1.0 }.map(\.1)
