@@ -288,6 +288,30 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
     #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == false)
     #expect(canvas.document.items.count == 1)
 
+    // Undo restores the deleted redaction -> 0 uncovered candidates -> pressing R keeps highlight OFF
+    canvas.handleSmartRedactShortcut()
+    #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == true)
+    canvas.undo()
+    #expect(canvas.toolbarState.uncoveredRedactionCount == 0)
+    #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == false)
+
+    canvas.handleSmartRedactShortcut()
+    #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == false)
+
+    // With 1 existing auto-redaction + 1 uncovered high-risk secret + active high-risk guard prompt,
+    // pressing R immediately redacts remaining uncovered candidates and clears the guard prompt.
+    canvas.redo()
+    #expect(canvas.toolbarState.uncoveredHighRiskCount == 1)
+    canvas.requestGuardedCopy()
+    #expect(canvas.toolbarState.highRiskGuardPrompt == HighRiskGuardPrompt(uncoveredHighRiskCount: 1, pendingAction: .copy))
+    #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == true)
+
+    canvas.keyDown(with: try makeKeyEvent(characters: "r", keyCode: 15))
+    #expect(canvas.toolbarState.uncoveredRedactionCount == 0)
+    #expect(canvas.toolbarState.uncoveredHighRiskCount == 0)
+    #expect(canvas.toolbarState.highRiskGuardPrompt == nil)
+    #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == false)
+
     canvas.teardown()
 }
 
@@ -544,7 +568,25 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
 
 @MainActor
 @Test func overlayToolbarCopyAndSaveRouteThroughHighRiskGuard() throws {
-    let store = makeSolidBackingStore(width: 240, height: 180, scaleFactor: 2.0)
+    let geometry = DisplayGeometry(
+        displayID: 1,
+        appKitFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
+        scaleFactor: 2.0,
+        primaryDisplayHeight: 300
+    )
+    let frameData = CapturedDisplayFrame(
+        geometry: geometry,
+        backingStore: makeSolidBackingStore(width: 800, height: 600, scaleFactor: 2.0)
+    )
+    let overlay = CaptureOverlayView(
+        frameData: frameData,
+        snapEngine: WindowSnapEngine(windows: [], excludedWindowIDs: []),
+        accessibilityEnabled: false,
+        autoCopyOnSelection: false
+    )
+    let overlayDelegate = RecordingOverlayOCRDelegate()
+    overlay.delegate = overlayDelegate
+
     let highCandidate = makeCandidate(
         ruleID: "openai-key",
         label: "OpenAI Key",
@@ -552,39 +594,49 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
         pixelRect: CGRect(x: 20, y: 20, width: 120, height: 24),
         severity: .high
     )
-    let doc = CanvasDocument(
-        baseImageSize: store.pixelSize,
-        baseScaleFactor: store.scaleFactor,
-        redactionCandidates: [highCandidate]
-    )
-    let canvas = AnnotationCanvasView(
-        frame: CGRect(x: 0, y: 0, width: 120, height: 90),
-        backingStore: store,
-        document: doc,
-        mode: .captureSelection,
+    overlay.enterAnnotationEditing(
+        for: CGRect(x: 40, y: 40, width: 120, height: 90),
+        initialCandidates: [highCandidate],
         redactionConfigProvider: { RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true) },
         autoStartRedactionScan: false
     )
-    let delegate = RecordingSmartCanvasDelegate()
-    canvas.delegate = delegate
 
-    // Verify Return in captureSelection mode triggers high-risk guard instead of immediate copy
-    canvas.keyDown(with: try makeKeyEvent(characters: "\r", keyCode: 36))
-    #expect(delegate.copyCount == 0)
+    let canvas = try #require(overlay.annotationCanvasView)
+
+    // 1. Toolbar Copy triggers guard instead of copying unredacted secret
+    overlay.toolbarDidRequestCopy()
+    #expect(overlayDelegate.copiedBackings.isEmpty)
     #expect(canvas.toolbarState.highRiskGuardPrompt == HighRiskGuardPrompt(uncoveredHighRiskCount: 1, pendingAction: .copy))
+    #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == true)
 
-    // Verify ⌘S triggers high-risk save guard
-    canvas.cancelHighRiskGuard()
-    canvas.keyDown(with: try makeKeyEvent(characters: "s", keyCode: 1, modifiers: .command))
-    #expect(delegate.saveCount == 0)
+    // 2. Toolbar Cancel dismisses guard without copying
+    overlay.toolbarDidCancelHighRiskGuard()
+    #expect(overlayDelegate.copiedBackings.isEmpty)
+    #expect(canvas.toolbarState.highRiskGuardPrompt == nil)
+    #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == false)
+
+    // 3. Toolbar Save triggers save guard, and Confirm Proceed Without Redacting saves unredacted
+    overlay.toolbarDidRequestSave()
+    #expect(overlayDelegate.savedBackings.isEmpty)
     #expect(canvas.toolbarState.highRiskGuardPrompt == HighRiskGuardPrompt(uncoveredHighRiskCount: 1, pendingAction: .save))
 
-    // Verify cancelOperation cancels guard without closing canvas
-    canvas.cancelOperation(nil)
+    overlay.toolbarDidConfirmProceedWithoutRedacting()
+    #expect(overlayDelegate.savedBackings.count == 1)
+    #expect(canvas.document.items.isEmpty)
     #expect(canvas.toolbarState.highRiskGuardPrompt == nil)
-    #expect(delegate.finishCount == 0)
 
-    canvas.teardown()
+    // 4. Toolbar Copy -> Confirm Redact & Proceed applies redaction then copies composited backing
+    overlay.toolbarDidRequestCopy()
+    #expect(overlayDelegate.copiedBackings.isEmpty)
+    #expect(canvas.toolbarState.highRiskGuardPrompt == HighRiskGuardPrompt(uncoveredHighRiskCount: 1, pendingAction: .copy))
+
+    overlay.toolbarDidConfirmRedactAndProceed()
+    #expect(overlayDelegate.copiedBackings.count == 1)
+    #expect(canvas.document.items.count == 1)
+    #expect(canvas.toolbarState.uncoveredHighRiskCount == 0)
+    #expect(canvas.toolbarState.highRiskGuardPrompt == nil)
+
+    overlay.teardown()
 }
 
 // MARK: - 5. Guard-Expanded Toolbar & HUD Toast Clamping

@@ -300,6 +300,9 @@ public final class AnnotationCanvasView: NSView {
         interaction = .idle
         guard undoStack.undo() != nil else { return }
         highRiskGuardPrompt = nil
+        if isHighlightingUncoveredCandidates && document.uncoveredCandidates().isEmpty {
+            isHighlightingUncoveredCandidates = false
+        }
         if let selectedID = document.selectedItemID,
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
@@ -313,6 +316,9 @@ public final class AnnotationCanvasView: NSView {
         interaction = .idle
         guard undoStack.redo() != nil else { return }
         highRiskGuardPrompt = nil
+        if isHighlightingUncoveredCandidates && document.uncoveredCandidates().isEmpty {
+            isHighlightingUncoveredCandidates = false
+        }
         if let selectedID = document.selectedItemID,
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
@@ -369,6 +375,15 @@ public final class AnnotationCanvasView: NSView {
 
     public func handleSmartRedactShortcut() {
         let uncovered = document.uncoveredCandidates()
+        if uncovered.isEmpty {
+            if isHighlightingUncoveredCandidates {
+                isHighlightingUncoveredCandidates = false
+                needsDisplay = true
+                notifyToolbarStateChanged()
+            }
+            return
+        }
+
         let hasAutoRedaction = document.items.contains { item in
             if case .redaction(_, _, .auto, _) = item.payload {
                 return true
@@ -376,14 +391,12 @@ public final class AnnotationCanvasView: NSView {
             return false
         }
 
-        if !uncovered.isEmpty && !hasAutoRedaction {
+        if !hasAutoRedaction || highRiskGuardPrompt != nil {
             _ = applySmartRedaction(forceApply: true)
-        } else if hasAutoRedaction {
+        } else {
             isHighlightingUncoveredCandidates.toggle()
             needsDisplay = true
             notifyToolbarStateChanged()
-        } else if !uncovered.isEmpty {
-            _ = applySmartRedaction(forceApply: true)
         }
     }
 
@@ -398,8 +411,8 @@ public final class AnnotationCanvasView: NSView {
             commitDocument(next)
             return added
         }
-        if !forceApply {
-            isHighlightingUncoveredCandidates.toggle()
+        if !forceApply, isHighlightingUncoveredCandidates {
+            isHighlightingUncoveredCandidates = false
             needsDisplay = true
             notifyToolbarStateChanged()
         }
@@ -1465,6 +1478,9 @@ public final class AnnotationCanvasView: NSView {
     private func commitDocument(_ next: CanvasDocument) {
         highRiskGuardPrompt = nil
         undoStack.commit(next)
+        if isHighlightingUncoveredCandidates && document.uncoveredCandidates().isEmpty {
+            isHighlightingUncoveredCandidates = false
+        }
         needsDisplay = true
         notifyDocumentAndToolbarChanged()
     }

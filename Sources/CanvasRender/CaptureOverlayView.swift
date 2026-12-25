@@ -240,7 +240,12 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         return (backing, document, globalRect)
     }
 
-    internal func enterAnnotationEditing(for selectionRect: CGRect) {
+    internal func enterAnnotationEditing(
+        for selectionRect: CGRect,
+        initialCandidates: [RedactionCandidate] = [],
+        redactionConfigProvider: AnnotationCanvasView.RedactionConfigProvider? = nil,
+        autoStartRedactionScan: Bool = true
+    ) {
         exitAnnotationEditing()
         guard selectionRect.width >= 2, selectionRect.height >= 2 else {
             updateVisualLayers()
@@ -254,14 +259,28 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
 
         let document = CanvasDocument(
             baseImageSize: cropped.pixelSize,
-            baseScaleFactor: cropped.scaleFactor
+            baseScaleFactor: cropped.scaleFactor,
+            redactionCandidates: initialCandidates
         )
-        let canvasView = AnnotationCanvasView(
-            frame: selectionRect,
-            backingStore: cropped,
-            document: document,
-            mode: .captureSelection
-        )
+        let canvasView: AnnotationCanvasView
+        if let redactionConfigProvider {
+            canvasView = AnnotationCanvasView(
+                frame: selectionRect,
+                backingStore: cropped,
+                document: document,
+                mode: .captureSelection,
+                redactionConfigProvider: redactionConfigProvider,
+                autoStartRedactionScan: autoStartRedactionScan
+            )
+        } else {
+            canvasView = AnnotationCanvasView(
+                frame: selectionRect,
+                backingStore: cropped,
+                document: document,
+                mode: .captureSelection,
+                autoStartRedactionScan: autoStartRedactionScan
+            )
+        }
         canvasView.layer?.borderWidth = 1.5
         canvasView.layer?.borderColor = NSColor.systemBlue.cgColor
         canvasView.delegate = self
