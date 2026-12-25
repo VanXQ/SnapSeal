@@ -257,6 +257,38 @@ private func expectRectApproximatelyEqual(
     #expect(VisionOCRService.formatReadingOrderText(from: []) == "")
 }
 
+@Test func readingOrderDoesNotTransitivelyMergeStackedLinesThroughTallHeader() {
+    // Tall header spanning y: 100..180 next to two vertically disjoint stacked lines
+    // where Line 2 starts slightly further left (x=195) than Line 1 (x=200).
+    let header = OCRRecognizedLine(text: "Header", pixelRect: CGRect(x: 20, y: 100, width: 140, height: 80))
+    let line1 = OCRRecognizedLine(text: "Line 1", pixelRect: CGRect(x: 200, y: 105, width: 120, height: 30))
+    let line2 = OCRRecognizedLine(text: "Line 2", pixelRect: CGRect(x: 195, y: 140, width: 120, height: 30))
+
+    let input = [line2, header, line1]
+    let sorted = VisionOCRService.sortLinesInReadingOrder(input)
+    #expect(sorted == [header, line1, line2])
+
+    let formatted = VisionOCRService.formatReadingOrderText(from: input)
+    #expect(formatted == "Header Line 1\nLine 2")
+}
+
+@Test func formatReadingOrderTextTrimsWhitespaceAndDropsWhitespaceOnlyLines() {
+    let lines = [
+        OCRRecognizedLine(text: "   \t\n  ", pixelRect: CGRect(x: 10, y: 20, width: 80, height: 24)),
+        OCRRecognizedLine(text: "  Hello  ", pixelRect: CGRect(x: 20, y: 100, width: 100, height: 24)),
+        OCRRecognizedLine(text: " \t ", pixelRect: CGRect(x: 130, y: 100, width: 40, height: 24)),
+        OCRRecognizedLine(text: "\tWorld\n", pixelRect: CGRect(x: 180, y: 102, width: 100, height: 24)),
+        OCRRecognizedLine(text: "   Second Row   ", pixelRect: CGRect(x: 20, y: 160, width: 160, height: 24))
+    ]
+
+    #expect(VisionOCRService.formatReadingOrderText(from: lines) == "Hello World\nSecond Row")
+    #expect(
+        VisionOCRService.formatReadingOrderText(from: [
+            OCRRecognizedLine(text: "   ", pixelRect: CGRect(x: 0, y: 0, width: 50, height: 20))
+        ]) == ""
+    )
+}
+
 // MARK: - Cancellation Tests
 
 @Test func preCancelledTaskThrowsCancellationErrorForOCRAndScan() async throws {

@@ -138,9 +138,13 @@ public enum VisionOCRService {
     }
 
     public static func formatReadingOrderText(from lines: [OCRRecognizedLine]) -> String {
-        let nonEmpty = lines.filter { !$0.text.isEmpty }
-        guard !nonEmpty.isEmpty else { return "" }
-        let rows = groupIntoVisualRows(nonEmpty, rect: \.pixelRect) { lhs, rhs in
+        let cleaned: [OCRRecognizedLine] = lines.compactMap { line in
+            let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return OCRRecognizedLine(text: trimmed, pixelRect: line.pixelRect)
+        }
+        guard !cleaned.isEmpty else { return "" }
+        let rows = groupIntoVisualRows(cleaned, rect: \.pixelRect) { lhs, rhs in
             lhs.text < rhs.text
         }
         return rows
@@ -166,8 +170,11 @@ public enum VisionOCRService {
 
             for observation in observations {
                 try Task.checkCancellation()
-                guard let top = observation.topCandidates(1).first,
-                      !top.string.isEmpty else {
+                guard let top = observation.topCandidates(1).first else {
+                    continue
+                }
+                let trimmedText = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedText.isEmpty else {
                     continue
                 }
                 let pixelRect = visionNormalizedRectToImagePixelRect(
@@ -178,7 +185,7 @@ public enum VisionOCRService {
                 guard pixelRect.width > 0, pixelRect.height > 0 else {
                     continue
                 }
-                recognizedLines.append(OCRRecognizedLine(text: top.string, pixelRect: pixelRect))
+                recognizedLines.append(OCRRecognizedLine(text: trimmedText, pixelRect: pixelRect))
             }
 
             let sortedLines = sortLinesInReadingOrder(recognizedLines)
@@ -214,23 +221,27 @@ public enum VisionOCRService {
                 let matches = SensitiveTextMatcher.matches(in: lineText, config: config)
                 for match in matches {
                     try Task.checkCancellation()
-                    let substringBox = (try? top.boundingBox(for: match.range))?.boundingBox
-                    let normalizedBox: CGRect
-                    if let substringBox,
-                       !substringBox.isNull,
-                       !substringBox.isInfinite,
-                       substringBox.width > 0,
-                       substringBox.height > 0 {
-                        normalizedBox = substringBox
+                    let substringPixelRect: CGRect
+                    if let substringBox = (try? top.boundingBox(for: match.range))?.boundingBox {
+                        substringPixelRect = visionNormalizedRectToImagePixelRect(
+                            substringBox,
+                            imageSize: imageSize,
+                            applyPadding: true
+                        )
                     } else {
-                        normalizedBox = observation.boundingBox
+                        substringPixelRect = .zero
                     }
 
-                    let pixelRect = visionNormalizedRectToImagePixelRect(
-                        normalizedBox,
-                        imageSize: imageSize,
-                        applyPadding: true
-                    )
+                    let pixelRect: CGRect
+                    if substringPixelRect.width > 0, substringPixelRect.height > 0 {
+                        pixelRect = substringPixelRect
+                    } else {
+                        pixelRect = visionNormalizedRectToImagePixelRect(
+                            observation.boundingBox,
+                            imageSize: imageSize,
+                            applyPadding: true
+                        )
+                    }
                     guard pixelRect.width > 0, pixelRect.height > 0 else {
                         continue
                     }
@@ -271,17 +282,18 @@ public enum VisionOCRService {
             guard cancelBox.register(request) else {
                 throw CancellationError()
             }
-            defer { cancelBox.clear() }
 
-            let handler = VNImageRequestHandler(
-                cgImage: backingStore.cgImage,
-                orientation: .up,
-                options: [:]
-            )
-
-            try Task.checkCancellation()
             do {
+                defer { cancelBox.clear() }
+                let handler = VNImageRequestHandler(
+                    cgImage: backingStore.cgImage,
+                    orientation: .up,
+                    options: [:]
+                )
+                try Task.checkCancellation()
                 try handler.perform([request])
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 if Task.isCancelled {
                     throw CancellationError()
@@ -323,10 +335,7 @@ public enum VisionOCRService {
             return abs(a.midY - b.midY) <= 1.0
         }
         let verticalOverlap = min(a.maxY, b.maxY) - max(a.minY, b.minY)
-        if verticalOverlap >= 0.5 * minHeight {
-            return true
-        }
-        return abs(a.midY - b.midY) <= 0.5 * minHeight
+        return verticalOverlap >= 0.5 * minHeight
     }
 
     private static func groupIntoVisualRows<Element>(
@@ -354,9 +363,11 @@ public enum VisionOCRService {
             var bestMidYDelta = CGFloat.greatestFiniteMagnitude
 
             for index in rows.indices {
-                let band = rows[index].representativeBand
-                if areOnSameVisualRow(band, r) {
-                    let delta = abs(band.midY - r.midY)
+                let fitsAllItems = rows[index].items.allSatisfy { existing in
+                    areOnSameVisualRow(rect(existing).standardized, r)
+                }
+                if fitsAllItems {
+                    let delta = abs(rows[index].representativeBand.midY - r.midY)
                     if delta < bestMidYDelta {
                         bestMidYDelta = delta
                         bestRowIndex = index
