@@ -234,3 +234,134 @@ private func makePipe() throws -> (readFD: Int32, writeFD: Int32) {
     #expect(response.ok == true)
     #expect(response.ocrResult == OCRResult(fullText: "", lines: []))
 }
+
+private func renderSyntheticTextImageForWorker(
+    width: Int,
+    height: Int,
+    lines: [(text: String, x: CGFloat, baselineFromBottom: CGFloat)],
+    fontName: String = "Menlo",
+    fontSize: CGFloat = 28
+) throws -> ImageBackingStore {
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    struct ContextError: Error {}
+    guard let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        throw ContextError()
+    }
+
+    context.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    let font = CTFontCreateWithName(fontName as CFString, fontSize, nil)
+    let black = CGColor(colorSpace: colorSpace, components: [0.05, 0.05, 0.05, 1.0])!
+
+    context.setAllowsAntialiasing(true)
+    context.setShouldAntialias(true)
+    context.textMatrix = .identity
+
+    for entry in lines {
+        let attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: black
+        ]
+        let attributed = NSAttributedString(
+            string: entry.text,
+            attributes: attributes as [NSAttributedString.Key: Any]
+        )
+        let ctLine = CTLineCreateWithAttributedString(attributed)
+        context.textPosition = CGPoint(x: entry.x, y: entry.baselineFromBottom)
+        CTLineDraw(ctLine, context)
+    }
+
+    guard let cgImage = context.makeImage() else {
+        throw ContextError()
+    }
+    return ImageBackingStore(cgImage: cgImage, scaleFactor: 2.0)
+}
+
+@Test func visionWorkerServerScanRedactionMapsDownscaledBoundingBoxesBackToOriginalPixelSpace() throws {
+    let (inRead, inWrite) = try makePipe()
+    let (outRead, outWrite) = try makePipe()
+    defer {
+        Darwin.close(inRead)
+        Darwin.close(outRead)
+        Darwin.close(outWrite)
+    }
+
+    // Render downscaled 1280x720 image with sensitive text in the lower-right region
+    // so both matches land well past x=900 / y=850 when mapped onto 2560x1440 original pixel space.
+    let downscaledImage = try renderSyntheticTextImageForWorker(
+        width: 1280,
+        height: 720,
+        lines: [
+            (text: "Key: \("SK-")proj-abc123def456ghi789jkl012", x: 360, baselineFromBottom: 250),
+            (text: "Contact: alice@corp.io", x: 520, baselineFromBottom: 140)
+        ],
+        fontName: "Menlo",
+        fontSize: 36
+    )
+    let extracted = try #require(VisionWorkerCodec.extractPremultipliedRGBABytes(from: downscaledImage.cgImage))
+    let header = VisionWorkerRequestHeader(
+        op: .scanRedaction,
+        width: 1280,
+        height: 720,
+        scaleFactor: 2.0,
+        bytesPerRow: extracted.bytesPerRow,
+        config: .default,
+        byteLength: extracted.0.count,
+        originalWidth: 2560,
+        originalHeight: 1440
+    )
+
+    // Write request on a background thread so a 1280x720 payload (~3.6 MB) never deadlocks the 64 KB pipe buffer!
+    let writerGroup = DispatchGroup()
+    writerGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer {
+            Darwin.close(inWrite)
+            writerGroup.leave()
+        }
+        try? VisionWorkerCodec.writeRequestFrame(to: inWrite, header: header, payload: extracted.0)
+    }
+
+    let exitCode = VisionWorkerServer.run(
+        inputFD: inRead,
+        outputFD: outWrite,
+        idleTimeoutSeconds: 10.0
+    )
+    writerGroup.wait()
+
+    #expect(exitCode == 0)
+
+    let response = try VisionWorkerCodec.readResponseFrame(from: outRead)
+    #expect(response.ok == true)
+
+    let candidates = try #require(response.candidates).map { $0.toCandidate() }
+    let keyCandidate = candidates.first { $0.ruleID == "openai-api-key" && $0.severity == .high }
+    let emailCandidate = candidates.first { $0.ruleID == "email-address" && $0.severity == .medium }
+
+    #expect(keyCandidate != nil)
+    #expect(emailCandidate != nil)
+
+    if let email = emailCandidate {
+        // Email sits in the lower-right region of the 1280x720 image -> MUST map past 1280x720 into 2560x1440 space.
+        #expect(email.pixelRect.minX > 1300)
+        #expect(email.pixelRect.maxX <= 2560)
+        #expect(email.pixelRect.minY > 950)
+        #expect(email.pixelRect.maxY <= 1440)
+    }
+    if let key = keyCandidate {
+        #expect(key.pixelRect.minX > 850)
+        #expect(key.pixelRect.maxX <= 2560)
+        #expect(key.pixelRect.minY > 750)
+        #expect(key.pixelRect.maxY <= 1440)
+    }
+}

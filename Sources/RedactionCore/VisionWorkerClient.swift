@@ -6,16 +6,45 @@ import os
 
 private actor AsyncSerialGate {
     private var isLocked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var nextWaiterID: UInt64 = 0
+    private var waiters: [(id: UInt64, continuation: CheckedContinuation<Void, Error>)] = []
 
-    func acquire() async {
+    func acquire() async throws {
+        try Task.checkCancellation()
         if !isLocked {
             isLocked = true
             return
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+
+        let waiterID = nextWaiterID
+        nextWaiterID &+= 1
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if !isLocked {
+                    isLocked = true
+                    continuation.resume(returning: ())
+                    return
+                }
+                waiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterID)
+            }
         }
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
     }
 
     func release() {
@@ -23,7 +52,7 @@ private actor AsyncSerialGate {
             isLocked = false
         } else {
             let next = waiters.removeFirst()
-            next.resume()
+            next.continuation.resume(returning: ())
         }
     }
 }
@@ -33,6 +62,7 @@ private final class WorkerProcessHandle: @unchecked Sendable {
     let process: Process
     let stdinPipe: Pipe
     let stdoutPipe: Pipe
+    private let pipesClosedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     init(
         generation: UInt64,
@@ -70,6 +100,12 @@ private final class WorkerProcessHandle: @unchecked Sendable {
     }
 
     func closePipes() {
+        let shouldClose = pipesClosedLock.withLock { closed -> Bool in
+            if closed { return false }
+            closed = true
+            return true
+        }
+        guard shouldClose else { return }
         try? stdinPipe.fileHandleForWriting.close()
         try? stdoutPipe.fileHandleForReading.close()
     }
@@ -81,6 +117,7 @@ internal final class VisionWorkerClient: Sendable {
     private struct State: Sendable {
         var executableURL: URL?
         var idleTimeoutSeconds: TimeInterval = 45
+        var configEpoch: UInt64 = 0
         var activeHandle: WorkerProcessHandle?
         var nextGeneration: UInt64 = 0
         var inFlightGeneration: UInt64?
@@ -102,6 +139,7 @@ internal final class VisionWorkerClient: Sendable {
             let changed = (state.executableURL != executableURL) || (state.idleTimeoutSeconds != idleTimeoutSeconds)
             state.executableURL = executableURL
             state.idleTimeoutSeconds = max(1, idleTimeoutSeconds)
+            state.configEpoch &+= 1
             guard changed || executableURL == nil else { return nil }
             let existing = state.activeHandle
             state.activeHandle = nil
@@ -123,6 +161,7 @@ internal final class VisionWorkerClient: Sendable {
 
     func shutdown() {
         let handleToClose: WorkerProcessHandle? = stateLock.withLock { state in
+            state.configEpoch &+= 1
             let existing = state.activeHandle
             state.activeHandle = nil
             if let existing {
@@ -204,7 +243,7 @@ internal final class VisionWorkerClient: Sendable {
         payload: Data
     ) async throws -> VisionWorkerResponse {
         try Task.checkCancellation()
-        await serialGate.acquire()
+        try await serialGate.acquire()
 
         do {
             try Task.checkCancellation()
@@ -278,16 +317,17 @@ internal final class VisionWorkerClient: Sendable {
 
             // Re-check cancellation right after registering in-flight generation.
             if cancelFlag.withLock({ $0 }) {
-                disposeHandle(handle, forceKill: true)
                 clearInFlight(generation: handle.generation)
+                disposeHandle(handle, forceKill: true)
                 return .failure(CancellationError())
             }
 
             do {
                 try VisionWorkerCodec.writeRequestFrame(to: handle.stdinFD, header: header, payload: payload)
                 let response = try VisionWorkerCodec.readResponseFrame(from: handle.stdoutFD)
-                let wasCancelled = finishInFlight(handle: handle, keepAlive: true)
+                let wasCancelled = finishInFlight(handle: handle, keepAlive: !cancelFlag.withLock({ $0 }))
                 if wasCancelled || cancelFlag.withLock({ $0 }) {
+                    clearInFlight(generation: handle.generation)
                     disposeHandle(handle, forceKill: true)
                     return .failure(CancellationError())
                 }
@@ -313,19 +353,25 @@ internal final class VisionWorkerClient: Sendable {
     }
 
     private func acquireOrSpawnHandle() throws -> (WorkerProcessHandle, wasReused: Bool) {
-        let lookup: (existing: WorkerProcessHandle?, stale: WorkerProcessHandle?, url: URL?, timeout: TimeInterval, nextGen: UInt64) =
-            stateLock.withLock { state in
-                if let existing = state.activeHandle, existing.isRunning {
-                    state.inFlightGeneration = existing.generation
-                    state.cancelledGeneration = nil
-                    return (existing, nil, state.executableURL, state.idleTimeoutSeconds, existing.generation)
-                }
-                let stale = state.activeHandle
-                state.activeHandle = nil
-                state.nextGeneration &+= 1
-                let gen = state.nextGeneration
-                return (nil, stale, state.executableURL, state.idleTimeoutSeconds, gen)
+        let lookup: (
+            existing: WorkerProcessHandle?,
+            stale: WorkerProcessHandle?,
+            url: URL?,
+            timeout: TimeInterval,
+            configEpoch: UInt64,
+            nextGen: UInt64
+        ) = stateLock.withLock { state in
+            if let existing = state.activeHandle, existing.isRunning {
+                state.inFlightGeneration = existing.generation
+                state.cancelledGeneration = nil
+                return (existing, nil, state.executableURL, state.idleTimeoutSeconds, state.configEpoch, existing.generation)
             }
+            let stale = state.activeHandle
+            state.activeHandle = nil
+            state.nextGeneration &+= 1
+            let gen = state.nextGeneration
+            return (nil, stale, state.executableURL, state.idleTimeoutSeconds, state.configEpoch, gen)
+        }
 
         if let stale = lookup.stale {
             stale.terminate(forceKill: false)
@@ -355,11 +401,37 @@ internal final class VisionWorkerClient: Sendable {
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.nullDevice
 
+        let gen = lookup.nextGen
+        let handle = WorkerProcessHandle(
+            generation: gen,
+            process: process,
+            stdinPipe: stdinPipe,
+            stdoutPipe: stdoutPipe
+        )
+
+        // Release parent-side pipe FDs promptly when an idle warm worker exits on timeout.
+        process.terminationHandler = { [weak self] _ in
+            guard let self else { return }
+            let handleToClose: WorkerProcessHandle? = self.stateLock.withLock { state in
+                guard state.activeHandle?.generation == gen,
+                      state.inFlightGeneration != gen else {
+                    return nil
+                }
+                let exiting = state.activeHandle
+                state.activeHandle = nil
+                return exiting
+            }
+            handleToClose?.closePipes()
+        }
+
         do {
             try process.run()
         } catch {
+            process.terminationHandler = nil
+            try? stdinPipe.fileHandleForReading.close()
             try? stdinPipe.fileHandleForWriting.close()
             try? stdoutPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
             throw VisionWorkerError.spawnFailed(error.localizedDescription)
         }
 
@@ -367,17 +439,19 @@ internal final class VisionWorkerClient: Sendable {
         try? stdinPipe.fileHandleForReading.close()
         try? stdoutPipe.fileHandleForWriting.close()
 
-        let handle = WorkerProcessHandle(
-            generation: lookup.nextGen,
-            process: process,
-            stdinPipe: stdinPipe,
-            stdoutPipe: stdoutPipe
-        )
-
-        stateLock.withLock { state in
+        let accepted: Bool = stateLock.withLock { state in
+            guard state.configEpoch == lookup.configEpoch, state.executableURL != nil else {
+                return false
+            }
             state.activeHandle = handle
             state.inFlightGeneration = handle.generation
             state.cancelledGeneration = nil
+            return true
+        }
+
+        guard accepted else {
+            disposeHandle(handle, forceKill: true)
+            throw VisionWorkerError.spawnFailed("Worker invalidated during spawn")
         }
 
         return (handle, wasReused: false)

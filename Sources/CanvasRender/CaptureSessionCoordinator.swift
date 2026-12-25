@@ -251,6 +251,8 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             targetWindow.makeFirstResponder(targetWindow.overlayView)
             activeOverlayView = targetWindow.overlayView
             CATransaction.commit()
+        } else if NSApp?.isActive != true {
+            NSApp?.activate(ignoringOtherApps: true)
         }
     }
 
@@ -335,6 +337,9 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         activeOverlayView = view
         view.setActive(true, initialGlobalMouseLocation: nil)
 
+        if NSApp?.isActive != true {
+            NSApp?.activate(ignoringOtherApps: true)
+        }
         if let window = view.window {
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(view)

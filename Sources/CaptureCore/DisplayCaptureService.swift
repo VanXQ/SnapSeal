@@ -271,6 +271,7 @@ public struct DisplayCaptureService: Sendable {
             } catch {
                 throw Self.mapCaptureError(error)
             }
+            try Task.checkCancellation()
             SCDisplayCache.shared.store(freshShareable.displays)
 
             let freshDisplaysByID = Dictionary(
