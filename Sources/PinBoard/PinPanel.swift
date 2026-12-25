@@ -77,6 +77,33 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    var isCurrentlyEditing: Bool {
+        annotationCanvasView != nil
+    }
+
+    func commitActiveInlineTextIfNeeded() {
+        guard let canvasView = annotationCanvasView else { return }
+        canvasView.commitActiveTextIfNeeded()
+        pinDelegate?.pinPanel(self, didUpdateDocument: canvasView.document)
+    }
+
+    func restoreEditingFocusIfNeeded() {
+        guard let canvasView = annotationCanvasView else { return }
+        if !(firstResponder is NSTextView) {
+            makeFirstResponder(canvasView)
+        }
+    }
+
+    func requestCopyFromMenu() {
+        commitActiveInlineTextIfNeeded()
+        pinDelegate?.pinPanelDidRequestCopy(self)
+    }
+
+    func requestSaveFromMenu() {
+        commitActiveInlineTextIfNeeded()
+        pinDelegate?.pinPanelDidRequestSave(self)
+    }
+
     func apply(item: PinItem) {
         var effectiveItem = item
 
@@ -257,19 +284,11 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
     }
 
     func toolbarDidRequestSave() {
-        if let canvasView = annotationCanvasView {
-            canvasView.commitActiveTextIfNeeded()
-            pinDelegate?.pinPanel(self, didUpdateDocument: canvasView.document)
-        }
-        pinDelegate?.pinPanelDidRequestSave(self)
+        requestSaveFromMenu()
     }
 
     func toolbarDidRequestCopy() {
-        if let canvasView = annotationCanvasView {
-            canvasView.commitActiveTextIfNeeded()
-            pinDelegate?.pinPanel(self, didUpdateDocument: canvasView.document)
-        }
-        pinDelegate?.pinPanelDidRequestCopy(self)
+        requestCopyFromMenu()
     }
 
     func toolbarDidRequestFinish() {
@@ -360,8 +379,12 @@ final class PinContentView: NSView {
         let bounds = self.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
 
-        let cornerRadius: CGFloat = item.isCollapsed ? 10.0 : 4.0
         ctx.clear(bounds)
+        if item.isEditing {
+            return
+        }
+
+        let cornerRadius: CGFloat = item.isCollapsed ? 10.0 : 4.0
 
         let clipPath = CGPath(
             roundedRect: bounds,
@@ -427,6 +450,7 @@ final class PinContentView: NSView {
               !item.isEditing,
               let panel = pinPanel,
               let app,
+              (app.keyWindow as? PinPanel)?.isCurrentlyEditing != true,
               app.isActive || app.keyWindow is PinPanel else {
             return
         }
@@ -476,7 +500,7 @@ final class PinContentView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard let panel = pinPanel else { return }
+        guard !item.isEditing, let panel = pinPanel else { return }
 
         if event.hasPreciseScrollingDeltas, !event.momentumPhase.isEmpty {
             return
@@ -588,7 +612,9 @@ final class PinContentView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         if let panel = pinPanel {
             panel.makeKeyAndOrderFront(nil)
-            panel.makeFirstResponder(self)
+            if !item.isEditing {
+                panel.makeFirstResponder(self)
+            }
         }
         return buildContextMenu()
     }
@@ -596,8 +622,13 @@ final class PinContentView: NSView {
     override func rightMouseDown(with event: NSEvent) {
         guard let panel = pinPanel else { return }
         panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(self)
+        if !item.isEditing {
+            panel.makeFirstResponder(self)
+        }
         NSMenu.popUpContextMenu(buildContextMenu(), with: event, for: self)
+        if item.isEditing {
+            panel.restoreEditingFocusIfNeeded()
+        }
     }
 
     private func buildContextMenu() -> NSMenu {
@@ -672,12 +703,12 @@ final class PinContentView: NSView {
 
     @objc private func handleCopyMenuAction(_ sender: Any?) {
         guard let panel = pinPanel else { return }
-        panel.pinDelegate?.pinPanelDidRequestCopy(panel)
+        panel.requestCopyFromMenu()
     }
 
     @objc private func handleSaveMenuAction(_ sender: Any?) {
         guard let panel = pinPanel else { return }
-        panel.pinDelegate?.pinPanelDidRequestSave(panel)
+        panel.requestSaveFromMenu()
     }
 
     @objc private func handleToggleCollapseMenuAction(_ sender: Any?) {

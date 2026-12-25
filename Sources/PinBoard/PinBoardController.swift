@@ -12,6 +12,11 @@ import UniformTypeIdentifiers
 public final class PinBoardController: NSObject, PinPanelDelegate {
     private var store: PinBoardStore
     private var panelsByID: [UUID: PinPanel] = [:]
+    private var previousFrontmostAppBeforeEditing: NSRunningApplication?
+
+    private var hasEditingPin: Bool {
+        store.activePins.contains { $0.isEditing }
+    }
 
     public var activePinCount: Int {
         store.activePins.count
@@ -97,6 +102,18 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             if let item = store.pin(for: id) {
                 panelsByID[id]?.apply(item: item)
             }
+        }
+    }
+
+    public func invalidateAll() {
+        let panels = Array(panelsByID.values)
+        panelsByID.removeAll()
+        previousFrontmostAppBeforeEditing = nil
+        for panel in panels {
+            panel.pinDelegate = nil
+            panel.invalidate()
+            panel.orderOut(nil)
+            panel.close()
         }
     }
 
@@ -275,19 +292,24 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     func pinPanelDidToggleCollapse(_ panel: PinPanel) {
+        let wasEditing = hasEditingPin
         if let updated = store.toggleCollapse(id: panel.pinID) {
             panel.apply(item: updated)
         }
+        syncAppActivationForEditingTransition(wasEditing: wasEditing)
     }
 
     func pinPanelDidToggleClickThrough(_ panel: PinPanel) {
+        let wasEditing = hasEditingPin
         if let updated = store.toggleClickThrough(id: panel.pinID) {
             panel.apply(item: updated)
         }
+        syncAppActivationForEditingTransition(wasEditing: wasEditing)
     }
 
     func pinPanelDidToggleEditing(_ panel: PinPanel) {
         guard let current = store.pin(for: panel.pinID) else { return }
+        let wasEditing = hasEditingPin
         if !current.isEditing {
             let otherEditingIDs = store.activePins
                 .filter { $0.id != panel.pinID && $0.isEditing }
@@ -299,7 +321,13 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             }
         }
         if let updated = store.toggleEditing(id: panel.pinID) {
+            if !wasEditing && updated.isEditing {
+                syncAppActivationForEditingTransition(wasEditing: false)
+            }
             panel.apply(item: updated)
+            if wasEditing && !hasEditingPin {
+                syncAppActivationForEditingTransition(wasEditing: true)
+            }
         }
     }
 
@@ -320,15 +348,40 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     func pinPanelDidRequestClose(_ panel: PinPanel) {
+        let wasEditing = hasEditingPin
+        panel.commitActiveInlineTextIfNeeded()
         panelsByID.removeValue(forKey: panel.pinID)
         panel.pinDelegate = nil
         panel.invalidate()
         panel.orderOut(nil)
         panel.close()
         store.closePin(id: panel.pinID)
+        syncAppActivationForEditingTransition(wasEditing: wasEditing)
     }
 
     // MARK: - Private Helpers
+
+    private func syncAppActivationForEditingTransition(wasEditing: Bool) {
+        let isNowEditing = hasEditingPin
+        if !wasEditing && isNowEditing {
+            if previousFrontmostAppBeforeEditing == nil,
+               let frontmost = NSWorkspace.shared.frontmostApplication,
+               frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previousFrontmostAppBeforeEditing = frontmost
+            }
+            NSApp?.activate(ignoringOtherApps: true)
+        } else if wasEditing && !isNowEditing {
+            restorePreviousFrontmostAppAfterEditing()
+        }
+    }
+
+    private func restorePreviousFrontmostAppAfterEditing() {
+        guard let app = previousFrontmostAppBeforeEditing else { return }
+        previousFrontmostAppBeforeEditing = nil
+        if !app.isTerminated {
+            _ = app.activate()
+        }
+    }
 
     private func presentPanel(for item: PinItem) {
         let panel = PinPanel(item: item)

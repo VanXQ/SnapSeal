@@ -239,3 +239,20 @@ private func samplePixel(in image: CGImage, x: Int, y: Int) -> RGBA8 {
     let restoredCenter = samplePixel(in: compositedRestored.cgImage, x: 100, y: 60)
     #expect(restoredCenter == originalCenter)
 }
+
+@Test func pinItemInitNormalizesImpossibleEditingState() {
+    let backing = makeSolidBacking(width: 200, height: 120, scale: 2.0)
+    let item = PinItem(
+        backingStore: backing,
+        isClickThrough: true,
+        isCollapsed: true,
+        isEditing: true,
+        lastFrameOnScreen: CGRect(x: 10, y: 20, width: 100, height: 60),
+        expandedFrameBeforeCollapse: CGRect(x: 10, y: 20, width: 100, height: 60)
+    )
+
+    #expect(item.isEditing == true)
+    #expect(item.isCollapsed == false)
+    #expect(item.isClickThrough == false)
+    #expect(item.expandedFrameBeforeCollapse == nil)
+}

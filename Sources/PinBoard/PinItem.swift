@@ -52,10 +52,10 @@ public struct PinItem: Sendable, Identifiable {
         self.zoom = min(Self.maxZoom, max(Self.minZoom, safeZoom))
         let safeOpacity = opacity.isFinite ? opacity : 1.0
         self.opacity = min(Self.maxOpacity, max(Self.minOpacity, safeOpacity))
-        self.isClickThrough = isClickThrough
-        self.isCollapsed = isCollapsed
         self.isEditing = isEditing
+        self.isClickThrough = isEditing ? false : isClickThrough
+        self.isCollapsed = isEditing ? false : isCollapsed
         self.lastFrameOnScreen = lastFrameOnScreen.standardized
-        self.expandedFrameBeforeCollapse = expandedFrameBeforeCollapse?.standardized
+        self.expandedFrameBeforeCollapse = isEditing ? nil : expandedFrameBeforeCollapse?.standardized
     }
 }
