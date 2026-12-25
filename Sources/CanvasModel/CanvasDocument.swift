@@ -115,7 +115,7 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable {
     public func coverageRatio(of candidate: RedactionCandidate) -> CGFloat {
         let target = candidate.pixelRect.standardized
         guard Self.isValidFinitePositiveRect(target) else { return 0 }
-        let targetArea = target.size.width * target.size.height
+        let targetArea = (target.maxX - target.minX) * (target.maxY - target.minY)
         guard targetArea.isFinite, targetArea > 0 else { return 0 }
 
         struct Box {
@@ -198,7 +198,14 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable {
         _ candidate: RedactionCandidate,
         threshold: CGFloat = defaultRedactionCoverageThreshold
     ) -> Bool {
-        coverageRatio(of: candidate) >= threshold
+        guard threshold.isFinite else { return false }
+        let ratio = coverageRatio(of: candidate)
+        if threshold <= 0 {
+            return ratio >= 0
+        }
+        guard ratio > 0 else { return false }
+        let tolerance = min(CGFloat(1e-9), threshold * 1e-9)
+        return ratio + tolerance >= threshold
     }
 
     public func uncoveredCandidates(
@@ -249,7 +256,13 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable {
             && rect.origin.y.isFinite
             && rect.size.width.isFinite
             && rect.size.height.isFinite
+            && rect.minX.isFinite
+            && rect.maxX.isFinite
+            && rect.minY.isFinite
+            && rect.maxY.isFinite
             && rect.size.width > 0
             && rect.size.height > 0
+            && rect.maxX > rect.minX
+            && rect.maxY > rect.minY
     }
 }

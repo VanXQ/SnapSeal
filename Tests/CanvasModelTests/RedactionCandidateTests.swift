@@ -415,3 +415,143 @@ import Testing
     #expect(stack.current.redactionCandidates == scanned)
     #expect(stack.current.uncoveredCandidates() == scanned)
 }
+
+@Test func coverageRatioAndThresholdHandleFloatingPointPrecisionAndEdgeRects() {
+    // Fractional 60% boundary case 1: CGRect(x: 0, y: 13.3, width: 100, height: 19) with width 60
+    let fracCandidate1 = RedactionCandidate(
+        ruleID: "token-1",
+        label: "Token 1",
+        matchedText: "tok_1",
+        pixelRect: CGRect(x: 0, y: 13.3, width: 100, height: 19),
+        severity: .high
+    )
+    var doc = CanvasDocument(
+        baseImageSize: CGSize(width: 1200, height: 800),
+        baseScaleFactor: 2.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: CGRect(x: 0, y: 13.3, width: 60, height: 19),
+                    style: .smartFill,
+                    source: .manual,
+                    severity: nil
+                )
+            )
+        ],
+        redactionCandidates: [fracCandidate1]
+    )
+    #expect(abs(doc.coverageRatio(of: fracCandidate1) - 0.6) < 1e-9)
+    #expect(doc.isCandidateCovered(fracCandidate1))
+
+    // Fractional 60% boundary case 2: CGRect(x: 512.7, y: 13.3, width: 29, height: 19) with width 29 * 0.6
+    let fracCandidate2 = RedactionCandidate(
+        ruleID: "token-2",
+        label: "Token 2",
+        matchedText: "tok_2",
+        pixelRect: CGRect(x: 512.7, y: 13.3, width: 29, height: 19),
+        severity: .high
+    )
+    doc.redactionCandidates = [fracCandidate2]
+    doc.items = [
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 512.7, y: 13.3, width: 29 * 0.6, height: 19),
+                style: .smartFill,
+                source: .manual,
+                severity: nil
+            )
+        )
+    ]
+    #expect(abs(doc.coverageRatio(of: fracCandidate2) - 0.6) < 1e-9)
+    #expect(doc.isCandidateCovered(fracCandidate2))
+
+    // Threshold edge guards: non-finite thresholds return false, zero coverage stays uncovered for tiny positive threshold
+    #expect(!doc.isCandidateCovered(fracCandidate2, threshold: .nan))
+    #expect(!doc.isCandidateCovered(fracCandidate2, threshold: .infinity))
+    #expect(!doc.isCandidateCovered(fracCandidate2, threshold: -.infinity))
+    doc.items = []
+    #expect(!doc.isCandidateCovered(fracCandidate2, threshold: 1e-12))
+    #expect(doc.isCandidateCovered(fracCandidate2, threshold: 0))
+
+    // applyRedactionCandidates(threshold: 1.0) idempotency on fractional CGRect(x: 0.1, y: 13.3, width: 10, height: 19)
+    let fracFullCandidate = RedactionCandidate(
+        ruleID: "token-full",
+        label: "Token Full",
+        matchedText: "tok_full",
+        pixelRect: CGRect(x: 0.1, y: 13.3, width: 10, height: 19),
+        severity: .high
+    )
+    doc.redactionCandidates = [fracFullCandidate]
+    doc.items = []
+    let firstApplied = doc.applyRedactionCandidates(style: .smartFill, threshold: 1.0)
+    #expect(firstApplied == 1)
+    #expect(doc.coverageRatio(of: fracFullCandidate) == 1.0)
+    #expect(doc.isCandidateCovered(fracFullCandidate, threshold: 1.0))
+    let secondApplied = doc.applyRedactionCandidates(style: .smartFill, threshold: 1.0)
+    #expect(secondApplied == 0)
+    #expect(doc.items.count == 1)
+
+    // Negative-width/height .redaction rects inside doc.items standardize cleanly
+    let stdCandidate = RedactionCandidate(
+        ruleID: "neg-rect-test",
+        label: "Neg Rect",
+        matchedText: "secret",
+        pixelRect: CGRect(x: 10, y: 20, width: 100, height: 20),
+        severity: .medium
+    )
+    doc.redactionCandidates = [stdCandidate]
+    doc.items = [
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 90, y: 40, width: -80, height: -20),
+                style: .blur,
+                source: .manual,
+                severity: nil
+            )
+        )
+    ]
+    #expect(abs(doc.coverageRatio(of: stdCandidate) - 0.8) < 1e-9)
+    #expect(doc.isCandidateCovered(stdCandidate))
+
+    // CGRect.infinite, CGRect.null, and overflowed maxX/maxY rects are rejected safely
+    let overflowRect = CGRect(
+        x: CGFloat.greatestFiniteMagnitude,
+        y: 0,
+        width: CGFloat.greatestFiniteMagnitude,
+        height: 20
+    )
+    let infiniteCandidate = RedactionCandidate(
+        ruleID: "inf",
+        label: "Inf",
+        matchedText: "",
+        pixelRect: .infinite,
+        severity: .high
+    )
+    let nullCandidate = RedactionCandidate(
+        ruleID: "null",
+        label: "Null",
+        matchedText: "",
+        pixelRect: .null,
+        severity: .high
+    )
+    let overflowCandidate = RedactionCandidate(
+        ruleID: "overflow",
+        label: "Overflow",
+        matchedText: "",
+        pixelRect: overflowRect,
+        severity: .high
+    )
+
+    doc.items = [
+        AnnotationItem(payload: .redaction(rect: .infinite, style: .smartFill, source: .manual, severity: nil)),
+        AnnotationItem(payload: .redaction(rect: .null, style: .smartFill, source: .manual, severity: nil)),
+        AnnotationItem(payload: .redaction(rect: overflowRect, style: .smartFill, source: .manual, severity: nil))
+    ]
+    #expect(doc.coverageRatio(of: stdCandidate) == 0)
+    #expect(doc.coverageRatio(of: infiniteCandidate) == 0)
+    #expect(doc.coverageRatio(of: nullCandidate) == 0)
+    #expect(doc.coverageRatio(of: overflowCandidate) == 0)
+
+    doc.redactionCandidates = [infiniteCandidate, nullCandidate, overflowCandidate]
+    #expect(doc.applyRedactionCandidates(style: .smartFill) == 0)
+}
