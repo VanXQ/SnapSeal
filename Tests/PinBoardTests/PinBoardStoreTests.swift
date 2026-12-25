@@ -150,3 +150,30 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     #expect(store.updateFrame(id: item.id, frame: CGRect(x: 0, y: 0, width: 0, height: 100)) == nil)
     #expect(store.pin(for: item.id)?.lastFrameOnScreen == CGRect(x: 80, y: 90, width: 200, height: 100))
 }
+
+@Test func movingCollapsedBadgePreservesNewTopLeftAnchorOnExpand() {
+    var store = PinBoardStore()
+    let item = store.addPin(backingStore: makePinBacking(width: 400, height: 200, scale: 2.0), initialOrigin: CGPoint(x: 100, y: 200))
+
+    let collapsed = store.toggleCollapse(id: item.id)!
+    #expect(collapsed.lastFrameOnScreen == CGRect(x: 100, y: 252, width: 48, height: 48))
+
+    // Drag collapsed 48x48 badge to a new location (top-left is now x=400, maxY=548).
+    let movedBadge = store.updateFrame(id: item.id, frame: CGRect(x: 400, y: 500, width: 48, height: 48))!
+    #expect(movedBadge.lastFrameOnScreen == CGRect(x: 400, y: 500, width: 48, height: 48))
+
+    // Expanding anchors top-left at (400, 548) -> origin (400, 448), size (200, 100).
+    let expanded = store.toggleCollapse(id: item.id)!
+    #expect(expanded.isCollapsed == false)
+    #expect(expanded.lastFrameOnScreen == CGRect(x: 400, y: 448, width: 200, height: 100))
+}
+
+@Test func pinBaseLogicalSizeAndInitialFrameDeriveFromDocument() {
+    var store = PinBoardStore()
+    let backing = makePinBacking(width: 400, height: 200, scale: 2.0)
+    let customDoc = CanvasDocument(baseImageSize: CGSize(width: 600, height: 300), baseScaleFactor: 2.0)
+
+    let item = store.addPin(backingStore: backing, document: customDoc, initialOrigin: CGPoint(x: 20, y: 30))
+    #expect(item.baseLogicalSize == CGSize(width: 300, height: 150))
+    #expect(item.lastFrameOnScreen == CGRect(x: 20, y: 30, width: 300, height: 150))
+}

@@ -5,15 +5,18 @@ import Testing
 @Test func hexColorParserRecognizes3And6And8DigitHex() {
     let red3 = ClipboardContentRenderer.parseHexColor("#F00")
     #expect(red3 != nil)
+    #expect(red3?.hexString == "#FF0000")
     #expect(abs((red3?.red ?? 0) - 1.0) < 0.01)
     #expect(abs((red3?.green ?? 1) - 0.0) < 0.01)
 
     let accent6 = ClipboardContentRenderer.parseHexColor("  #1E88E5 \n")
     #expect(accent6 != nil)
+    #expect(accent6?.hexString == "#1E88E5")
     #expect(abs((accent6?.blue ?? 0) - (0xE5 / 255.0)) < 0.01)
 
     let alpha8 = ClipboardContentRenderer.parseHexColor("#1E88E580")
     #expect(alpha8 != nil)
+    #expect(alpha8?.hexString == "#1E88E580")
     #expect(abs((alpha8?.alpha ?? 0) - (0x80 / 255.0)) < 0.01)
 
     #expect(ClipboardContentRenderer.parseHexColor("not-a-color") == nil)

@@ -5,26 +5,26 @@ import Foundation
 
 /// Parsed sRGB hex color components in `[0, 1]`.
 public struct ParsedHexColor: Sendable, Equatable {
+    public let hexString: String
     public let red: CGFloat
     public let green: CGFloat
     public let blue: CGFloat
     public let alpha: CGFloat
-    public let normalizedHex: String
     public let hasExplicitAlpha: Bool
 
     public init(
+        hexString: String,
         red: CGFloat,
         green: CGFloat,
         blue: CGFloat,
         alpha: CGFloat,
-        normalizedHex: String,
         hasExplicitAlpha: Bool = false
     ) {
+        self.hexString = hexString
         self.red = red
         self.green = green
         self.blue = blue
         self.alpha = alpha
-        self.normalizedHex = normalizedHex
         self.hasExplicitAlpha = hasExplicitAlpha
     }
 }
@@ -101,11 +101,11 @@ public enum ClipboardContentRenderer {
         }
 
         return ParsedHexColor(
+            hexString: normalized,
             red: CGFloat(rByte) / 255.0,
             green: CGFloat(gByte) / 255.0,
             blue: CGFloat(bByte) / 255.0,
             alpha: CGFloat(aByte) / 255.0,
-            normalizedHex: normalized,
             hasExplicitAlpha: hasAlpha
         )
     }
@@ -213,7 +213,7 @@ public enum ClipboardContentRenderer {
         let subtitleFont = makeSystemFont(size: 11)
 
         drawText(
-            color.normalizedHex,
+            color.hexString,
             in: CGRect(x: 12, y: 27, width: size.width - 24, height: 22),
             font: hexFont,
             color: primaryTextColor,

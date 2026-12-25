@@ -30,10 +30,14 @@ public struct PinBoardStore: Sendable {
             x: initialOrigin.x.isFinite ? initialOrigin.x : 0,
             y: initialOrigin.y.isFinite ? initialOrigin.y : 0
         )
-        let frame = CGRect(origin: safeOrigin, size: backingStore.logicalSize).standardized
+        let resolvedDocument = document ?? CanvasDocument(
+            baseImageSize: backingStore.pixelSize,
+            baseScaleFactor: backingStore.scaleFactor
+        )
+        let frame = CGRect(origin: safeOrigin, size: resolvedDocument.logicalSize).standardized
         let item = PinItem(
             backingStore: backingStore,
-            document: document,
+            document: resolvedDocument,
             lastFrameOnScreen: frame
         )
         activePins.append(item)
@@ -125,20 +129,23 @@ public struct PinBoardStore: Sendable {
         }
 
         if activePins[index].isCollapsed {
-            activePins[index].isCollapsed = false
-            if let restoredFrame = activePins[index].expandedFrameBeforeCollapse {
-                activePins[index].lastFrameOnScreen = restoredFrame.standardized
+            let current = activePins[index].lastFrameOnScreen.standardized
+            let expandedSize: CGSize
+            if let previous = activePins[index].expandedFrameBeforeCollapse {
+                expandedSize = previous.standardized.size
             } else {
-                let current = activePins[index].lastFrameOnScreen.standardized
-                let width = max(1, activePins[index].baseLogicalSize.width * activePins[index].zoom)
-                let height = max(1, activePins[index].baseLogicalSize.height * activePins[index].zoom)
-                activePins[index].lastFrameOnScreen = CGRect(
-                    x: current.minX,
-                    y: current.maxY - height,
-                    width: width,
-                    height: height
-                ).standardized
+                expandedSize = CGSize(
+                    width: max(1, activePins[index].baseLogicalSize.width * activePins[index].zoom),
+                    height: max(1, activePins[index].baseLogicalSize.height * activePins[index].zoom)
+                )
             }
+            activePins[index].isCollapsed = false
+            activePins[index].lastFrameOnScreen = CGRect(
+                x: current.minX,
+                y: current.maxY - expandedSize.height,
+                width: expandedSize.width,
+                height: expandedSize.height
+            ).standardized
             activePins[index].expandedFrameBeforeCollapse = nil
         } else {
             let expandedFrame = activePins[index].lastFrameOnScreen.standardized

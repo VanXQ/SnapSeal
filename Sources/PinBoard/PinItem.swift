@@ -22,7 +22,7 @@ public struct PinItem: Sendable, Identifiable {
     public var expandedFrameBeforeCollapse: CGRect?
 
     public var baseLogicalSize: CGSize {
-        backingStore.logicalSize
+        document.logicalSize
     }
 
     public init(
