@@ -1,0 +1,236 @@
+import CanvasModel
+import CoreGraphics
+import CoreText
+import Darwin
+import Foundation
+import Testing
+@testable import RedactionCore
+
+// MARK: - Helpers
+
+private func makeSolidBackingStore(
+    width: Int,
+    height: Int,
+    r: UInt8 = 0x22,
+    g: UInt8 = 0x88,
+    b: UInt8 = 0xDD,
+    a: UInt8 = 0xFF,
+    scaleFactor: CGFloat = 2.0
+) throws -> ImageBackingStore {
+    let bytesPerRow = width * 4
+    var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+    for idx in stride(from: 0, to: pixels.count, by: 4) {
+        pixels[idx] = r
+        pixels[idx + 1] = g
+        pixels[idx + 2] = b
+        pixels[idx + 3] = a
+    }
+
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let cgImage: CGImage? = pixels.withUnsafeMutableBytes { rawBuffer in
+        guard let base = rawBuffer.baseAddress,
+              let context = CGContext(
+                  data: base,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: bitmapInfo
+              ) else {
+            return nil
+        }
+        return context.makeImage()
+    }
+
+    struct ImageCreationError: Error {}
+    guard let cgImage else { throw ImageCreationError() }
+    return ImageBackingStore(cgImage: cgImage, scaleFactor: scaleFactor)
+}
+
+private func makePipe() throws -> (readFD: Int32, writeFD: Int32) {
+    var fds: [Int32] = [-1, -1]
+    struct PipeError: Error {}
+    guard Darwin.pipe(&fds) == 0 else {
+        throw PipeError()
+    }
+    return (fds[0], fds[1])
+}
+
+// MARK: - Binary Codec & Pixel Round-Trip Tests
+
+@Test func visionWorkerCodecRoundTripsRequestResponseAndRGBAPixelsOverPOSIXPipe() throws {
+    let backing = try makeSolidBackingStore(width: 16, height: 12, r: 0x34, g: 0x99, b: 0xEE, a: 0xFF, scaleFactor: 2.0)
+
+    let extracted = try #require(VisionWorkerCodec.extractPremultipliedRGBABytes(from: backing.cgImage))
+    #expect(extracted.bytesPerRow == 16 * 4)
+    #expect(extracted.0.count == 16 * 12 * 4)
+
+    // Reconstruct CGImage and confirm dimensions & pixel fidelity
+    let reconstructed = try #require(
+        VisionWorkerCodec.makeCGImage(
+            from: extracted.0,
+            width: 16,
+            height: 12,
+            bytesPerRow: extracted.bytesPerRow
+        )
+    )
+    #expect(reconstructed.width == 16)
+    #expect(reconstructed.height == 12)
+    let reExtracted = try #require(VisionWorkerCodec.extractPremultipliedRGBABytes(from: reconstructed))
+    #expect(reExtracted.0 == extracted.0)
+
+    // Pipe round-trip for Request + OCRResult response + RedactionCandidate response
+    let (reqRead, reqWrite) = try makePipe()
+    let (resRead, resWrite) = try makePipe()
+    defer {
+        Darwin.close(reqRead)
+        Darwin.close(reqWrite)
+        Darwin.close(resRead)
+        Darwin.close(resWrite)
+    }
+
+    let requestHeader = VisionWorkerRequestHeader(
+        op: .scanRedaction,
+        width: 16,
+        height: 12,
+        scaleFactor: 2.0,
+        bytesPerRow: extracted.bytesPerRow,
+        config: .default,
+        byteLength: extracted.0.count,
+        originalWidth: 32,
+        originalHeight: 24
+    )
+    try VisionWorkerCodec.writeRequestFrame(to: reqWrite, header: requestHeader, payload: extracted.0)
+    let (decodedHeader, decodedPayload) = try VisionWorkerCodec.readRequestFrame(from: reqRead)
+    #expect(decodedHeader == requestHeader)
+    #expect(decodedPayload == extracted.0)
+
+    let expectedOCR = OCRResult(
+        fullText: "Hello SnapSeal\nLine Two",
+        lines: [
+            OCRRecognizedLine(text: "Hello SnapSeal", pixelRect: CGRect(x: 10, y: 20, width: 140, height: 24)),
+            OCRRecognizedLine(text: "Line Two", pixelRect: CGRect(x: 10, y: 60, width: 90, height: 22))
+        ]
+    )
+    let ocrResponse = VisionWorkerResponse(ok: true, ocrResult: expectedOCR)
+    try VisionWorkerCodec.writeResponseFrame(to: resWrite, response: ocrResponse)
+    let decodedOCRResponse = try VisionWorkerCodec.readResponseFrame(from: resRead)
+    #expect(decodedOCRResponse == ocrResponse)
+
+    let candidate = RedactionCandidate(
+        ruleID: "email-address",
+        label: "Email",
+        matchedText: "alice@corp.io",
+        pixelRect: CGRect(x: 42, y: 84, width: 180, height: 28),
+        severity: .medium
+    )
+    let scanResponse = VisionWorkerResponse(ok: true, candidates: [RedactionCandidateDTO(from: candidate)])
+    try VisionWorkerCodec.writeResponseFrame(to: resWrite, response: scanResponse)
+    let decodedScanResponse = try VisionWorkerCodec.readResponseFrame(from: resRead)
+    #expect(decodedScanResponse == scanResponse)
+    #expect(decodedScanResponse.candidates?.map { $0.toCandidate() } == [candidate])
+}
+
+// MARK: - 2560px Scan Downscale Tests
+
+@Test func downscaledForScanningPreservesSmallImagesAndDownscalesOversizedProportionally() throws {
+    // 1. <= 2560px image is returned untouched (same CGImage reference, zero copy)
+    let exact2560 = try makeSolidBackingStore(width: 2560, height: 1440, scaleFactor: 2.0)
+    let unchanged = VisionOCRService.downscaledForScanning(exact2560)
+    #expect(unchanged === exact2560.cgImage)
+    #expect(unchanged.width == 2560)
+    #expect(unchanged.height == 1440)
+
+    // 2. 4608x2592 (16:9 5K-class Retina display) downscales proportionally to exact 2560x1440
+    let large5K = try makeSolidBackingStore(width: 4608, height: 2592, scaleFactor: 2.0)
+    let downscaled = VisionOCRService.downscaledForScanning(large5K)
+    #expect(downscaled !== large5K.cgImage)
+    #expect(downscaled.width == 2560)
+    #expect(downscaled.height == 1440)
+}
+
+// MARK: - VisionWorkerServer Idle Timeout & EOF Exit Tests
+
+@Test func visionWorkerServerExitsCleanlyOnIdleTimeout() throws {
+    let (inRead, inWrite) = try makePipe()
+    let (outRead, outWrite) = try makePipe()
+    defer {
+        Darwin.close(inRead)
+        Darwin.close(inWrite)
+        Darwin.close(outRead)
+        Darwin.close(outWrite)
+    }
+
+    let start = Date()
+    let exitCode = VisionWorkerServer.run(
+        inputFD: inRead,
+        outputFD: outWrite,
+        idleTimeoutSeconds: 0.05
+    )
+    let elapsed = Date().timeIntervalSince(start)
+
+    #expect(exitCode == 0)
+    #expect(elapsed < 2.0)
+}
+
+@Test func visionWorkerServerExitsCleanlyOnImmediateEOF() throws {
+    let (inRead, inWrite) = try makePipe()
+    let (outRead, outWrite) = try makePipe()
+    defer {
+        Darwin.close(inRead)
+        Darwin.close(outRead)
+        Darwin.close(outWrite)
+    }
+
+    // Close write end immediately so poll sees EOF/POLLHUP
+    Darwin.close(inWrite)
+
+    let start = Date()
+    let exitCode = VisionWorkerServer.run(
+        inputFD: inRead,
+        outputFD: outWrite,
+        idleTimeoutSeconds: 10.0
+    )
+    let elapsed = Date().timeIntervalSince(start)
+
+    #expect(exitCode == 0)
+    #expect(elapsed < 1.0)
+}
+
+@Test func visionWorkerServerHandlesRequestFrameAndExitsOnEOF() throws {
+    let (inRead, inWrite) = try makePipe()
+    let (outRead, outWrite) = try makePipe()
+    defer {
+        Darwin.close(inRead)
+        Darwin.close(outRead)
+        Darwin.close(outWrite)
+    }
+
+    let blank = try makeSolidBackingStore(width: 64, height: 32, r: 0xFF, g: 0xFF, b: 0xFF, a: 0xFF, scaleFactor: 1.0)
+    let extracted = try #require(VisionWorkerCodec.extractPremultipliedRGBABytes(from: blank.cgImage))
+    let header = VisionWorkerRequestHeader(
+        op: .recognizeText,
+        width: 64,
+        height: 32,
+        scaleFactor: 1.0,
+        bytesPerRow: extracted.bytesPerRow,
+        config: nil,
+        byteLength: extracted.0.count
+    )
+
+    try VisionWorkerCodec.writeRequestFrame(to: inWrite, header: header, payload: extracted.0)
+    Darwin.close(inWrite)
+
+    let exitCode = VisionWorkerServer.run(
+        inputFD: inRead,
+        outputFD: outWrite,
+        idleTimeoutSeconds: 5.0
+    )
+    #expect(exitCode == 0)
+
+    let response = try VisionWorkerCodec.readResponseFrame(from: outRead)
+    #expect(response.ok == true)
+    #expect(response.ocrResult == OCRResult(fullText: "", lines: []))
+}

@@ -45,6 +45,8 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     private(set) var annotationCanvasView: AnnotationCanvasView?
     private var toolbarPanel: FloatingToolbarPanel?
     private var trackingAreaRef: NSTrackingArea?
+    private var axHoverTask: Task<Void, Never>?
+    private var lastAXQueryPoint: CGPoint?
     weak var delegate: (any CaptureOverlayViewDelegate)?
 
     var auxiliaryWindowID: CGWindowID? {
@@ -142,6 +144,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     }
 
     func teardown() {
+        cancelAXHoverTask()
         exitAnnotationEditing()
         delegate = nil
         if let existing = trackingAreaRef {
@@ -194,6 +197,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
             }
             updateVisualLayers()
         } else {
+            cancelAXHoverTask()
             if state.phase == .hovering {
                 state.updateHover(point: state.cursorLocalPoint, snappedRect: .zero)
                 currentSampledColor = nil
@@ -203,6 +207,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     }
 
     func resetToHovering() {
+        cancelAXHoverTask()
         exitAnnotationEditing()
         state = OverlaySelectionState(displayBounds: bounds)
         currentSampledColor = nil
@@ -413,6 +418,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     }
 
     override func mouseDown(with event: NSEvent) {
+        cancelAXHoverTask()
         let point = localPoint(from: event)
         if !isActiveOverlay {
             delegate?.overlayViewDidRequestPointerActivation(self)
@@ -436,7 +442,24 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         }
 
         if !wasEditingSelection && state.phase == .hovering {
-            refreshHover(at: point)
+            let preserveRefinedElementRect: Bool
+            if state.granularity == .element, state.activeHighlightRect != nil {
+                let dx = point.x - state.cursorLocalPoint.x
+                let dy = point.y - state.cursorLocalPoint.y
+                preserveRefinedElementRect = (dx * dx + dy * dy) <= (6.0 * 6.0)
+            } else {
+                preserveRefinedElementRect = false
+            }
+
+            if !preserveRefinedElementRect {
+                let immediateGranularity: SnapGranularity = (state.granularity == .element) ? .window : state.granularity
+                let snapped = snapEngine.snapRectInLocalAppKit(
+                    forLocalPoint: point,
+                    on: frameData.geometry,
+                    granularity: immediateGranularity
+                )
+                state.updateHover(point: point, snappedRect: snapped)
+            }
         }
 
         state.beginPointerDown(at: point)
@@ -600,15 +623,68 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         convert(event.locationInWindow, from: nil)
     }
 
+    private func cancelAXHoverTask() {
+        axHoverTask?.cancel()
+        axHoverTask = nil
+    }
+
     private func refreshHover(at localPoint: CGPoint) {
+        cancelAXHoverTask()
+
+        // Always resolve window/full-display snap synchronously (< 0.1 ms) so mouse tracking never stalls.
+        let immediateGranularity: SnapGranularity = (state.granularity == .element) ? .window : state.granularity
         let snapped = snapEngine.snapRectInLocalAppKit(
             forLocalPoint: localPoint,
             on: frameData.geometry,
-            granularity: state.granularity
+            granularity: immediateGranularity
         )
         state.updateHover(point: localPoint, snappedRect: snapped)
         sampleColor(at: state.cursorLocalPoint)
         updateVisualLayers()
+
+        guard state.granularity == .element, isActiveOverlay, state.phase == .hovering else {
+            return
+        }
+
+        let queryPoint = localPoint
+        let shouldSkipDebounce: Bool
+        if let previousPoint = lastAXQueryPoint {
+            let dx = queryPoint.x - previousPoint.x
+            let dy = queryPoint.y - previousPoint.y
+            shouldSkipDebounce = (dx * dx + dy * dy) > (64.0 * 64.0)
+        } else {
+            shouldSkipDebounce = true
+        }
+
+        let engine = snapEngine
+        let geometry = frameData.geometry
+        axHoverTask = Task { @MainActor [weak self] in
+            if !shouldSkipDebounce {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.lastAXQueryPoint = queryPoint
+            guard let axRect = await engine.resolveElementSnapRectAsync(
+                forLocalPoint: queryPoint,
+                on: geometry
+            ) else {
+                return
+            }
+            guard !Task.isCancelled,
+                  self.isActiveOverlay,
+                  self.state.phase == .hovering,
+                  self.state.granularity == .element else {
+                return
+            }
+            let currentPoint = self.state.cursorLocalPoint
+            let dx = currentPoint.x - queryPoint.x
+            let dy = currentPoint.y - queryPoint.y
+            guard (dx * dx + dy * dy) <= (6.0 * 6.0) else {
+                return
+            }
+            self.state.updateHover(point: currentPoint, snappedRect: axRect)
+            self.updateVisualLayers()
+        }
     }
 
     private func sampleColor(at localPoint: CGPoint) {

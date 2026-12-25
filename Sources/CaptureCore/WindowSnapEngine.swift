@@ -119,6 +119,54 @@ public struct WindowSnapEngine: Sendable {
         return fullLocal
     }
 
+    /// Resolves the sub-window Accessibility UI element bounding rect asynchronously off the main thread
+    /// so hovering in `.element` granularity never stalls `@MainActor` with 50 ms AX IPC.
+    public func resolveElementSnapRectAsync(
+        forLocalPoint localPoint: CGPoint,
+        on display: DisplayGeometry
+    ) async -> CGRect? {
+        let globalAppKitPoint = CGPoint(
+            x: localPoint.x + display.appKitFrame.origin.x,
+            y: localPoint.y + display.appKitFrame.origin.y
+        )
+        let cgPoint = display.globalAppKitPointToCGGlobalPoint(globalAppKitPoint)
+
+        var matchedOwnerPID: pid_t?
+        for candidate in windows {
+            guard !excludedWindowIDs.contains(candidate.windowID),
+                  candidate.alpha > 0.01,
+                  candidate.cgBounds.contains(cgPoint),
+                  clippedLocalRect(fromCGRect: candidate.cgBounds, on: display) != nil else {
+                continue
+            }
+            matchedOwnerPID = candidate.ownerPID
+            break
+        }
+
+        guard let ownerPID = matchedOwnerPID,
+              ownerPID > 0,
+              ownerPID != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+
+        guard !Task.isCancelled else { return nil }
+
+        let engine = self
+        let detached = Task.detached(priority: .userInitiated) { () -> CGRect? in
+            guard !Task.isCancelled else { return nil }
+            guard let axCGRect = engine.resolveAccessibilityElementRect(at: cgPoint, ownerPID: ownerPID) else {
+                return nil
+            }
+            return engine.clippedLocalRect(fromCGRect: axCGRect, on: display)
+        }
+
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+    }
+
     private func clippedLocalRect(fromCGRect cgRect: CGRect, on display: DisplayGeometry) -> CGRect? {
         guard cgRect.origin.x.isFinite, cgRect.origin.y.isFinite,
               cgRect.size.width.isFinite, cgRect.size.height.isFinite else {

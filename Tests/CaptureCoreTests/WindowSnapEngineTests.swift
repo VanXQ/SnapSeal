@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
@@ -478,4 +479,83 @@ import Testing
     }
     let mappedOther = DisplayCaptureService.mapCaptureError(SampleFailure())
     #expect(mappedOther as? CaptureError == .captureFailed("Stream interrupted"))
+}
+
+@Test func resolveElementSnapRectAsyncQueriesExternalWindowOffMainSkipsOwnPIDAndRespectsCancellation() async {
+    let primaryHeight: CGFloat = 1000
+    let display = DisplayGeometry(
+        displayID: 1,
+        appKitFrame: CGRect(x: 0, y: 0, width: 1600, height: 1000),
+        scaleFactor: 2.0,
+        primaryDisplayHeight: primaryHeight
+    )
+
+    let ownPID = ProcessInfo.processInfo.processIdentifier
+    let externalPID: pid_t = ownPID == 910 ? 911 : 910
+
+    let ownWindow = WindowCandidate(
+        windowID: 601,
+        ownerPID: ownPID,
+        ownerName: "SnapSeal",
+        title: "Pin",
+        cgBounds: CGRect(x: 40, y: 40, width: 100, height: 100),
+        layer: 3,
+        alpha: 1.0
+    )
+    let externalWindow = WindowCandidate(
+        windowID: 602,
+        ownerPID: externalPID,
+        ownerName: "Xcode",
+        title: "Editor",
+        cgBounds: CGRect(x: 200, y: 150, width: 700, height: 500),
+        layer: 0,
+        alpha: 1.0
+    )
+
+    let engine = WindowSnapEngine(
+        windows: [ownWindow, externalWindow],
+        excludedWindowIDs: [],
+        accessibilityElementRectProvider: { _, pid in
+            #expect(pid == externalPID)
+            #expect(!Thread.isMainThread)
+            return CGRect(x: 260, y: 210, width: 180, height: 44)
+        }
+    )
+
+    // 1. Own PID window -> nil without calling AX provider
+    let ownResult = await engine.resolveElementSnapRectAsync(
+        forLocalPoint: CGPoint(x: 80, y: 920),
+        on: display
+    )
+    #expect(ownResult == nil)
+
+    // 2. External window -> clipped AppKit local rect resolved off main thread
+    let externalResult = await engine.resolveElementSnapRectAsync(
+        forLocalPoint: CGPoint(x: 300, y: 760),
+        on: display
+    )
+    #expect(externalResult == CGRect(x: 260, y: 1000 - 254, width: 180, height: 44))
+
+    // 3. Point outside all windows -> nil
+    let emptyResult = await engine.resolveElementSnapRectAsync(
+        forLocalPoint: CGPoint(x: 1500, y: 100),
+        on: display
+    )
+    #expect(emptyResult == nil)
+
+    // 4. Pre-cancelled task -> nil
+    let cancelledTask = Task<CGRect?, Never> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return await engine.resolveElementSnapRectAsync(
+            forLocalPoint: CGPoint(x: 300, y: 760),
+            on: display
+        )
+    }
+    #expect(await cancelledTask.value == nil)
+}
+
+@Test func displayCaptureServiceInvalidateDisplayCacheSmokeTest() {
+    DisplayCaptureService.invalidateDisplayCache()
+    NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    DisplayCaptureService.invalidateDisplayCache()
 }

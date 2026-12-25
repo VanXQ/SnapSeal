@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import Vision
 
-public struct OCRRecognizedLine: Sendable, Equatable {
+public struct OCRRecognizedLine: Sendable, Equatable, Codable {
     public let text: String
     public let pixelRect: CGRect
 
@@ -13,7 +13,7 @@ public struct OCRRecognizedLine: Sendable, Equatable {
     }
 }
 
-public struct OCRResult: Sendable, Equatable {
+public struct OCRResult: Sendable, Equatable, Codable {
     public let fullText: String
     public let lines: [OCRRecognizedLine]
 
@@ -60,6 +60,60 @@ private final class VisionRequestCancelBox: @unchecked Sendable {
 
 public enum VisionOCRService {
     private static let recognitionLanguages = ["zh-Hans", "en-US"]
+    internal static let defaultScanMaxEdge: CGFloat = 2560
+
+    // MARK: - Out-of-Process Worker Lifecycle
+
+    /// Configures an out-of-process `--vision-worker` executable URL for auto-reaping Vision execution.
+    /// Pass `nil` to run Vision strictly in-process (default for unit tests).
+    public static func configureWorkerExecutableURL(_ url: URL?, idleTimeoutSeconds: TimeInterval = 45) {
+        VisionWorkerClient.shared.configure(executableURL: url, idleTimeoutSeconds: idleTimeoutSeconds)
+    }
+
+    /// Terminates any currently running Vision worker process immediately (for example on app quit).
+    public static func shutdownWorker() {
+        VisionWorkerClient.shared.shutdown()
+    }
+
+    // MARK: - Scan Image Downscaling
+
+    /// Downscales oversized images proportionally so the longest edge is at most `maxEdge` pixels.
+    /// Images already within `maxEdge` are returned unchanged (zero copy).
+    internal static func downscaledForScanning(
+        _ backingStore: ImageBackingStore,
+        maxEdge: CGFloat = defaultScanMaxEdge
+    ) -> CGImage {
+        let source = backingStore.cgImage
+        let width = source.width
+        let height = source.height
+        let longest = max(width, height)
+        guard maxEdge.isFinite, maxEdge > 0, width > 0, height > 0, CGFloat(longest) > maxEdge else {
+            return source
+        }
+
+        let scale = maxEdge / CGFloat(longest)
+        let targetWidth = max(1, Int((CGFloat(width) * scale).rounded()))
+        let targetHeight = max(1, Int((CGFloat(height) * scale).rounded()))
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return source
+        }
+
+        context.interpolationQuality = .high
+        context.draw(source, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        return context.makeImage() ?? source
+    }
 
     // MARK: - Coordinate Conversion
 
@@ -152,7 +206,7 @@ public enum VisionOCRService {
             .joined(separator: "\n")
     }
 
-    // MARK: - Offline Vision Execution
+    // MARK: - Public Offline Vision Execution (Worker-Routed with Transparent In-Process Fallback)
 
     public static func recognizeText(
         in backingStore: ImageBackingStore
@@ -164,7 +218,61 @@ public enum VisionOCRService {
             return OCRResult(fullText: "", lines: [])
         }
 
-        return try await performVisionTextRequest(in: backingStore) { observations in
+        if VisionWorkerClient.shared.isConfigured {
+            do {
+                return try await VisionWorkerClient.shared.recognizeText(in: backingStore)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Transparent fallback to in-process Vision if worker spawn or IPC fails.
+                try Task.checkCancellation()
+            }
+        }
+
+        return try await inProcessRecognizeText(in: backingStore)
+    }
+
+    public static func scanRedactionCandidates(
+        in backingStore: ImageBackingStore,
+        config: RedactionConfig = .default
+    ) async throws -> [RedactionCandidate] {
+        try Task.checkCancellation()
+
+        let imageSize = backingStore.pixelSize
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return []
+        }
+
+        if VisionWorkerClient.shared.isConfigured {
+            do {
+                return try await VisionWorkerClient.shared.scanRedactionCandidates(
+                    in: backingStore,
+                    config: config
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Transparent fallback to in-process Vision if worker spawn or IPC fails.
+                try Task.checkCancellation()
+            }
+        }
+
+        return try await inProcessScanRedactionCandidates(in: backingStore, config: config)
+    }
+
+    // MARK: - In-Process Vision Execution
+
+    internal static func inProcessRecognizeText(
+        in backingStore: ImageBackingStore
+    ) async throws -> OCRResult {
+        try Task.checkCancellation()
+
+        let imageSize = backingStore.pixelSize
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return OCRResult(fullText: "", lines: [])
+        }
+
+        return try await performVisionTextRequest(cgImage: backingStore.cgImage) { observations in
             var recognizedLines: [OCRRecognizedLine] = []
             recognizedLines.reserveCapacity(observations.count)
 
@@ -194,18 +302,21 @@ public enum VisionOCRService {
         }
     }
 
-    public static func scanRedactionCandidates(
+    internal static func inProcessScanRedactionCandidates(
         in backingStore: ImageBackingStore,
-        config: RedactionConfig = .default
+        config: RedactionConfig = .default,
+        targetImageSize: CGSize? = nil
     ) async throws -> [RedactionCandidate] {
         try Task.checkCancellation()
 
-        let imageSize = backingStore.pixelSize
-        guard imageSize.width > 0, imageSize.height > 0 else {
+        let coordinateImageSize = targetImageSize ?? backingStore.pixelSize
+        guard coordinateImageSize.width > 0, coordinateImageSize.height > 0 else {
             return []
         }
 
-        return try await performVisionTextRequest(in: backingStore) { observations in
+        let scanImage = downscaledForScanning(backingStore)
+
+        return try await performVisionTextRequest(cgImage: scanImage) { observations in
             var candidates: [RedactionCandidate] = []
 
             for observation in observations {
@@ -225,7 +336,7 @@ public enum VisionOCRService {
                     if let substringBox = (try? top.boundingBox(for: match.range))?.boundingBox {
                         substringPixelRect = visionNormalizedRectToImagePixelRect(
                             substringBox,
-                            imageSize: imageSize,
+                            imageSize: coordinateImageSize,
                             applyPadding: true
                         )
                     } else {
@@ -238,7 +349,7 @@ public enum VisionOCRService {
                     } else {
                         pixelRect = visionNormalizedRectToImagePixelRect(
                             observation.boundingBox,
-                            imageSize: imageSize,
+                            imageSize: coordinateImageSize,
                             applyPadding: true
                         )
                     }
@@ -265,7 +376,7 @@ public enum VisionOCRService {
     // MARK: - Private Helpers
 
     private static func performVisionTextRequest<T: Sendable>(
-        in backingStore: ImageBackingStore,
+        cgImage: CGImage,
         transform: @escaping @Sendable ([VNRecognizedTextObservation]) throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
@@ -286,7 +397,7 @@ public enum VisionOCRService {
             do {
                 defer { cancelBox.clear() }
                 let handler = VNImageRequestHandler(
-                    cgImage: backingStore.cgImage,
+                    cgImage: cgImage,
                     orientation: .up,
                     options: [:]
                 )

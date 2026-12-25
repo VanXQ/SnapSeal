@@ -53,6 +53,26 @@ private func makeChineseID(prefix17: String) -> String {
     ])
 }
 
+@Test func detectsUppercaseAndMixedCaseOpenAIKeyPrefixesFromOCRMisreads() {
+    let text = """
+    OCR1: \("SK-")proj-abc123def456ghi789jkl012
+    OCR2: \("Sk-")PROJ-1234567890abcdefghij
+    OCR3: \("SK-")1234567890abcdefghij
+    negatives: di\("SK-")1234567890abcdefghij \("SK-")short123
+    """
+
+    let matches = SensitiveTextMatcher.matches(in: text)
+    assertRangesValid(matches, in: text)
+
+    #expect(matches.map(\.ruleID) == Array(repeating: "openai-api-key", count: 3))
+    #expect(matches.allSatisfy { $0.severity == .high && $0.label == "OpenAI Key" })
+    #expect(matches.map(\.matchedText) == [
+        "\("SK-")proj-abc123def456ghi789jkl012",
+        "\("Sk-")PROJ-1234567890abcdefghij",
+        "\("SK-")1234567890abcdefghij"
+    ])
+}
+
 @Test func detectsGitHubTokensAcrossAllPrefixes() {
     let text = """
     \("ghp_")1234567890abcdefghij1234

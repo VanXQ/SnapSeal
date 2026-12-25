@@ -61,7 +61,7 @@ public enum SensitiveTextMatcher {
                 .high,
                 .specificBuiltIn,
                 0,
-                #"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"#
+                #"(?<![A-Za-z0-9_-])(?i:sk-(?:proj-|svcacct-|live-|test-)?)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"#
             ),
             (
                 "github-token",

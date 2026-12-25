@@ -73,26 +73,42 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         let token = sessionToken
         let service = captureService
         let excludedIDs = pendingExcludedWindowIDs
+        let prioritizingDisplayID = Self.displayIDContaining(point: NSEvent.mouseLocation)
 
         captureTask = Task { @MainActor [weak self] in
             do {
-                let snapshot = try await service.captureAllDisplays(excludingOverlayWindowIDs: excludedIDs)
+                let snapshot = try await service.captureDisplaysProgressively(
+                    excludingOverlayWindowIDs: excludedIDs,
+                    prioritizingDisplayID: prioritizingDisplayID
+                ) { [weak self] frame, snapEngine, accessibilityEnabled in
+                    await MainActor.run {
+                        guard let self, !Task.isCancelled, self.sessionToken == token else { return }
+                        self.presentProgressiveOverlay(
+                            frame: frame,
+                            snapEngine: snapEngine,
+                            accessibilityEnabled: accessibilityEnabled,
+                            prioritizingDisplayID: prioritizingDisplayID
+                        )
+                    }
+                }
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
                 self.pendingExcludedWindowIDs.removeAll()
-                self.presentOverlays(from: snapshot)
+                self.finalizeProgressiveOverlays(fallbackSnapshot: snapshot)
             } catch is CancellationError {
                 // Cancelled or superseded capture session; no overlay should be presented.
             } catch CaptureError.screenRecordingDenied {
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
                 self.pendingExcludedWindowIDs.removeAll()
+                self.dismissOverlayWindows()
                 self.restorePreviousFrontmostAppIfNeeded()
                 self.delegate?.captureCoordinatorDidRequireScreenRecordingPermission(self)
             } catch {
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
                 self.pendingExcludedWindowIDs.removeAll()
+                self.dismissOverlayWindows()
                 self.restorePreviousFrontmostAppIfNeeded()
                 NSSound.beep()
             }
@@ -160,6 +176,83 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     }
 
     // MARK: - Overlay Presentation
+
+    private static func displayIDContaining(point: CGPoint) -> CGDirectDisplayID? {
+        let geometries = DisplayCaptureService.currentDisplayGeometries()
+        guard !geometries.isEmpty else { return nil }
+        if let containing = geometries.first(where: { $0.appKitFrame.contains(point) }) {
+            return containing.displayID
+        }
+        return geometries.min { lhs, rhs in
+            squaredDistance(from: point, to: lhs.appKitFrame) < squaredDistance(from: point, to: rhs.appKitFrame)
+        }?.displayID
+    }
+
+    private func presentProgressiveOverlay(
+        frame: CapturedDisplayFrame,
+        snapEngine: WindowSnapEngine,
+        accessibilityEnabled: Bool,
+        prioritizingDisplayID: CGDirectDisplayID?
+    ) {
+        guard !overlayWindows.contains(where: { $0.overlayView.frameData.geometry.displayID == frame.geometry.displayID }) else {
+            return
+        }
+
+        if overlayWindows.isEmpty,
+           previousFrontmostApp == nil,
+           let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousFrontmostApp = frontmost
+        }
+
+        let window = CaptureOverlayWindow(
+            frameData: frame,
+            snapEngine: snapEngine,
+            accessibilityEnabled: accessibilityEnabled,
+            autoCopyOnSelection: autoCopyOnSelection
+        )
+        window.overlayView.delegate = self
+        overlayWindows.append(window)
+
+        let shouldActivate = (activeOverlayView == nil)
+            && (prioritizingDisplayID == nil || frame.geometry.displayID == prioritizingDisplayID)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if shouldActivate {
+            let mouseGlobal = NSEvent.mouseLocation
+            window.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
+            window.displayIfNeeded()
+            window.orderFrontRegardless()
+            NSApp?.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(window.overlayView)
+            activeOverlayView = window.overlayView
+        } else {
+            window.displayIfNeeded()
+            window.orderFrontRegardless()
+        }
+        CATransaction.commit()
+    }
+
+    private func finalizeProgressiveOverlays(fallbackSnapshot: CaptureSnapshot) {
+        if overlayWindows.isEmpty {
+            presentOverlays(from: fallbackSnapshot)
+            return
+        }
+        if activeOverlayView == nil {
+            let mouseGlobal = NSEvent.mouseLocation
+            let targetWindow = selectTargetWindow(from: overlayWindows, forGlobalMouseLocation: mouseGlobal)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            targetWindow.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
+            NSApp?.activate(ignoringOtherApps: true)
+            targetWindow.makeKeyAndOrderFront(nil)
+            targetWindow.makeFirstResponder(targetWindow.overlayView)
+            activeOverlayView = targetWindow.overlayView
+            CATransaction.commit()
+        }
+    }
 
     private func presentOverlays(from snapshot: CaptureSnapshot) {
         dismissOverlayWindows()

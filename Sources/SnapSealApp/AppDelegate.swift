@@ -1,6 +1,7 @@
 import AppKit
 import CanvasModel
 import CanvasRender
+import CaptureCore
 import CoreGraphics
 import Foundation
 import PinBoard
@@ -21,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
+        VisionOCRService.configureWorkerExecutableURL(Bundle.main.executableURL, idleTimeoutSeconds: 45)
         UserDefaults.standard.register(defaults: [Self.autoCopyDefaultsKey: true])
         captureCoordinator.autoCopyOnSelection = UserDefaults.standard.bool(forKey: Self.autoCopyDefaultsKey)
         captureCoordinator.delegate = self
@@ -40,7 +42,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
         hotKeyManager = hotKeys
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        DisplayCaptureService.invalidateDisplayCache()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        VisionOCRService.shutdownWorker()
         PinBoardController.flushPendingPasteboardIfNeeded()
         captureOCRToken &+= 1
         captureOCRTask?.cancel()
