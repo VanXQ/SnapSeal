@@ -9,6 +9,18 @@ DIST_APP="${ROOT_DIR}/dist/${APP_NAME}.app"
 INSTALL_PATH="/Applications/${APP_NAME}.app"
 DO_INSTALL=false
 ALLOW_ADHOC=false
+STAGE_APP=""
+BACKUP_APP=""
+
+cleanup() {
+    if [[ -n "$BACKUP_APP" && -e "$BACKUP_APP" && ! -e "$INSTALL_PATH" ]]; then
+        mv "$BACKUP_APP" "$INSTALL_PATH" || true
+    fi
+    if [[ -n "$STAGE_APP" && -e "$STAGE_APP" ]]; then
+        rm -rf "$STAGE_APP"
+    fi
+}
+trap cleanup EXIT
 
 for arg in "$@"; do
     case "$arg" in
@@ -21,6 +33,12 @@ for arg in "$@"; do
             ;;
     esac
 done
+
+if [[ "$ALLOW_ADHOC" == true && "$DO_INSTALL" == true ]]; then
+    echo "Error: --adhoc cannot be combined with --install (ad-hoc builds reset TCC Screen Recording permissions for ${INSTALL_PATH})." >&2
+    echo "Run ./scripts/setup-signing.sh once, then run $0 --install." >&2
+    exit 1
+fi
 
 cd "$ROOT_DIR"
 swift build -c release
@@ -35,11 +53,31 @@ rm -rf "$DIST_APP"
 mkdir -p "${DIST_APP}/Contents/MacOS" "${DIST_APP}/Contents/Resources"
 cp "$BIN_PATH" "${DIST_APP}/Contents/MacOS/${APP_NAME}"
 cp "${ROOT_DIR}/packaging/Info.plist" "${DIST_APP}/Contents/Info.plist"
+xattr -cr "$DIST_APP"
 
-if security find-identity -v -p codesigning | grep -Fq "\"${SIGN_IDENTITY}\""; then
-    # Pin Designated Requirement to Bundle ID + certificate CN so rebuilds never reset TCC Screen Recording permission.
-    REQ="=designated => identifier \"${BUNDLE_ID}\" and certificate leaf[subject.CN] = \"${SIGN_IDENTITY}\""
-    codesign --force --sign "$SIGN_IDENTITY" \
+IDENTITIES_OUTPUT="$(security find-identity -v -p codesigning)"
+MATCHING_HASHES=()
+while IFS= read -r line; do
+    if [[ "$line" =~ ^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+\"([^\"]+)\"([[:space:]]|$) ]]; then
+        if [[ "${BASH_REMATCH[2]}" == "$SIGN_IDENTITY" ]]; then
+            MATCHING_HASHES+=("${BASH_REMATCH[1]}")
+        fi
+    fi
+done <<< "$IDENTITIES_OUTPUT"
+
+if (( ${#MATCHING_HASHES[@]} > 1 )); then
+    echo "Error: Multiple valid code signing identities match '${SIGN_IDENTITY}' (${#MATCHING_HASHES[@]} found):" >&2
+    for hash in "${MATCHING_HASHES[@]}"; do
+        echo "  - ${hash}" >&2
+    done
+    echo "Remove duplicate '${SIGN_IDENTITY}' certificates in Keychain Access and retry." >&2
+    exit 1
+elif (( ${#MATCHING_HASHES[@]} == 1 )); then
+    CERT_HASH="${MATCHING_HASHES[0]}"
+    # Pin Designated Requirement to Bundle ID, trusted anchor, and exact leaf certificate SHA-1 hash
+    # so rebuilds never reset TCC Screen Recording permission.
+    REQ="=designated => identifier \"${BUNDLE_ID}\" and anchor trusted and certificate leaf = H\"${CERT_HASH}\""
+    codesign --force --sign "$CERT_HASH" \
         --identifier "$BUNDLE_ID" \
         --entitlements "${ROOT_DIR}/packaging/SnapSeal.entitlements" \
         --requirements "$REQ" \
@@ -63,7 +101,23 @@ if [[ "$DO_INSTALL" == true ]]; then
     STAGE_APP="/Applications/.${APP_NAME}.app.staging.$$"
     rm -rf "$STAGE_APP"
     ditto "$DIST_APP" "$STAGE_APP"
-    rm -rf "$INSTALL_PATH"
-    mv "$STAGE_APP" "$INSTALL_PATH"
-    echo "Installed atomically to ${INSTALL_PATH}"
+
+    if [[ -e "$INSTALL_PATH" ]]; then
+        BACKUP_APP="/Applications/.${APP_NAME}.app.backup.$$"
+        rm -rf "$BACKUP_APP"
+        mv "$INSTALL_PATH" "$BACKUP_APP"
+    fi
+
+    if ! mv "$STAGE_APP" "$INSTALL_PATH"; then
+        echo "Error: Failed to install staged bundle to ${INSTALL_PATH}; restoring previous installation." >&2
+        if [[ -n "$BACKUP_APP" && -e "$BACKUP_APP" && ! -e "$INSTALL_PATH" ]]; then
+            mv "$BACKUP_APP" "$INSTALL_PATH" || true
+        fi
+        exit 1
+    fi
+
+    if [[ -n "$BACKUP_APP" && -e "$BACKUP_APP" ]]; then
+        rm -rf "$BACKUP_APP"
+    fi
+    echo "Installed safely to ${INSTALL_PATH}"
 fi
