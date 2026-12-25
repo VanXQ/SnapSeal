@@ -22,6 +22,7 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable {
 /// Single source of truth shared between capture editing and desktop pinning.
 public struct CanvasDocument: Sendable, Equatable, Identifiable {
     public let id: UUID
+    /// Physical pixel dimensions of the underlying base image.
     public let baseImageSize: CGSize
     public let baseScaleFactor: CGFloat
     public var items: [AnnotationItem]

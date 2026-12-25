@@ -1,4 +1,3 @@
-import CanvasModel
 import CanvasRender
 import PinBoard
 

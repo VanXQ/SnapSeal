@@ -19,7 +19,7 @@ public struct DisplayGeometry: Sendable, Equatable, Hashable {
         primaryDisplayHeight: CGFloat
     ) {
         self.displayID = displayID
-        self.appKitFrame = appKitFrame
+        self.appKitFrame = appKitFrame.standardized
         self.scaleFactor = max(1.0, scaleFactor)
         self.primaryDisplayHeight = primaryDisplayHeight
     }

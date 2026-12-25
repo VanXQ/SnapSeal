@@ -31,8 +31,13 @@ public struct PixelRect: Sendable, Equatable, Hashable {
     }
 
     public func integralClamped(to bounds: CGSize) -> PixelRect? {
-        let maxW = max(0, bounds.width)
-        let maxH = max(0, bounds.height)
+        guard !isEmpty,
+              x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+              bounds.width.isFinite, bounds.height.isFinite else {
+            return nil
+        }
+        let maxW = max(0, floor(bounds.width))
+        let maxH = max(0, floor(bounds.height))
         let minX = max(0, min(maxW, floor(x)))
         let minY = max(0, min(maxH, floor(y)))
         let maxX = max(minX, min(maxW, ceil(x + width)))
@@ -45,7 +50,7 @@ public struct PixelRect: Sendable, Equatable, Hashable {
 }
 
 /// Immutable, thread-safe wrapper around a physical-pixel CGImage.
-public final class ImageBackingStore: @unchecked Sendable {
+public final class ImageBackingStore: Sendable {
     public let cgImage: CGImage
     public let scaleFactor: CGFloat
 
