@@ -1,0 +1,1341 @@
+import AppKit
+import CanvasModel
+import CoreGraphics
+import Foundation
+
+public enum AnnotationCanvasMode: Sendable, Equatable {
+    case captureSelection
+    case pinEditing
+}
+
+@MainActor
+public protocol AnnotationCanvasViewDelegate: AnyObject {
+    func annotationCanvas(_ view: AnnotationCanvasView, didUpdateDocument document: CanvasDocument)
+    func annotationCanvas(_ view: AnnotationCanvasView, didChangeToolbarState state: AnnotationToolbarState)
+    func annotationCanvasDidRequestCopy(_ view: AnnotationCanvasView)
+    func annotationCanvasDidRequestSave(_ view: AnnotationCanvasView)
+    func annotationCanvasDidRequestPin(_ view: AnnotationCanvasView)
+    func annotationCanvasDidRequestFinish(_ view: AnnotationCanvasView)
+}
+
+/// Shared interactive vector annotation canvas used in both capture selection editing
+/// and in-place pin editing. Maintains a cached composited `CGImage` keyed by rendered
+/// `AnnotationItem` snapshots and overlays crisp vector selection chrome and handles.
+@MainActor
+public final class AnnotationCanvasView: NSView {
+    private static let relevantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+    private static let handleDiameterPt: CGFloat = 8.0
+    private static let handleHitTolerancePt: CGFloat = 10.0
+    private static let itemHitTolerancePt: CGFloat = 8.0
+    private static let defaultTextLogicalFontSize: CGFloat = 18.0
+
+    public let backingStore: ImageBackingStore
+    public let mode: AnnotationCanvasMode
+    public weak var delegate: (any AnnotationCanvasViewDelegate)?
+
+    private var undoStack: CanvasUndoStack
+    private var activeTool: AnnotationTool
+    private var activeStyle: AnnotationStyle
+    private var textCapsuleBackground: Bool = false
+    private var activeRedactionStyle: RedactionStyle = .smartFill
+
+    private var cachedCompositeImage: CGImage?
+    private var cachedRenderedItems: [AnnotationItem]?
+    private var interaction: InteractionState = .idle
+    private var activeTextSession: InlineTextSession?
+
+    public var document: CanvasDocument {
+        undoStack.current
+    }
+
+    public var canUndo: Bool {
+        undoStack.canUndo
+    }
+
+    public var canRedo: Bool {
+        undoStack.canRedo
+    }
+
+    public var isEditingText: Bool {
+        activeTextSession != nil
+    }
+
+    public var toolbarState: AnnotationToolbarState {
+        AnnotationToolbarState(
+            activeTool: activeTool,
+            strokeColor: activeStyle.strokeColor,
+            lineWidth: activeStyle.lineWidth,
+            filled: activeStyle.filled,
+            textCapsuleBackground: textCapsuleBackground,
+            redactionStyle: activeRedactionStyle,
+            canUndo: canUndo,
+            canRedo: canRedo,
+            mode: mode
+        )
+    }
+
+    public init(
+        frame: CGRect,
+        backingStore: ImageBackingStore,
+        document: CanvasDocument,
+        mode: AnnotationCanvasMode
+    ) {
+        self.backingStore = backingStore
+        self.mode = mode
+        self.undoStack = CanvasUndoStack(initial: document)
+        self.activeTool = document.items.isEmpty ? .rectangle : .select
+        self.activeStyle = AnnotationStyle(strokeColor: .accentRed, lineWidth: 4.0, filled: false)
+        super.init(frame: frame)
+
+        wantsLayer = true
+        if let selectedID = document.selectedItemID,
+           let selected = document.items.first(where: { $0.id == selectedID }) {
+            syncStyleState(from: selected)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override public var acceptsFirstResponder: Bool { true }
+    override public var isOpaque: Bool { true }
+
+    override public func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override public func resetCursorRects() {
+        super.resetCursorRects()
+        let cursor: NSCursor
+        switch activeTool {
+        case .select:
+            cursor = .arrow
+        case .text:
+            cursor = .iBeam
+        default:
+            cursor = .crosshair
+        }
+        addCursorRect(bounds, cursor: cursor)
+    }
+
+    override public func layout() {
+        super.layout()
+        if activeTextSession != nil {
+            updateActiveTextEditorGeometryAndStyle()
+        }
+    }
+
+    // MARK: - Public Toolbar & Host Controls
+
+    public func selectTool(_ tool: AnnotationTool) {
+        if isEditingText && tool != .text {
+            commitActiveTextIfNeeded()
+        }
+        activeTool = tool
+        window?.invalidateCursorRects(for: self)
+        notifyToolbarStateChanged()
+    }
+
+    public func setColor(_ color: RGBAColor) {
+        activeStyle.strokeColor = color
+        if isEditingText {
+            updateActiveTextEditorGeometryAndStyle()
+            notifyToolbarStateChanged()
+            return
+        }
+        mutateSelectedItem { item in
+            guard item.style.strokeColor != color else { return false }
+            item.style.strokeColor = color
+            return true
+        }
+    }
+
+    public func setLineWidth(_ width: CGFloat) {
+        activeStyle.lineWidth = width
+        let clampedWidth = activeStyle.lineWidth
+        let scaleFactor = max(1.0, document.baseScaleFactor)
+
+        if isEditingText {
+            notifyToolbarStateChanged()
+            return
+        }
+
+        mutateSelectedItem { item in
+            var changed = false
+            if item.style.lineWidth != clampedWidth {
+                item.style.lineWidth = clampedWidth
+                changed = true
+            }
+            if case .highlighter(let points, let currentWidth) = item.payload {
+                let targetWidth = clampedWidth * scaleFactor
+                if currentWidth != targetWidth {
+                    item.payload = .highlighter(points: points, width: targetWidth)
+                    changed = true
+                }
+            }
+            return changed
+        }
+    }
+
+    public func toggleFilled() {
+        if isEditingText {
+            activeStyle.filled.toggle()
+            notifyToolbarStateChanged()
+            return
+        }
+
+        if let selectedID = document.selectedItemID,
+           let index = document.items.firstIndex(where: { $0.id == selectedID }),
+           isFillable(document.items[index].payload) {
+            var next = document
+            let newFilled = !next.items[index].style.filled
+            next.items[index].style.filled = newFilled
+            activeStyle.filled = newFilled
+            commitDocument(next)
+            return
+        }
+
+        activeStyle.filled.toggle()
+        notifyToolbarStateChanged()
+    }
+
+    public func toggleTextCapsule() {
+        if isEditingText {
+            textCapsuleBackground.toggle()
+            updateActiveTextEditorGeometryAndStyle()
+            notifyToolbarStateChanged()
+            return
+        }
+
+        if let selectedID = document.selectedItemID,
+           let index = document.items.firstIndex(where: { $0.id == selectedID }),
+           case .text(let origin, let content, let fontSize, let capsuleBackground) = document.items[index].payload {
+            var next = document
+            let newCapsule = !capsuleBackground
+            textCapsuleBackground = newCapsule
+            next.items[index].payload = .text(
+                origin: origin,
+                content: content,
+                fontSize: fontSize,
+                capsuleBackground: newCapsule
+            )
+            commitDocument(next)
+            return
+        }
+
+        textCapsuleBackground.toggle()
+        notifyToolbarStateChanged()
+    }
+
+    public func setRedactionStyle(_ style: RedactionStyle) {
+        activeRedactionStyle = style
+        if isEditingText {
+            notifyToolbarStateChanged()
+            return
+        }
+
+        if let selectedID = document.selectedItemID,
+           let index = document.items.firstIndex(where: { $0.id == selectedID }),
+           case .redaction(let rect, let currentStyle, let source, let severity) = document.items[index].payload {
+            if currentStyle != style {
+                var next = document
+                next.items[index].payload = .redaction(
+                    rect: rect,
+                    style: style,
+                    source: source,
+                    severity: severity
+                )
+                commitDocument(next)
+                return
+            }
+        }
+
+        notifyToolbarStateChanged()
+    }
+
+    public func undo() {
+        commitActiveTextIfNeeded()
+        interaction = .idle
+        guard undoStack.undo() != nil else { return }
+        if let selectedID = document.selectedItemID,
+           let selected = document.items.first(where: { $0.id == selectedID }) {
+            syncStyleState(from: selected)
+        }
+        needsDisplay = true
+        notifyDocumentAndToolbarChanged()
+    }
+
+    public func redo() {
+        commitActiveTextIfNeeded()
+        interaction = .idle
+        guard undoStack.redo() != nil else { return }
+        if let selectedID = document.selectedItemID,
+           let selected = document.items.first(where: { $0.id == selectedID }) {
+            syncStyleState(from: selected)
+        }
+        needsDisplay = true
+        notifyDocumentAndToolbarChanged()
+    }
+
+    public func deleteSelectedItem() {
+        commitActiveTextIfNeeded()
+        interaction = .idle
+        guard let selectedID = document.selectedItemID else { return }
+        var next = document
+        next.removeItem(id: selectedID)
+        commitDocument(next)
+    }
+
+    public func commitActiveTextIfNeeded() {
+        guard let session = activeTextSession else { return }
+        let rawText = session.textView.string
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        teardownTextSession(restoreFirstResponder: true)
+
+        if let editingID = session.editingItemID {
+            var next = document
+            if trimmed.isEmpty {
+                next.removeItem(id: editingID)
+            } else if let idx = next.items.firstIndex(where: { $0.id == editingID }) {
+                next.items[idx].payload = .text(
+                    origin: session.originPixel,
+                    content: rawText,
+                    fontSize: session.fontSizePx,
+                    capsuleBackground: textCapsuleBackground
+                )
+                next.items[idx].style = activeStyle
+                next.selectedItemID = editingID
+            }
+            if next != document {
+                commitDocument(next)
+            } else {
+                needsDisplay = true
+            }
+        } else if !trimmed.isEmpty {
+            let newItem = AnnotationItem(
+                payload: .text(
+                    origin: session.originPixel,
+                    content: rawText,
+                    fontSize: session.fontSizePx,
+                    capsuleBackground: textCapsuleBackground
+                ),
+                style: activeStyle
+            )
+            var next = document
+            next.items.append(newItem)
+            next.selectedItemID = newItem.id
+            commitDocument(next)
+        } else {
+            needsDisplay = true
+        }
+    }
+
+    @discardableResult
+    public func cancelActiveTextIfNeeded() -> Bool {
+        guard activeTextSession != nil else { return false }
+        teardownTextSession(restoreFirstResponder: true)
+        needsDisplay = true
+        return true
+    }
+
+    public func compositedBackingStore() -> ImageBackingStore {
+        commitActiveTextIfNeeded()
+        return CanvasCompositor.render(document: document, backingStore: backingStore)
+    }
+
+    public func teardown() {
+        teardownTextSession(restoreFirstResponder: false)
+        interaction = .idle
+        cachedCompositeImage = nil
+        cachedRenderedItems = nil
+        delegate = nil
+    }
+
+    // MARK: - Drawing & Composite Cache
+
+    override public func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext,
+              bounds.width > 0,
+              bounds.height > 0 else {
+            return
+        }
+
+        let renderItems = effectiveRenderItems()
+        let compositeImage = resolveCompositeImage(for: renderItems)
+
+        context.saveGState()
+        context.interpolationQuality = .high
+        context.draw(compositeImage, in: bounds)
+        context.restoreGState()
+
+        if let selectedItem = activeSelectedItemForChrome(from: renderItems) {
+            drawSelectionChrome(for: selectedItem, in: context)
+        }
+    }
+
+    private func effectiveRenderItems() -> [AnnotationItem] {
+        var items = document.items
+
+        if let editingID = activeTextSession?.editingItemID {
+            items.removeAll { $0.id == editingID }
+        }
+
+        switch interaction {
+        case .idle:
+            break
+        case .draggingItem(let itemID, _, _, let currentItem, _),
+             .draggingHandle(let itemID, _, _, let currentItem, _):
+            if let idx = items.firstIndex(where: { $0.id == itemID }) {
+                items[idx] = currentItem
+            }
+        case .creatingDraft(_, _, let draftItem):
+            items.append(draftItem)
+        }
+
+        return items
+    }
+
+    private func resolveCompositeImage(for items: [AnnotationItem]) -> CGImage {
+        if items.isEmpty {
+            cachedCompositeImage = nil
+            cachedRenderedItems = []
+            return backingStore.cgImage
+        }
+
+        if let cached = cachedCompositeImage, cachedRenderedItems == items {
+            return cached
+        }
+
+        let transientDocument = CanvasDocument(
+            id: document.id,
+            baseImageSize: document.baseImageSize,
+            baseScaleFactor: document.baseScaleFactor,
+            items: items
+        )
+        let rendered = CanvasCompositor.render(document: transientDocument, backingStore: backingStore)
+        cachedCompositeImage = rendered.cgImage
+        cachedRenderedItems = items
+        return rendered.cgImage
+    }
+
+    private func activeSelectedItemForChrome(from renderItems: [AnnotationItem]) -> AnnotationItem? {
+        guard let selectedID = document.selectedItemID else { return nil }
+        if activeTextSession?.editingItemID == selectedID {
+            return nil
+        }
+        return renderItems.first { $0.id == selectedID }
+    }
+
+    private func drawSelectionChrome(for item: AnnotationItem, in context: CGContext) {
+        let viewport = currentViewport()
+        let pixelBounds = CanvasHitTesting.boundingPixelRect(
+            of: item,
+            scaleFactor: document.baseScaleFactor
+        )
+        let viewRect = viewport.pixelRectToViewRect(pixelBounds)
+        let expandedRect = viewRect.insetBy(dx: -2.0, dy: -2.0)
+
+        context.saveGState()
+
+        // Dashed white + blue bounding rectangle for high contrast on any background
+        if expandedRect.width > 0.5 || expandedRect.height > 0.5 {
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+            context.setLineWidth(1.5)
+            context.setLineDash(phase: 0, lengths: [])
+            context.stroke(expandedRect)
+
+            context.setStrokeColor(NSColor.systemBlue.cgColor)
+            context.setLineWidth(1.25)
+            context.setLineDash(phase: 0, lengths: [4.0, 3.0])
+            context.stroke(expandedRect)
+        }
+
+        // Subtle guide lines for bendable arrow control handle
+        if case .arrow(let start, let control, let end) = item.payload {
+            let controlPixel = control ?? CGPoint(
+                x: (start.x + end.x) * 0.5,
+                y: (start.y + end.y) * 0.5
+            )
+            let startPt = viewport.pixelPointToViewPoint(start)
+            let controlPt = viewport.pixelPointToViewPoint(controlPixel)
+            let endPt = viewport.pixelPointToViewPoint(end)
+
+            context.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.55).cgColor)
+            context.setLineWidth(1.0)
+            context.setLineDash(phase: 0, lengths: [3.0, 3.0])
+            context.beginPath()
+            context.move(to: startPt)
+            context.addLine(to: controlPt)
+            context.addLine(to: endPt)
+            context.strokePath()
+        }
+
+        // 8pt white-filled blue-stroked circular handles
+        let handles = CanvasHitTesting.handles(for: item, scaleFactor: document.baseScaleFactor)
+        let radius = Self.handleDiameterPt * 0.5
+        context.setLineDash(phase: 0, lengths: [])
+        for (_, pixelPoint) in handles {
+            let center = viewport.pixelPointToViewPoint(pixelPoint)
+            let circleRect = CGRect(
+                x: center.x - radius,
+                y: center.y - radius,
+                width: Self.handleDiameterPt,
+                height: Self.handleDiameterPt
+            )
+            context.setFillColor(NSColor.white.cgColor)
+            context.fillEllipse(in: circleRect)
+            context.setStrokeColor(NSColor.systemBlue.cgColor)
+            context.setLineWidth(1.5)
+            context.strokeEllipse(in: circleRect)
+        }
+
+        context.restoreGState()
+    }
+
+    // MARK: - Pointer Interaction
+
+    override public func mouseDown(with event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        commitActiveTextIfNeeded()
+        window?.makeFirstResponder(self)
+
+        let viewPoint = convert(event.locationInWindow, from: nil)
+        let viewport = currentViewport()
+        let pixelPoint = clampToImage(viewport.viewPointToPixelPoint(viewPoint))
+        let avgScale = max(1.0, viewport.averagePixelsPerViewPoint)
+        let scaleFactor = max(1.0, document.baseScaleFactor)
+
+        // Allow grabbing any visible handle on the currently selected item immediately
+        // (e.g., bending a newly drawn arrow via its midpoint handle without switching tools).
+        if let (itemID, handle) = CanvasHitTesting.hitTestHandle(
+            in: document,
+            atPixelPoint: pixelPoint,
+            tolerancePx: Self.handleHitTolerancePt * avgScale
+        ), let item = document.items.first(where: { $0.id == itemID }) {
+            interaction = .draggingHandle(
+                itemID: itemID,
+                handle: handle,
+                originalItem: item,
+                currentItem: item,
+                moved: false
+            )
+            return
+        }
+
+        switch activeTool {
+        case .select:
+            handleSelectMouseDown(
+                at: pixelPoint,
+                clickCount: event.clickCount,
+                tolerancePx: Self.itemHitTolerancePt * avgScale
+            )
+
+        case .rectangle:
+            let rect = CGRect(origin: pixelPoint, size: .zero)
+            let draft = AnnotationItem(
+                payload: .rectangle(rect: rect, cornerRadius: 0),
+                style: activeStyle
+            )
+            beginDraft(tool: .rectangle, anchorPixel: pixelPoint, draft: draft)
+
+        case .ellipse:
+            let rect = CGRect(origin: pixelPoint, size: .zero)
+            let draft = AnnotationItem(
+                payload: .ellipse(rect: rect),
+                style: activeStyle
+            )
+            beginDraft(tool: .ellipse, anchorPixel: pixelPoint, draft: draft)
+
+        case .spotlight:
+            let rect = CGRect(origin: pixelPoint, size: .zero)
+            let draft = AnnotationItem(
+                payload: .spotlight(rect: rect, dimOpacity: 0.6),
+                style: activeStyle
+            )
+            beginDraft(tool: .spotlight, anchorPixel: pixelPoint, draft: draft)
+
+        case .redaction:
+            let rect = CGRect(origin: pixelPoint, size: .zero)
+            let draft = AnnotationItem(
+                payload: .redaction(
+                    rect: rect,
+                    style: activeRedactionStyle,
+                    source: .manual,
+                    severity: .user
+                ),
+                style: activeStyle
+            )
+            beginDraft(tool: .redaction, anchorPixel: pixelPoint, draft: draft)
+
+        case .arrow:
+            let draft = AnnotationItem(
+                payload: .arrow(start: pixelPoint, control: nil, end: pixelPoint),
+                style: activeStyle
+            )
+            beginDraft(tool: .arrow, anchorPixel: pixelPoint, draft: draft)
+
+        case .stepBadge:
+            let number = document.nextStepBadgeNumber()
+            let draft = AnnotationItem(
+                payload: .stepBadge(center: pixelPoint, tail: nil, number: number),
+                style: activeStyle
+            )
+            beginDraft(tool: .stepBadge, anchorPixel: pixelPoint, draft: draft)
+
+        case .highlighter:
+            let widthPx = highlighterStrokeWidthPx(scaleFactor: scaleFactor)
+            let draft = AnnotationItem(
+                payload: .highlighter(points: [pixelPoint], width: widthPx),
+                style: activeStyle
+            )
+            beginDraft(tool: .highlighter, anchorPixel: pixelPoint, draft: draft)
+
+        case .text:
+            beginNewTextSession(atPixelPoint: pixelPoint)
+
+        case .loupe:
+            let defaultRadius = 64.0 * scaleFactor
+            let draft = AnnotationItem(
+                payload: .loupe(
+                    sourceCenter: pixelPoint,
+                    displayCenter: pixelPoint,
+                    radius: defaultRadius,
+                    magnification: 2.0
+                ),
+                style: activeStyle
+            )
+            beginDraft(tool: .loupe, anchorPixel: pixelPoint, draft: draft)
+        }
+    }
+
+    override public func mouseDragged(with event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        let viewPoint = convert(event.locationInWindow, from: nil)
+        let viewport = currentViewport()
+        let pixelPoint = clampToImage(viewport.viewPointToPixelPoint(viewPoint))
+
+        switch interaction {
+        case .idle:
+            return
+
+        case .draggingItem(let itemID, let startPixel, let originalItem, _, let wasMoved):
+            let delta = CGPoint(x: pixelPoint.x - startPixel.x, y: pixelPoint.y - startPixel.y)
+            let moved = wasMoved || hypot(delta.x, delta.y) >= 1.0
+            let updated = CanvasHitTesting.translate(originalItem, by: delta)
+            interaction = .draggingItem(
+                itemID: itemID,
+                startPixel: startPixel,
+                originalItem: originalItem,
+                currentItem: updated,
+                moved: moved
+            )
+            needsDisplay = true
+
+        case .draggingHandle(let itemID, let handle, let originalItem, _, let wasMoved):
+            let updated = CanvasHitTesting.applyHandleDrag(
+                originalItem,
+                handle: handle,
+                to: pixelPoint,
+                imageBounds: backingStore.pixelSize
+            )
+            let moved = wasMoved || updated != originalItem
+            interaction = .draggingHandle(
+                itemID: itemID,
+                handle: handle,
+                originalItem: originalItem,
+                currentItem: updated,
+                moved: moved
+            )
+            needsDisplay = true
+
+        case .creatingDraft(let tool, let anchorPixel, var draft):
+            updateDraft(
+                &draft,
+                tool: tool,
+                anchorPixel: anchorPixel,
+                currentPixel: pixelPoint,
+                shiftPressed: event.modifierFlags.contains(.shift)
+            )
+            interaction = .creatingDraft(tool: tool, anchorPixel: anchorPixel, draftItem: draft)
+            needsDisplay = true
+        }
+    }
+
+    override public func mouseUp(with event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else {
+            interaction = .idle
+            return
+        }
+
+        let viewPoint = convert(event.locationInWindow, from: nil)
+        let viewport = currentViewport()
+        let pixelPoint = clampToImage(viewport.viewPointToPixelPoint(viewPoint))
+
+        let finishedInteraction = interaction
+        interaction = .idle
+
+        switch finishedInteraction {
+        case .idle:
+            return
+
+        case .draggingItem(let itemID, _, let originalItem, let currentItem, let moved):
+            guard moved, currentItem != originalItem,
+                  let idx = document.items.firstIndex(where: { $0.id == itemID }) else {
+                needsDisplay = true
+                return
+            }
+            var next = document
+            next.items[idx] = currentItem
+            next.selectedItemID = itemID
+            commitDocument(next)
+
+        case .draggingHandle(let itemID, _, let originalItem, let currentItem, let moved):
+            guard moved, currentItem != originalItem,
+                  let idx = document.items.firstIndex(where: { $0.id == itemID }) else {
+                needsDisplay = true
+                return
+            }
+            var next = document
+            next.items[idx] = currentItem
+            next.selectedItemID = itemID
+            commitDocument(next)
+
+        case .creatingDraft(let tool, let anchorPixel, var draft):
+            updateDraft(
+                &draft,
+                tool: tool,
+                anchorPixel: anchorPixel,
+                currentPixel: pixelPoint,
+                shiftPressed: event.modifierFlags.contains(.shift)
+            )
+            commitDraftIfValid(draft, tool: tool, anchorPixel: anchorPixel)
+        }
+    }
+
+    // MARK: - Keyboard Shortcuts
+
+    override public func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard !isEditingText,
+              window?.firstResponder === self,
+              event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        let modifiers = event.modifierFlags.intersection(Self.relevantModifiers)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+
+        if modifiers == .command {
+            switch key {
+            case "z":
+                undo()
+                return true
+            case "c":
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestCopy(self)
+                return true
+            case "s":
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestSave(self)
+                return true
+            default:
+                break
+            }
+        } else if modifiers == [.command, .shift], key == "z" {
+            redo()
+            return true
+        }
+
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override public func cancelOperation(_ sender: Any?) {
+        if cancelActiveTextIfNeeded() {
+            return
+        }
+        delegate?.annotationCanvasDidRequestFinish(self)
+    }
+
+    override public func keyDown(with event: NSEvent) {
+        if handleKeyEvent(event) {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    @discardableResult
+    private func handleKeyEvent(_ event: NSEvent) -> Bool {
+        if isEditingText {
+            return false
+        }
+
+        let modifiers = event.modifierFlags.intersection(Self.relevantModifiers)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+
+        switch event.keyCode {
+        case 53: // Esc
+            if cancelActiveTextIfNeeded() {
+                return true
+            }
+            delegate?.annotationCanvasDidRequestFinish(self)
+            return true
+
+        case 51 where modifiers.isEmpty, 117 where modifiers.isEmpty: // Delete / Forward Delete
+            deleteSelectedItem()
+            return true
+
+        case 36 where modifiers.isEmpty, 76 where modifiers.isEmpty: // Return / keypad Enter
+            commitActiveTextIfNeeded()
+            switch mode {
+            case .pinEditing:
+                delegate?.annotationCanvasDidRequestFinish(self)
+            case .captureSelection:
+                delegate?.annotationCanvasDidRequestCopy(self)
+            }
+            return true
+
+        default:
+            break
+        }
+
+        if modifiers == .command {
+            switch key {
+            case "z":
+                undo()
+                return true
+            case "c":
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestCopy(self)
+                return true
+            case "s":
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestSave(self)
+                return true
+            default:
+                return false
+            }
+        }
+
+        if modifiers == [.command, .shift], key == "z" {
+            redo()
+            return true
+        }
+
+        if modifiers.isEmpty, let key, key.count == 1 {
+            if let digit = Int(key), (1...9).contains(digit),
+               let tool = AnnotationTool.fromShortcutDigit(digit, currentTool: activeTool) {
+                selectTool(tool)
+                return true
+            }
+            if key == "t", mode == .captureSelection {
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestPin(self)
+                return true
+            }
+            if key == "e", mode == .pinEditing {
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestFinish(self)
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // MARK: - Selection & Draft Helpers
+
+    private func handleSelectMouseDown(at pixelPoint: CGPoint, clickCount: Int, tolerancePx: CGFloat) {
+        if let hitID = CanvasHitTesting.hitTestItem(
+            in: document,
+            atPixelPoint: pixelPoint,
+            tolerancePx: tolerancePx
+        ), let item = document.items.first(where: { $0.id == hitID }) {
+            selectItemWithoutHistory(hitID)
+            if clickCount == 2, case .text = item.payload {
+                beginEditingExistingTextItem(item)
+                return
+            }
+            interaction = .draggingItem(
+                itemID: hitID,
+                startPixel: pixelPoint,
+                originalItem: item,
+                currentItem: item,
+                moved: false
+            )
+        } else if document.selectedItemID != nil {
+            selectItemWithoutHistory(nil)
+        }
+    }
+
+    private func selectItemWithoutHistory(_ itemID: UUID?) {
+        guard document.selectedItemID != itemID else { return }
+        var updated = document
+        updated.selectedItemID = itemID
+        undoStack.replaceCurrentWithoutHistory(updated)
+        if let itemID, let selected = updated.items.first(where: { $0.id == itemID }) {
+            syncStyleState(from: selected)
+        }
+        needsDisplay = true
+        notifyDocumentAndToolbarChanged()
+    }
+
+    private func beginDraft(tool: AnnotationTool, anchorPixel: CGPoint, draft: AnnotationItem) {
+        if document.selectedItemID != nil {
+            var deselected = document
+            deselected.selectedItemID = nil
+            undoStack.replaceCurrentWithoutHistory(deselected)
+        }
+        interaction = .creatingDraft(tool: tool, anchorPixel: anchorPixel, draftItem: draft)
+        needsDisplay = true
+    }
+
+    private func updateDraft(
+        _ draft: inout AnnotationItem,
+        tool: AnnotationTool,
+        anchorPixel: CGPoint,
+        currentPixel: CGPoint,
+        shiftPressed: Bool
+    ) {
+        let scaleFactor = max(1.0, document.baseScaleFactor)
+
+        switch tool {
+        case .rectangle:
+            let rect = standardizedRect(from: anchorPixel, to: currentPixel)
+            draft.payload = .rectangle(rect: rect, cornerRadius: 0)
+
+        case .ellipse:
+            let rect = standardizedRect(from: anchorPixel, to: currentPixel)
+            draft.payload = .ellipse(rect: rect)
+
+        case .spotlight:
+            let rect = standardizedRect(from: anchorPixel, to: currentPixel)
+            draft.payload = .spotlight(rect: rect, dimOpacity: 0.6)
+
+        case .redaction:
+            let rect = standardizedRect(from: anchorPixel, to: currentPixel)
+            draft.payload = .redaction(
+                rect: rect,
+                style: activeRedactionStyle,
+                source: .manual,
+                severity: .user
+            )
+
+        case .arrow:
+            draft.payload = .arrow(start: anchorPixel, control: nil, end: currentPixel)
+
+        case .stepBadge:
+            if case .stepBadge(_, _, let number) = draft.payload {
+                let badgeRadius = CanvasHitTesting.stepBadgeRadius(scaleFactor: scaleFactor)
+                let dist = hypot(currentPixel.x - anchorPixel.x, currentPixel.y - anchorPixel.y)
+                let tail: CGPoint? = dist >= (badgeRadius * 1.1) ? currentPixel : nil
+                draft.payload = .stepBadge(center: anchorPixel, tail: tail, number: number)
+            }
+
+        case .highlighter:
+            if case .highlighter(var points, let width) = draft.payload {
+                if shiftPressed {
+                    let constrained = CGPoint(x: currentPixel.x, y: anchorPixel.y)
+                    points = [anchorPixel, constrained]
+                } else {
+                    let minSpacing = max(1.5, 1.5 * scaleFactor)
+                    if let last = points.last {
+                        if hypot(currentPixel.x - last.x, currentPixel.y - last.y) >= minSpacing {
+                            points.append(currentPixel)
+                        }
+                    } else {
+                        points = [anchorPixel, currentPixel]
+                    }
+                }
+                draft.payload = .highlighter(points: points, width: width)
+            }
+
+        case .loupe:
+            let dist = hypot(currentPixel.x - anchorPixel.x, currentPixel.y - anchorPixel.y)
+            let dragThreshold = 8.0 * scaleFactor
+            if dist >= dragThreshold {
+                let radius = min(CanvasHitTesting.maxLoupeRadiusPx, max(48.0 * scaleFactor, dist))
+                draft.payload = .loupe(
+                    sourceCenter: anchorPixel,
+                    displayCenter: currentPixel,
+                    radius: radius,
+                    magnification: 2.0
+                )
+            } else {
+                draft.payload = .loupe(
+                    sourceCenter: anchorPixel,
+                    displayCenter: anchorPixel,
+                    radius: 64.0 * scaleFactor,
+                    magnification: 2.0
+                )
+            }
+
+        case .select, .text:
+            break
+        }
+    }
+
+    private func commitDraftIfValid(_ draft: AnnotationItem, tool: AnnotationTool, anchorPixel: CGPoint) {
+        switch tool {
+        case .rectangle, .ellipse, .spotlight, .redaction:
+            let rect: CGRect
+            switch draft.payload {
+            case .rectangle(let r, _),
+                 .ellipse(let r),
+                 .spotlight(let r, _),
+                 .redaction(let r, _, _, _):
+                rect = r.standardized
+            default:
+                return
+            }
+            guard rect.width >= 4.0, rect.height >= 4.0 else {
+                needsDisplay = true
+                return
+            }
+            var next = document
+            next.items.append(draft)
+            next.selectedItemID = draft.id
+            commitDocument(next)
+
+        case .arrow:
+            guard case .arrow(let start, _, let end) = draft.payload,
+                  hypot(end.x - start.x, end.y - start.y) >= 6.0 else {
+                needsDisplay = true
+                return
+            }
+            var next = document
+            next.items.append(draft)
+            next.selectedItemID = draft.id
+            commitDocument(next)
+
+        case .stepBadge:
+            var tail: CGPoint?
+            if case .stepBadge(_, let resolvedTail, _) = draft.payload {
+                tail = resolvedTail
+            }
+            var next = document
+            next.appendStepBadge(center: anchorPixel, tail: tail, style: activeStyle)
+            commitDocument(next)
+
+        case .highlighter:
+            guard case .highlighter(let points, _) = draft.payload, !points.isEmpty else {
+                needsDisplay = true
+                return
+            }
+            var next = document
+            next.items.append(draft)
+            next.selectedItemID = draft.id
+            commitDocument(next)
+
+        case .loupe:
+            var next = document
+            next.items.append(draft)
+            next.selectedItemID = draft.id
+            commitDocument(next)
+
+        case .select, .text:
+            needsDisplay = true
+        }
+    }
+
+    // MARK: - Inline Text Editor
+
+    private func beginNewTextSession(atPixelPoint pixelPoint: CGPoint) {
+        let scaleFactor = max(1.0, document.baseScaleFactor)
+        let fontSizePx = Self.defaultTextLogicalFontSize * scaleFactor
+        startTextSession(
+            editingItemID: nil,
+            originPixel: pixelPoint,
+            initialText: "",
+            fontSizePx: fontSizePx
+        )
+    }
+
+    private func beginEditingExistingTextItem(_ item: AnnotationItem) {
+        guard case .text(let origin, let content, let fontSize, let capsuleBackground) = item.payload else {
+            return
+        }
+        activeStyle = item.style
+        textCapsuleBackground = capsuleBackground
+        notifyToolbarStateChanged()
+
+        startTextSession(
+            editingItemID: item.id,
+            originPixel: origin,
+            initialText: content,
+            fontSizePx: fontSize
+        )
+    }
+
+    private func startTextSession(
+        editingItemID: UUID?,
+        originPixel: CGPoint,
+        initialText: String,
+        fontSizePx: CGFloat
+    ) {
+        teardownTextSession(restoreFirstResponder: false)
+
+        let textView = InlineAnnotationTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 28))
+        textView.string = initialText
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isVerticallyResizable = false
+        textView.isHorizontallyResizable = false
+        textView.textContainerInset = NSSize(width: 4, height: 2)
+        textView.textContainer?.lineFragmentPadding = 2
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.containerSize = CGSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.wantsLayer = true
+
+        textView.onCommit = { [weak self] in
+            self?.commitActiveTextIfNeeded()
+        }
+        textView.onCancel = { [weak self] in
+            _ = self?.cancelActiveTextIfNeeded()
+        }
+        textView.onTextChange = { [weak self] in
+            self?.updateActiveTextEditorGeometryAndStyle()
+        }
+
+        activeTextSession = InlineTextSession(
+            editingItemID: editingItemID,
+            originPixel: originPixel,
+            fontSizePx: fontSizePx,
+            textView: textView
+        )
+
+        addSubview(textView)
+        updateActiveTextEditorGeometryAndStyle()
+        window?.makeFirstResponder(textView)
+        textView.setSelectedRange(NSRange(location: initialText.utf16.count, length: 0))
+        needsDisplay = true
+    }
+
+    private func updateActiveTextEditorGeometryAndStyle() {
+        guard let session = activeTextSession else { return }
+        let textView = session.textView
+        let viewport = currentViewport()
+        let displayFontSize = max(8.0, session.fontSizePx / max(0.25, viewport.scaleY))
+        let font = NSFont.systemFont(ofSize: displayFontSize)
+        textView.font = font
+
+        let fgColor: NSColor
+        if textCapsuleBackground {
+            let c = activeStyle.strokeColor
+            let luminance = 0.2126 * c.red + 0.7152 * c.green + 0.0722 * c.blue
+            fgColor = luminance > 0.72 ? .black : .white
+            textView.drawsBackground = true
+            textView.backgroundColor = NSColor(cgColor: c.cgColor) ?? .systemRed
+            textView.layer?.cornerRadius = min(displayFontSize * 0.4, 8.0)
+            textView.layer?.borderWidth = 0
+        } else {
+            fgColor = NSColor(cgColor: activeStyle.strokeColor.cgColor) ?? .systemRed
+            textView.drawsBackground = false
+            textView.backgroundColor = .clear
+            textView.layer?.cornerRadius = 4.0
+            textView.layer?.borderWidth = 1.0
+            textView.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.75).cgColor
+        }
+
+        textView.textColor = fgColor
+        textView.insertionPointColor = fgColor
+
+        let padX: CGFloat = textCapsuleBackground ? displayFontSize * 0.45 : 4.0
+        let padY: CGFloat = textCapsuleBackground ? displayFontSize * 0.25 : 2.0
+        textView.textContainerInset = NSSize(width: padX, height: padY)
+
+        if let layoutManager = textView.layoutManager,
+           let textContainer = textView.textContainer {
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer)
+            let minWidth = max(64.0, displayFontSize * 3.0)
+            let minHeight = max(displayFontSize * 1.35, used.height) + padY * 2.0
+            let rawWidth = max(minWidth, ceil(used.width) + padX * 2.0 + 10.0)
+            let rawHeight = max(minHeight, ceil(used.height) + padY * 2.0)
+
+            let topLeftView = viewport.pixelPointToViewPoint(session.originPixel)
+            let maxWidth = max(40.0, bounds.maxX - topLeftView.x)
+            let finalWidth = min(rawWidth, maxWidth)
+            let clampedX = min(max(bounds.minX, topLeftView.x), max(bounds.minX, bounds.maxX - finalWidth))
+            let unclampedY = topLeftView.y - rawHeight
+            let clampedY = min(max(bounds.minY, unclampedY), max(bounds.minY, bounds.maxY - rawHeight))
+
+            textView.frame = CGRect(
+                x: clampedX,
+                y: clampedY,
+                width: finalWidth,
+                height: rawHeight
+            )
+        }
+    }
+
+    private func teardownTextSession(restoreFirstResponder: Bool) {
+        guard let session = activeTextSession else { return }
+        activeTextSession = nil
+        session.textView.onCommit = nil
+        session.textView.onCancel = nil
+        session.textView.onTextChange = nil
+        session.textView.removeFromSuperview()
+        if restoreFirstResponder {
+            window?.makeFirstResponder(self)
+        }
+    }
+
+    // MARK: - Document & State Synchronization
+
+    private func mutateSelectedItem(_ mutate: (inout AnnotationItem) -> Bool) {
+        guard let selectedID = document.selectedItemID,
+              let index = document.items.firstIndex(where: { $0.id == selectedID }) else {
+            notifyToolbarStateChanged()
+            return
+        }
+
+        var next = document
+        if mutate(&next.items[index]) {
+            commitDocument(next)
+        } else {
+            notifyToolbarStateChanged()
+        }
+    }
+
+    private func commitDocument(_ next: CanvasDocument) {
+        undoStack.commit(next)
+        needsDisplay = true
+        notifyDocumentAndToolbarChanged()
+    }
+
+    private func notifyDocumentAndToolbarChanged() {
+        delegate?.annotationCanvas(self, didUpdateDocument: document)
+        delegate?.annotationCanvas(self, didChangeToolbarState: toolbarState)
+    }
+
+    private func notifyToolbarStateChanged() {
+        delegate?.annotationCanvas(self, didChangeToolbarState: toolbarState)
+    }
+
+    private func syncStyleState(from item: AnnotationItem) {
+        activeStyle = item.style
+        switch item.payload {
+        case .text(_, _, _, let capsuleBackground):
+            textCapsuleBackground = capsuleBackground
+        case .redaction(_, let style, _, _):
+            activeRedactionStyle = style
+        default:
+            break
+        }
+    }
+
+    // MARK: - Geometry Utilities
+
+    private func currentViewport() -> ViewportTransform {
+        ViewportTransform(imagePixelSize: backingStore.pixelSize, viewBounds: bounds)
+    }
+
+    private func clampToImage(_ pixelPoint: CGPoint) -> CGPoint {
+        let size = backingStore.pixelSize
+        return CGPoint(
+            x: min(max(0, pixelPoint.x.isFinite ? pixelPoint.x : 0), max(0, size.width)),
+            y: min(max(0, pixelPoint.y.isFinite ? pixelPoint.y : 0), max(0, size.height))
+        )
+    }
+
+    private func standardizedRect(from a: CGPoint, to b: CGPoint) -> CGRect {
+        CGRect(
+            x: min(a.x, b.x),
+            y: min(a.y, b.y),
+            width: abs(b.x - a.x),
+            height: abs(b.y - a.y)
+        )
+    }
+
+    private func highlighterStrokeWidthPx(scaleFactor: CGFloat) -> CGFloat {
+        max(12.0, activeStyle.lineWidth * 4.0) * scaleFactor
+    }
+
+    private func isFillable(_ payload: AnnotationPayload) -> Bool {
+        switch payload {
+        case .rectangle, .ellipse:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - Internal Interaction & Text Session Types
+
+private enum InteractionState {
+    case idle
+    case draggingItem(
+        itemID: UUID,
+        startPixel: CGPoint,
+        originalItem: AnnotationItem,
+        currentItem: AnnotationItem,
+        moved: Bool
+    )
+    case draggingHandle(
+        itemID: UUID,
+        handle: AnnotationHandle,
+        originalItem: AnnotationItem,
+        currentItem: AnnotationItem,
+        moved: Bool
+    )
+    case creatingDraft(
+        tool: AnnotationTool,
+        anchorPixel: CGPoint,
+        draftItem: AnnotationItem
+    )
+}
+
+@MainActor
+private struct InlineTextSession {
+    let editingItemID: UUID?
+    let originPixel: CGPoint
+    let fontSizePx: CGFloat
+    let textView: InlineAnnotationTextView
+}
+
+@MainActor
+private final class InlineAnnotationTextView: NSTextView {
+    var onCommit: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var onTextChange: (() -> Void)?
+
+    override func cancelOperation(_ sender: Any?) {
+        if hasMarkedText() {
+            super.cancelOperation(sender)
+            return
+        }
+        onCancel?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if !hasMarkedText() {
+            switch event.keyCode {
+            case 53: // Esc
+                onCancel?()
+                return
+            case 36, 76: // Return / keypad Enter
+                if !event.modifierFlags.contains(.shift) {
+                    onCommit?()
+                    return
+                }
+            default:
+                break
+            }
+        }
+        super.keyDown(with: event)
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        onTextChange?()
+    }
+}
