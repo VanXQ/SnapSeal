@@ -187,6 +187,7 @@ import Testing
     state.endPointerUp(at: CGPoint(x: 801, y: 701))
     #expect(state.phase == .hovering)
     #expect(state.selectionRect == nil)
+    #expect(state.activeHighlightRect == nil)
 
     // Dragging outside existing selection creates a new freeform selection
     state.setSelectedRect(CGRect(x: 400, y: 400, width: 200, height: 150))
@@ -222,10 +223,12 @@ import Testing
     let hovered = CGRect(x: 50, y: 50, width: 300, height: 200)
     state.updateHover(point: CGPoint(x: 150, y: 150), snappedRect: hovered)
 
-    // Cross drag threshold then return to start -> cancels to .hovering
+    // Cross drag threshold then return to anchor -> empty rect yields nil activeHighlightRect and cancels to .hovering
     state.beginPointerDown(at: CGPoint(x: 150, y: 150))
     state.continuePointerDrag(to: CGPoint(x: 260, y: 260))
     #expect(state.selectionRect == CGRect(x: 150, y: 150, width: 110, height: 110))
+    state.continuePointerDrag(to: CGPoint(x: 150, y: 260))
+    #expect(state.activeHighlightRect == nil)
     state.continuePointerDrag(to: CGPoint(x: 151, y: 151))
     state.endPointerUp(at: CGPoint(x: 151, y: 151))
 

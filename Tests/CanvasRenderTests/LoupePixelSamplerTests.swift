@@ -20,16 +20,18 @@ private func makeSRGBImage(
         }
     }
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    let context = CGContext(
-        data: &bytes,
-        width: width,
-        height: height,
-        bitsPerComponent: 8,
-        bytesPerRow: width * 4,
-        space: colorSpace,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-    )!
-    return context.makeImage()!
+    return bytes.withUnsafeMutableBytes { buffer in
+        let context = CGContext(
+            data: buffer.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        return context.makeImage()!
+    }
 }
 
 @Test func pixelSamplerReadsExactRGBAndHexFromCGImage() throws {
@@ -83,6 +85,9 @@ private func makeSRGBImage(
     let extremePositive = try #require(LoupePixelSampler.sample(in: backingStore, atPixel: CGPoint(x: 1e30, y: 1e30)))
     #expect(extremePositive.hexString == "#F59E0B")
 
+    let extremeNegative = try #require(LoupePixelSampler.sample(in: backingStore, atPixel: CGPoint(x: -1e30, y: -1e30)))
+    #expect(extremeNegative.hexString == "#3B82F6")
+
     // Non-finite coordinates return nil
     #expect(LoupePixelSampler.sample(in: backingStore, atPixel: CGPoint(x: CGFloat.nan, y: 0)) == nil)
     #expect(LoupePixelSampler.sample(in: backingStore, atPixel: CGPoint(x: 0, y: CGFloat.infinity)) == nil)
@@ -93,18 +98,21 @@ private func makeSRGBImage(
     let p3Space = try #require(CGColorSpace(name: CGColorSpace.displayP3))
     var bytes: [UInt8] = [
         0xFF, 0xFF, 0xFF, 0xFF, // (0,0) white
-        0x00, 0x00, 0x00, 0xFF  // (1,0) black
+        0x00, 0x00, 0x00, 0xFF, // (1,0) black
+        0xCC, 0x33, 0x33, 0xFF  // (2,0) chromatic Display P3 red (204, 51, 51)
     ]
-    let context = try #require(CGContext(
-        data: &bytes,
-        width: 2,
-        height: 1,
-        bitsPerComponent: 8,
-        bytesPerRow: 8,
-        space: p3Space,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-    ))
-    let p3Image = try #require(context.makeImage())
+    let p3Image = try bytes.withUnsafeMutableBytes { buffer -> CGImage in
+        let context = try #require(CGContext(
+            data: buffer.baseAddress,
+            width: 3,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 12,
+            space: p3Space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ))
+        return try #require(context.makeImage())
+    }
     let store = ImageBackingStore(cgImage: p3Image, scaleFactor: 2.0)
 
     let white = try #require(LoupePixelSampler.sample(in: store, atPixel: CGPoint(x: 0, y: 0)))
@@ -112,4 +120,11 @@ private func makeSRGBImage(
 
     let black = try #require(LoupePixelSampler.sample(in: store, atPixel: CGPoint(x: 1, y: 0)))
     #expect(black.hexString == "#000000")
+
+    // Display P3 (204, 51, 51) is more saturated than sRGB (204, 51, 51), so sRGB conversion boosts red and lowers green/blue.
+    let chromatic = try #require(LoupePixelSampler.sample(in: store, atPixel: CGPoint(x: 2, y: 0)))
+    #expect(chromatic != SampledPixelColor(red: 0xCC, green: 0x33, blue: 0x33))
+    #expect(chromatic.red > 0xCC)
+    #expect(chromatic.green < 0x33)
+    #expect(chromatic.blue < 0x33)
 }

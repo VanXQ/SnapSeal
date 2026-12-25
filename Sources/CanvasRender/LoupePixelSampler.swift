@@ -47,20 +47,23 @@ public enum LoupePixelSampler {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
-        guard let context = CGContext(
-            data: &pixel,
-            width: 1,
-            height: 1,
-            bitsPerComponent: 8,
-            bytesPerRow: 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
-        }
+        return pixel.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress,
+                  let context = CGContext(
+                      data: baseAddress,
+                      width: 1,
+                      height: 1,
+                      bitsPerComponent: 8,
+                      bytesPerRow: 4,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return nil
+            }
 
-        context.interpolationQuality = .none
-        context.draw(pixelImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        return SampledPixelColor(red: pixel[0], green: pixel[1], blue: pixel[2])
+            context.interpolationQuality = .none
+            context.draw(pixelImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return SampledPixelColor(red: buffer[0], green: buffer[1], blue: buffer[2])
+        }
     }
 }

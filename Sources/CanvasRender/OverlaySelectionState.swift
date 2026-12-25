@@ -27,11 +27,11 @@ public struct OverlaySelectionState: Sendable, Equatable {
     private static let minimumSelectionSize: CGFloat = 4.0
 
     public let displayBounds: CGRect
-    public var phase: SelectionPhase
-    public var granularity: SnapGranularity
-    public var cursorLocalPoint: CGPoint
-    public var hoveredRect: CGRect
-    public var selectionRect: CGRect?
+    public private(set) var phase: SelectionPhase
+    public private(set) var granularity: SnapGranularity
+    public private(set) var cursorLocalPoint: CGPoint
+    public private(set) var hoveredRect: CGRect
+    public private(set) var selectionRect: CGRect?
 
     private var dragAnchorPoint: CGPoint = .zero
     private var initialRectBeforeDrag: CGRect = .zero
@@ -56,7 +56,8 @@ public struct OverlaySelectionState: Sendable, Equatable {
         case .hovering:
             return hoveredRect.isEmpty ? nil : hoveredRect
         case .draggingFreeform:
-            if let selectionRect {
+            if didExceedDragThreshold {
+                guard let selectionRect, !selectionRect.isEmpty else { return nil }
                 return selectionRect
             }
             return initialRectBeforeDrag.isEmpty ? nil : initialRectBeforeDrag
@@ -68,6 +69,7 @@ public struct OverlaySelectionState: Sendable, Equatable {
     public mutating func setSelectedRect(_ rect: CGRect) {
         guard let clamped = clampedNonEmptyRect(rect) else { return }
         selectionRect = clamped
+        hoveredRect = .zero
         phase = .selected
         resetDragBookkeeping()
     }
@@ -161,12 +163,14 @@ public struct OverlaySelectionState: Sendable, Equatable {
                     initialRectBeforeDrag = .zero
                     didExceedDragThreshold = false
                     selectionRect = nil
+                    hoveredRect = .zero
                     phase = .draggingFreeform
                 }
             } else {
                 dragAnchorPoint = clamped
                 initialRectBeforeDrag = .zero
                 didExceedDragThreshold = false
+                hoveredRect = .zero
                 phase = .draggingFreeform
             }
 
@@ -218,6 +222,7 @@ public struct OverlaySelectionState: Sendable, Equatable {
                    rect.height >= minHeight,
                    rect.width > 0,
                    rect.height > 0 {
+                    hoveredRect = .zero
                     phase = .selected
                 } else {
                     selectionRect = nil
@@ -225,6 +230,7 @@ public struct OverlaySelectionState: Sendable, Equatable {
                 }
             } else if !initialRectBeforeDrag.isEmpty {
                 selectionRect = initialRectBeforeDrag
+                hoveredRect = .zero
                 phase = .selected
             } else {
                 selectionRect = nil
