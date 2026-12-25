@@ -117,6 +117,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
         redactionSettingsWindow.showAndFocus()
     }
 
+    func statusBarLaunchAtLoginState() -> LaunchAtLoginState {
+        LaunchAtLoginManager.currentState()
+    }
+
+    func statusBarDidRequestToggleLaunchAtLogin() {
+        do {
+            let state = try LaunchAtLoginManager.toggle()
+            switch state {
+            case .enabled:
+                HUDToastController.shared.show(
+                    message: "Launch at Login enabled",
+                    symbol: "checkmark.circle"
+                )
+            case .disabled:
+                HUDToastController.shared.show(
+                    message: "Launch at Login disabled",
+                    symbol: "minus.circle"
+                )
+            case .requiresApproval:
+                LaunchAtLoginManager.openSystemSettings()
+                HUDToastController.shared.show(
+                    message: "Approve SnapSeal in Login Items",
+                    symbol: "gear"
+                )
+            }
+        } catch {
+            HUDToastController.shared.show(
+                message: "Unable to update Launch at Login",
+                symbol: "exclamationmark.triangle"
+            )
+            NSSound.beep()
+        }
+    }
+
     func statusBarDidRequestOpenPermissionGuide() {
         permissionGuide.showAndFocus()
     }

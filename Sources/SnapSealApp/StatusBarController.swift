@@ -12,6 +12,8 @@ protocol StatusBarControllerDelegate: AnyObject {
     func statusBarDidRequestToggleHighRiskCopyGuard()
     func statusBarHighRiskCopyGuardEnabled() -> Bool
     func statusBarDidRequestOpenRedactionSettings()
+    func statusBarLaunchAtLoginState() -> LaunchAtLoginState
+    func statusBarDidRequestToggleLaunchAtLogin()
     func statusBarDidRequestOpenPermissionGuide()
     func statusBarAutoCopyOnSelectionEnabled() -> Bool
     func statusBarCanReopenClosedPin() -> Bool
@@ -31,6 +33,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let restoreClickThroughItem: NSMenuItem
     private let highRiskCopyGuardItem: NSMenuItem
     private let redactionSettingsItem: NSMenuItem
+    private let launchAtLoginItem: NSMenuItem
     private let permissionItem: NSMenuItem
     private let quitItem: NSMenuItem
 
@@ -76,6 +79,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             action: #selector(redactionSettingsClicked),
             keyEquivalent: ""
         )
+        launchAtLoginItem = NSMenuItem(
+            title: "Launch at Login",
+            action: #selector(launchAtLoginToggled),
+            keyEquivalent: ""
+        )
         permissionItem = NSMenuItem(
             title: "Grant Screen Recording Permission…",
             action: #selector(permissionGuideClicked),
@@ -110,6 +118,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         restoreClickThroughItem.target = self
         highRiskCopyGuardItem.target = self
         redactionSettingsItem.target = self
+        launchAtLoginItem.target = self
         permissionItem.target = self
         quitItem.target = NSApplication.shared
 
@@ -120,6 +129,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         restoreClickThroughItem.isEnabled = false
         highRiskCopyGuardItem.isEnabled = true
         redactionSettingsItem.isEnabled = true
+        launchAtLoginItem.isEnabled = true
         permissionItem.isEnabled = true
         quitItem.isEnabled = true
 
@@ -132,6 +142,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(highRiskCopyGuardItem)
         menu.addItem(redactionSettingsItem)
+        menu.addItem(launchAtLoginItem)
         menu.addItem(permissionItem)
         menu.addItem(.separator())
         menu.addItem(quitItem)
@@ -160,6 +171,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         let highRiskGuard = delegate?.statusBarHighRiskCopyGuardEnabled() ?? true
         highRiskCopyGuardItem.state = highRiskGuard ? .on : .off
+
+        let launchAtLoginState = delegate?.statusBarLaunchAtLoginState() ?? .disabled
+        switch launchAtLoginState {
+        case .enabled:
+            launchAtLoginItem.title = "Launch at Login"
+            launchAtLoginItem.state = .on
+        case .requiresApproval:
+            launchAtLoginItem.title = "Launch at Login (Approve in Settings…)"
+            launchAtLoginItem.state = .mixed
+        case .disabled:
+            launchAtLoginItem.title = "Launch at Login"
+            launchAtLoginItem.state = .off
+        }
 
         if DisplayCaptureService.hasScreenRecordingPermission() {
             permissionItem.title = "Screen Recording: Granted ✓"
@@ -203,6 +227,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc
     private func redactionSettingsClicked() {
         delegate?.statusBarDidRequestOpenRedactionSettings()
+    }
+
+    @objc
+    private func launchAtLoginToggled() {
+        delegate?.statusBarDidRequestToggleLaunchAtLogin()
     }
 
     @objc
