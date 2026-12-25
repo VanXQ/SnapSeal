@@ -1,7 +1,6 @@
 import AppKit
 import CanvasModel
 import CanvasRender
-import CaptureCore
 import CoreGraphics
 import Foundation
 import PinBoard
@@ -15,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     private lazy var permissionGuide = PermissionGuideWindow()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        NSApplication.shared.setActivationPolicy(.accessory)
         captureCoordinator.delegate = self
 
         let statusBar = StatusBarController()

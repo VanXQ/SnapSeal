@@ -23,12 +23,17 @@ final class PermissionGuideWindow: NSWindow {
         center()
     }
 
+    override func becomeKey() {
+        super.becomeKey()
+        refreshPermissionStatus()
+    }
+
     func showAndFocus() {
         refreshPermissionStatus()
         if !isVisible {
             center()
         }
-        NSApp.activate(ignoringOtherApps: true)
+        NSApplication.shared.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
     }
 
@@ -80,6 +85,8 @@ final class PermissionGuideWindow: NSWindow {
         container.addSubview(buttonRow)
 
         NSLayoutConstraint.activate([
+            container.widthAnchor.constraint(greaterThanOrEqualToConstant: 420),
+
             titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 20),
             titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 20),
             titleLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
@@ -92,6 +99,8 @@ final class PermissionGuideWindow: NSWindow {
             statusLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 20),
             statusLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
 
+            buttonRow.topAnchor.constraint(greaterThanOrEqualTo: statusLabel.bottomAnchor, constant: 16),
+            buttonRow.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 20),
             buttonRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
             buttonRow.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16)
         ])
