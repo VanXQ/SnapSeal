@@ -3,6 +3,7 @@ import CanvasModel
 import CaptureCore
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 @MainActor
 protocol CaptureOverlayViewDelegate: AnyObject {
@@ -15,15 +16,12 @@ protocol CaptureOverlayViewDelegate: AnyObject {
     func overlayViewDidCancel(_ view: CaptureOverlayView)
 }
 
+/// Zero-copy layered overlay view: hosts the frozen display CGImage directly on a static CALayer
+/// and renders dim mask, selection border, handles, dimension badge, and pixel loupe as lightweight
+/// vector/tile layers so mouse movement never allocates or repaints a full-screen 5K backing store.
 @MainActor
 final class CaptureOverlayView: NSView {
     private static let relevantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
-    private static let loupeCardSize = CGSize(width: 136, height: 132)
-    private static let loupePreviewHeight: CGFloat = 88
-    private static let loupeGridColumns: Int = 17
-    private static let loupeGridRows: Int = 11
-    private static let loupeCursorOffset: CGFloat = 20
-    private static let loupeEdgeMargin: CGFloat = 10
     private static let handleSize: CGFloat = 7
 
     let frameData: CapturedDisplayFrame
@@ -35,6 +33,13 @@ final class CaptureOverlayView: NSView {
     private(set) var isActiveOverlay: Bool = false
     private var trackingAreaRef: NSTrackingArea?
     weak var delegate: (any CaptureOverlayViewDelegate)?
+
+    private let backgroundLayer = CALayer()
+    private let dimMaskLayer = CAShapeLayer()
+    private let borderLayer = CAShapeLayer()
+    private let handlesLayer = CAShapeLayer()
+    private let dimensionBadgeView = DimensionBadgeView(frame: .zero)
+    private let loupeView: PixelLoupeView
 
     init(
         frameData: CapturedDisplayFrame,
@@ -48,8 +53,13 @@ final class CaptureOverlayView: NSView {
         self.accessibilityEnabled = accessibilityEnabled
         self.autoCopyOnSelection = autoCopyOnSelection
         self.state = OverlaySelectionState(displayBounds: localBounds)
+        self.loupeView = PixelLoupeView(backingStore: frameData.backingStore)
         super.init(frame: localBounds)
+
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        configureLayerHierarchy(bounds: localBounds)
+        updateVisualLayers()
     }
 
     @available(*, unavailable)
@@ -62,6 +72,59 @@ final class CaptureOverlayView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    private func configureLayerHierarchy(bounds: CGRect) {
+        guard let hostLayer = layer else { return }
+        hostLayer.isOpaque = true
+
+        backgroundLayer.frame = bounds
+        backgroundLayer.isOpaque = true
+        backgroundLayer.contents = frameData.backingStore.cgImage
+        backgroundLayer.contentsScale = frameData.backingStore.scaleFactor
+        backgroundLayer.contentsGravity = .resize
+        backgroundLayer.magnificationFilter = .nearest
+        backgroundLayer.minificationFilter = .nearest
+        backgroundLayer.zPosition = -4
+        hostLayer.addSublayer(backgroundLayer)
+
+        dimMaskLayer.frame = bounds
+        dimMaskLayer.fillRule = .evenOdd
+        dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(0.38).cgColor
+        dimMaskLayer.zPosition = -3
+        hostLayer.addSublayer(dimMaskLayer)
+
+        borderLayer.frame = bounds
+        borderLayer.fillColor = nil
+        borderLayer.zPosition = -2
+        hostLayer.addSublayer(borderLayer)
+
+        handlesLayer.frame = bounds
+        handlesLayer.fillColor = NSColor.white.cgColor
+        handlesLayer.strokeColor = NSColor.systemBlue.cgColor
+        handlesLayer.lineWidth = 1.25
+        handlesLayer.zPosition = -1
+        hostLayer.addSublayer(handlesLayer)
+
+        dimensionBadgeView.isHidden = true
+        addSubview(dimensionBadgeView)
+        addSubview(loupeView)
+    }
+
+    func teardown() {
+        delegate = nil
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+            trackingAreaRef = nil
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backgroundLayer.contents = nil
+        dimMaskLayer.path = nil
+        borderLayer.path = nil
+        handlesLayer.path = nil
+        CATransaction.commit()
+        loupeView.teardown()
     }
 
     override func updateTrackingAreas() {
@@ -98,20 +161,20 @@ final class CaptureOverlayView: NSView {
                     return
                 }
             }
-            needsDisplay = true
+            updateVisualLayers()
         } else {
             if state.phase == .hovering {
                 state.updateHover(point: state.cursorLocalPoint, snappedRect: .zero)
                 currentSampledColor = nil
             }
-            needsDisplay = true
+            updateVisualLayers()
         }
     }
 
     func resetToHovering() {
         state = OverlaySelectionState(displayBounds: bounds)
         currentSampledColor = nil
-        needsDisplay = true
+        updateVisualLayers()
     }
 
     func currentCroppedSelection() -> (ImageBackingStore, CGRect)? {
@@ -128,325 +191,73 @@ final class CaptureOverlayView: NSView {
         return (cropped, globalRect)
     }
 
-    // MARK: - Drawing
+    // MARK: - Layer Updates (Zero Full-Screen Repaints)
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard !bounds.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
-
-        // 1. Frozen native-resolution display capture
-        context.saveGState()
-        context.interpolationQuality = .none
-        context.draw(frameData.backingStore.cgImage, in: bounds)
-        context.restoreGState()
+    private func updateVisualLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
 
         let activeRect = state.activeHighlightRect
 
-        // 2. Dim mask outside active selection/hover highlight
-        context.saveGState()
-        context.setFillColor(NSColor.black.withAlphaComponent(0.38).cgColor)
+        // 1. Even-odd dim mask
+        let maskPath = CGMutablePath()
+        maskPath.addRect(bounds)
         if let activeRect, !activeRect.isEmpty {
-            let maskPath = CGMutablePath()
-            maskPath.addRect(bounds)
             maskPath.addRect(activeRect)
-            context.addPath(maskPath)
-            context.fillPath(using: .evenOdd)
-        } else {
-            context.fill(bounds)
         }
-        context.restoreGState()
+        dimMaskLayer.path = maskPath
 
+        // 2. Highlight border, handles, and dimension badge
         if let activeRect, !activeRect.isEmpty {
-            // 3. Crisp highlight border
-            drawHighlightBorder(for: activeRect, in: context)
+            let isHovering = (state.phase == .hovering)
+            let lineWidth: CGFloat = isHovering ? 2.5 : 1.5
+            let inset = min(lineWidth * 0.5, activeRect.width * 0.5, activeRect.height * 0.5)
+            borderLayer.strokeColor = (isHovering ? NSColor.cyan : NSColor.systemBlue).cgColor
+            borderLayer.lineWidth = lineWidth
+            borderLayer.path = CGPath(rect: activeRect.insetBy(dx: inset, dy: inset), transform: nil)
 
-            // 4. Eight resize handles when selected / moving / resizing
             switch state.phase {
             case .selected, .movingSelection, .resizingHandle:
-                drawResizeHandles(for: activeRect, in: context)
+                let half = Self.handleSize * 0.5
+                let handlePath = CGMutablePath()
+                for handle in SelectionHandle.allCases {
+                    let center = state.handleCenter(for: handle, in: activeRect)
+                    handlePath.addRect(CGRect(
+                        x: center.x - half,
+                        y: center.y - half,
+                        width: Self.handleSize,
+                        height: Self.handleSize
+                    ))
+                }
+                handlesLayer.path = handlePath
             case .hovering, .draggingFreeform:
-                break
+                handlesLayer.path = nil
             }
 
-            // 5. Physical pixel dimension badge
-            drawDimensionBadge(for: activeRect, in: context)
-        }
-
-        // 6. Pixel loupe on the active display during hovering / freeform drag
-        if isActiveOverlay && (state.phase == .hovering || state.phase == .draggingFreeform) {
-            drawPixelLoupe(in: context)
-        }
-    }
-
-    private func drawHighlightBorder(for rect: CGRect, in context: CGContext) {
-        let isHovering = state.phase == .hovering
-        let lineWidth: CGFloat = isHovering ? 2.5 : 1.5
-        let color: NSColor = isHovering ? .cyan : .systemBlue
-        let inset = min(lineWidth * 0.5, rect.width * 0.5, rect.height * 0.5)
-        let strokeRect = rect.insetBy(dx: inset, dy: inset)
-
-        context.saveGState()
-        context.setStrokeColor(color.cgColor)
-        context.setLineWidth(lineWidth)
-        context.stroke(strokeRect)
-        context.restoreGState()
-    }
-
-    private func drawResizeHandles(for rect: CGRect, in context: CGContext) {
-        let half = Self.handleSize * 0.5
-        context.saveGState()
-        context.setFillColor(NSColor.white.cgColor)
-        context.setStrokeColor(NSColor.systemBlue.cgColor)
-        context.setLineWidth(1.25)
-
-        for handle in SelectionHandle.allCases {
-            let center = state.handleCenter(for: handle, in: rect)
-            let handleRect = CGRect(
-                x: center.x - half,
-                y: center.y - half,
-                width: Self.handleSize,
-                height: Self.handleSize
-            )
-            context.fill(handleRect)
-            context.stroke(handleRect)
-        }
-        context.restoreGState()
-    }
-
-    private func drawDimensionBadge(for rect: CGRect, in context: CGContext) {
-        let pixelRect = frameData.geometry.localAppKitRectToPixelRect(rect)
-        let pixelWidth = max(1, Int(round(pixelRect.width)))
-        let pixelHeight = max(1, Int(round(pixelRect.height)))
-        let text = "\(pixelWidth) × \(pixelHeight) px"
-
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        let attributed = NSAttributedString(string: text, attributes: attributes)
-        let textSize = attributed.size()
-
-        let hPad: CGFloat = 7
-        let vPad: CGFloat = 3
-        let badgeSize = CGSize(
-            width: ceil(textSize.width) + hPad * 2,
-            height: ceil(textSize.height) + vPad * 2
-        )
-
-        let margin: CGFloat = 6
-        var originX = rect.minX
-        var originY = rect.maxY + margin
-        if originY + badgeSize.height > bounds.maxY - margin {
-            originY = rect.maxY - badgeSize.height - margin
-            originX = rect.minX + margin
-        }
-
-        let maxX = max(bounds.minX + margin, bounds.maxX - badgeSize.width - margin)
-        let maxY = max(bounds.minY + margin, bounds.maxY - badgeSize.height - margin)
-        originX = min(max(originX, bounds.minX + margin), maxX)
-        originY = min(max(originY, bounds.minY + margin), maxY)
-
-        let badgeRect = CGRect(origin: CGPoint(x: originX, y: originY), size: badgeSize)
-        let pillPath = CGPath(roundedRect: badgeRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
-
-        context.saveGState()
-        context.addPath(pillPath)
-        context.setFillColor(NSColor(white: 0.08, alpha: 0.84).cgColor)
-        context.fillPath()
-
-        context.addPath(pillPath)
-        context.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
-        context.setLineWidth(0.75)
-        context.strokePath()
-        context.restoreGState()
-
-        attributed.draw(at: CGPoint(x: badgeRect.minX + hPad, y: badgeRect.minY + vPad))
-    }
-
-    private func drawPixelLoupe(in context: CGContext) {
-        let backingImage = frameData.backingStore.cgImage
-        let imageWidth = backingImage.width
-        let imageHeight = backingImage.height
-        guard imageWidth > 0, imageHeight > 0 else { return }
-
-        let cursor = state.cursorLocalPoint
-        let pixelPoint = frameData.geometry.localAppKitPointToPixelPoint(cursor)
-        guard pixelPoint.x.isFinite, pixelPoint.y.isFinite else { return }
-
-        let px = Int(min(max(0, floor(pixelPoint.x)), CGFloat(imageWidth - 1)))
-        let py = Int(min(max(0, floor(pixelPoint.y)), CGFloat(imageHeight - 1)))
-
-        let cardSize = Self.loupeCardSize
-        let margin = Self.loupeEdgeMargin
-        var cardX = cursor.x + Self.loupeCursorOffset
-        if cardX + cardSize.width > bounds.maxX - margin {
-            cardX = cursor.x - cardSize.width - Self.loupeCursorOffset
-        }
-        var cardY = cursor.y - cardSize.height - Self.loupeCursorOffset
-        if cardY < bounds.minY + margin {
-            cardY = cursor.y + Self.loupeCursorOffset
-        }
-
-        let maxCardX = max(bounds.minX + margin, bounds.maxX - cardSize.width - margin)
-        let maxCardY = max(bounds.minY + margin, bounds.maxY - cardSize.height - margin)
-        cardX = min(max(cardX, bounds.minX + margin), maxCardX)
-        cardY = min(max(cardY, bounds.minY + margin), maxCardY)
-
-        let cardRect = CGRect(origin: CGPoint(x: round(cardX), y: round(cardY)), size: cardSize)
-        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
-        let previewRect = CGRect(
-            x: cardRect.minX,
-            y: cardRect.maxY - Self.loupePreviewHeight,
-            width: cardRect.width,
-            height: Self.loupePreviewHeight
-        )
-        let footerRect = CGRect(
-            x: cardRect.minX,
-            y: cardRect.minY,
-            width: cardRect.width,
-            height: cardRect.height - Self.loupePreviewHeight
-        )
-
-        context.saveGState()
-        context.addPath(cardPath)
-        context.clip()
-
-        // Dark background for preview area (visible outside display bounds at edges)
-        context.setFillColor(NSColor(white: 0.08, alpha: 1.0).cgColor)
-        context.fill(previewRect)
-
-        // Exact 17x11 square pixel grid (8x8 pt per cell) without stretching edge pixels
-        let gridColumns = Self.loupeGridColumns
-        let gridRows = Self.loupeGridRows
-        let radiusX = gridColumns / 2
-        let radiusY = gridRows / 2
-        let srcMinX = max(0, px - radiusX)
-        let srcMaxX = min(imageWidth, px + radiusX + 1)
-        let srcMinY = max(0, py - radiusY)
-        let srcMaxY = min(imageHeight, py + radiusY + 1)
-
-        let cellWidth = previewRect.width / CGFloat(gridColumns)
-        let cellHeight = previewRect.height / CGFloat(gridRows)
-
-        if srcMaxX > srcMinX && srcMaxY > srcMinY {
-            let cropRect = CGRect(
-                x: srcMinX,
-                y: srcMinY,
-                width: srcMaxX - srcMinX,
-                height: srcMaxY - srcMinY
-            )
-            if let cropped = backingImage.cropping(to: cropRect) {
-                let colStart = srcMinX - (px - radiusX)
-                let colCount = srcMaxX - srcMinX
-                let rowStartFromTop = srcMinY - (py - radiusY)
-                let rowEndFromTop = rowStartFromTop + (srcMaxY - srcMinY)
-
-                let destX = previewRect.minX + CGFloat(colStart) * cellWidth
-                let destWidth = CGFloat(colCount) * cellWidth
-                let destMaxY = previewRect.maxY - CGFloat(rowStartFromTop) * cellHeight
-                let destMinY = previewRect.maxY - CGFloat(rowEndFromTop) * cellHeight
-                let destRect = CGRect(
-                    x: destX,
-                    y: destMinY,
-                    width: destWidth,
-                    height: destMaxY - destMinY
-                )
-
-                context.saveGState()
-                context.interpolationQuality = .none
-                context.draw(cropped, in: destRect)
-                context.restoreGState()
-            }
-        }
-
-        // Crosshair centered on the sampled physical pixel cell
-        let centerCell = CGRect(
-            x: previewRect.minX + CGFloat(radiusX) * cellWidth,
-            y: previewRect.minY + CGFloat(radiusY) * cellHeight,
-            width: cellWidth,
-            height: cellHeight
-        )
-        context.setStrokeColor(NSColor.cyan.withAlphaComponent(0.75).cgColor)
-        context.setLineWidth(1.0)
-        context.beginPath()
-        context.move(to: CGPoint(x: previewRect.minX, y: centerCell.midY))
-        context.addLine(to: CGPoint(x: centerCell.minX, y: centerCell.midY))
-        context.move(to: CGPoint(x: centerCell.maxX, y: centerCell.midY))
-        context.addLine(to: CGPoint(x: previewRect.maxX, y: centerCell.midY))
-        context.move(to: CGPoint(x: centerCell.midX, y: previewRect.minY))
-        context.addLine(to: CGPoint(x: centerCell.midX, y: centerCell.minY))
-        context.move(to: CGPoint(x: centerCell.midX, y: centerCell.maxY))
-        context.addLine(to: CGPoint(x: centerCell.midX, y: previewRect.maxY))
-        context.strokePath()
-
-        context.setStrokeColor(NSColor.black.withAlphaComponent(0.85).cgColor)
-        context.setLineWidth(1.5)
-        context.stroke(centerCell.insetBy(dx: -0.5, dy: -0.5))
-        context.setStrokeColor(NSColor.white.cgColor)
-        context.setLineWidth(1.0)
-        context.stroke(centerCell)
-
-        // Footer panel
-        context.setFillColor(NSColor(white: 0.09, alpha: 0.92).cgColor)
-        context.fill(footerRect)
-
-        context.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor)
-        context.setLineWidth(1.0)
-        context.beginPath()
-        context.move(to: CGPoint(x: footerRect.minX, y: footerRect.maxY - 0.5))
-        context.addLine(to: CGPoint(x: footerRect.maxX, y: footerRect.maxY - 0.5))
-        context.strokePath()
-
-        let sampled = currentSampledColor
-            ?? LoupePixelSampler.sample(in: frameData.backingStore, atPixel: CGPoint(x: px, y: py))
-        let hexString = sampled?.hexString ?? "#000000"
-
-        // Color swatch
-        let swatchRect = CGRect(x: footerRect.minX + 8, y: footerRect.maxY - 17, width: 9, height: 9)
-        if let sampled {
-            context.setFillColor(
-                NSColor(
-                    srgbRed: CGFloat(sampled.red) / 255.0,
-                    green: CGFloat(sampled.green) / 255.0,
-                    blue: CGFloat(sampled.blue) / 255.0,
-                    alpha: 1.0
-                ).cgColor
+            dimensionBadgeView.update(
+                for: activeRect,
+                geometry: frameData.geometry,
+                containerBounds: bounds
             )
         } else {
-            context.setFillColor(NSColor.black.cgColor)
+            borderLayer.path = nil
+            handlesLayer.path = nil
+            dimensionBadgeView.isHidden = true
         }
-        context.fill(swatchRect)
-        context.setStrokeColor(NSColor.white.withAlphaComponent(0.45).cgColor)
-        context.setLineWidth(0.75)
-        context.stroke(swatchRect)
 
-        // Footer text lines
-        let primaryLine = NSAttributedString(
-            string: "\(px), \(py)  \(hexString)",
-            attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .semibold),
-                .foregroundColor: NSColor.white
-            ]
-        )
-        primaryLine.draw(at: CGPoint(x: swatchRect.maxX + 4, y: footerRect.maxY - 19))
+        // 3. Lightweight 136x132 pixel loupe on active display only
+        if isActiveOverlay && (state.phase == .hovering || state.phase == .draggingFreeform) {
+            loupeView.update(
+                cursorLocalPoint: state.cursorLocalPoint,
+                geometry: frameData.geometry,
+                sampledColor: currentSampledColor,
+                containerBounds: bounds
+            )
+        } else {
+            loupeView.isHidden = true
+        }
 
-        let hintLine = NSAttributedString(
-            string: "C: Copy HEX  Tab: Snap",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 8.5, weight: .medium),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.72)
-            ]
-        )
-        hintLine.draw(at: CGPoint(x: footerRect.minX + 8, y: footerRect.minY + 7))
-
-        context.restoreGState()
-
-        // Outer card border
-        context.saveGState()
-        context.addPath(cardPath)
-        context.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
-        context.setLineWidth(1.0)
-        context.strokePath()
-        context.restoreGState()
+        CATransaction.commit()
     }
 
     // MARK: - Pointer Events
@@ -493,14 +304,14 @@ final class CaptureOverlayView: NSView {
 
         state.beginPointerDown(at: point)
         sampleColor(at: state.cursorLocalPoint)
-        needsDisplay = true
+        updateVisualLayers()
     }
 
     override func mouseDragged(with event: NSEvent) {
         let point = localPoint(from: event)
         state.continuePointerDrag(to: point)
         sampleColor(at: state.cursorLocalPoint)
-        needsDisplay = true
+        updateVisualLayers()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -513,7 +324,7 @@ final class CaptureOverlayView: NSView {
             completeCopySelection()
         } else {
             sampleColor(at: state.cursorLocalPoint)
-            needsDisplay = true
+            updateVisualLayers()
         }
     }
 
@@ -568,25 +379,25 @@ final class CaptureOverlayView: NSView {
         case 123 where modifiers.isEmpty || modifiers == .shift: // Left arrow
             let step: CGFloat = modifiers.contains(.shift) ? 10 : 1
             state.nudgeSelection(dx: -step, dy: 0)
-            needsDisplay = true
+            updateVisualLayers()
             return
 
         case 124 where modifiers.isEmpty || modifiers == .shift: // Right arrow
             let step: CGFloat = modifiers.contains(.shift) ? 10 : 1
             state.nudgeSelection(dx: step, dy: 0)
-            needsDisplay = true
+            updateVisualLayers()
             return
 
         case 125 where modifiers.isEmpty || modifiers == .shift: // Down arrow (AppKit Y upward)
             let step: CGFloat = modifiers.contains(.shift) ? 10 : 1
             state.nudgeSelection(dx: 0, dy: -step)
-            needsDisplay = true
+            updateVisualLayers()
             return
 
         case 126 where modifiers.isEmpty || modifiers == .shift: // Up arrow (AppKit Y upward)
             let step: CGFloat = modifiers.contains(.shift) ? 10 : 1
             state.nudgeSelection(dx: 0, dy: step)
-            needsDisplay = true
+            updateVisualLayers()
             return
 
         default:
@@ -632,7 +443,7 @@ final class CaptureOverlayView: NSView {
         )
         state.updateHover(point: localPoint, snappedRect: snapped)
         sampleColor(at: state.cursorLocalPoint)
-        needsDisplay = true
+        updateVisualLayers()
     }
 
     private func sampleColor(at localPoint: CGPoint) {

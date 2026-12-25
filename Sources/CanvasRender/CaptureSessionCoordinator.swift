@@ -2,6 +2,7 @@ import AppKit
 import CanvasModel
 import CaptureCore
 import CoreGraphics
+import Darwin
 import Foundation
 import QuartzCore
 
@@ -129,9 +130,14 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         activeOverlayView = nil
 
         for window in windowsToClose {
-            window.overlayView.delegate = nil
+            window.overlayView.teardown()
             window.orderOut(nil)
+            window.contentView = nil
             window.close()
+        }
+        if !windowsToClose.isEmpty {
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
         }
     }
 
