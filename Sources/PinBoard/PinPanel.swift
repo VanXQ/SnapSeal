@@ -229,9 +229,11 @@ final class PinContentView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
+        let app: NSApplication? = NSApp
         guard !item.isClickThrough,
               let panel = pinPanel,
-              NSApp?.isActive == true else {
+              let app,
+              app.isActive || app.keyWindow is PinPanel else {
             return
         }
         panel.makeKey()
@@ -242,6 +244,11 @@ final class PinContentView: NSView {
         guard let panel = pinPanel else { return }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(self)
+
+        if event.modifierFlags.intersection(Self.chordModifierMask).contains(.control) {
+            super.mouseDown(with: event)
+            return
+        }
 
         if event.clickCount == 2 {
             dragStartMouseLocation = nil
@@ -277,6 +284,10 @@ final class PinContentView: NSView {
     override func scrollWheel(with event: NSEvent) {
         guard let panel = pinPanel else { return }
 
+        if event.hasPreciseScrollingDeltas, !event.momentumPhase.isEmpty {
+            return
+        }
+
         let modifiers = event.modifierFlags.intersection(Self.chordModifierMask)
         let isOpacityGesture = modifiers.contains(.command) || modifiers.contains(.shift)
         // macOS converts Shift + vertical mouse wheel into horizontal scrollingDeltaX.
@@ -288,16 +299,31 @@ final class PinContentView: NSView {
         }
         guard abs(delta) > 0.01 else { return }
 
-        if isOpacityGesture {
-            let opacityDelta: CGFloat = delta > 0 ? 0.05 : -0.05
-            panel.pinDelegate?.pinPanel(panel, didAdjustOpacityBy: opacityDelta)
+        if event.hasPreciseScrollingDeltas {
+            let clampedDelta = min(40.0, max(-40.0, delta))
+            if isOpacityGesture {
+                let opacityDelta = clampedDelta * 0.004
+                panel.pinDelegate?.pinPanel(panel, didAdjustOpacityBy: opacityDelta)
+            } else {
+                let zoomFactor = CGFloat(exp(Double(clampedDelta) * 0.008))
+                panel.pinDelegate?.pinPanel(
+                    panel,
+                    didScrollZoomBy: zoomFactor,
+                    anchorGlobalPoint: NSEvent.mouseLocation
+                )
+            }
         } else {
-            let zoomFactor: CGFloat = delta > 0 ? 1.08 : (1.0 / 1.08)
-            panel.pinDelegate?.pinPanel(
-                panel,
-                didScrollZoomBy: zoomFactor,
-                anchorGlobalPoint: NSEvent.mouseLocation
-            )
+            if isOpacityGesture {
+                let opacityDelta: CGFloat = delta > 0 ? 0.05 : -0.05
+                panel.pinDelegate?.pinPanel(panel, didAdjustOpacityBy: opacityDelta)
+            } else {
+                let zoomFactor: CGFloat = delta > 0 ? 1.08 : (1.0 / 1.08)
+                panel.pinDelegate?.pinPanel(
+                    panel,
+                    didScrollZoomBy: zoomFactor,
+                    anchorGlobalPoint: NSEvent.mouseLocation
+                )
+            }
         }
     }
 
@@ -361,11 +387,22 @@ final class PinContentView: NSView {
 
     // MARK: - Context Menu
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if let panel = pinPanel {
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(self)
+        }
+        return buildContextMenu()
+    }
+
     override func rightMouseDown(with event: NSEvent) {
         guard let panel = pinPanel else { return }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(self)
+        NSMenu.popUpContextMenu(buildContextMenu(), with: event, for: self)
+    }
 
+    private func buildContextMenu() -> NSMenu {
         let menu = NSMenu(title: "Pin Actions")
 
         let copyItem = NSMenuItem(
@@ -416,7 +453,7 @@ final class PinContentView: NSView {
         closeItem.target = self
         menu.addItem(closeItem)
 
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        return menu
     }
 
     @objc private func handleCopyMenuAction(_ sender: Any?) {

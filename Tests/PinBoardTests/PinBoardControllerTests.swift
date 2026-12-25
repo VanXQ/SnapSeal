@@ -204,3 +204,86 @@ private func makeTestImage(
     let third = PinBoardController.makeUniqueScreenshotURL(in: tempDir, date: fixedDate)
     #expect(third.lastPathComponent == "SnapSeal_20260109_080503-3.png")
 }
+
+@MainActor
+@Test func encodePNGHandles1x3xAndInvalidScaleFactorsSafely() throws {
+    let backing = makeTestImage(width: 120, height: 80, scale: 1.0)
+
+    let cases: [(scale: CGFloat, expectedDPI: Double)] = [
+        (1.0, 72.0),
+        (3.0, 216.0),
+        (0.0, 72.0),
+        (-2.5, 72.0),
+        (.nan, 72.0),
+        (.infinity, 72.0)
+    ]
+
+    for testCase in cases {
+        let pngData = try #require(PinBoardController.encodePNG(backing.cgImage, scaleFactor: testCase.scale))
+        let source = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        let dpiWidth = try #require((properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue)
+        let dpiHeight = try #require((properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue)
+        #expect(abs(dpiWidth - testCase.expectedDPI) < 0.2)
+        #expect(abs(dpiHeight - testCase.expectedDPI) < 0.2)
+    }
+}
+
+@MainActor
+@Test func corruptPNGPasteboardDataFallsBackToValidTIFF() throws {
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+
+    let backing = makeTestImage(width: 200, height: 100, scale: 2.0)
+    let rep = NSBitmapImageRep(cgImage: backing.cgImage)
+    rep.size = CGSize(width: 100, height: 50)
+    let tiffData = try #require(rep.tiffRepresentation)
+
+    pasteboard.clearContents()
+    pasteboard.declareTypes([.png, .tiff], owner: nil)
+    pasteboard.setData(Data([0x00, 0x01, 0x02, 0x03]), forType: .png)
+    pasteboard.setData(tiffData, forType: .tiff)
+
+    let extracted = try #require(PinBoardController.extractImageBacking(from: pasteboard))
+    #expect(extracted.cgImage.width == 200)
+    #expect(extracted.cgImage.height == 100)
+    #expect(extracted.scaleFactor == 2.0)
+}
+
+@MainActor
+@Test func saveImageToDesktopPNGReturnsNilWhenDestinationIsRegularFile() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealFileCollisionTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let regularFileURL = tempDir.appendingPathComponent("not-a-directory.txt", isDirectory: false)
+    let sentinel = Data("keep-me".utf8)
+    try sentinel.write(to: regularFileURL)
+
+    let backing = makeTestImage(width: 64, height: 64, scale: 2.0)
+    let result = PinBoardController.saveImageToDesktopPNG(backing, directory: regularFileURL)
+    #expect(result == nil)
+    #expect(try Data(contentsOf: regularFileURL) == sentinel)
+}
+
+@MainActor
+@Test func copyImageToPasteboardReplacesPreviousContentWithRetinaPNG() throws {
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+
+    pasteboard.clearContents()
+    pasteboard.setString("old text", forType: .string)
+
+    let backing = makeTestImage(width: 180, height: 90, scale: 3.0)
+    PinBoardController.copyImageToPasteboard(backing, pasteboard: pasteboard)
+
+    #expect(pasteboard.string(forType: .string) == nil)
+    let pngData = try #require(pasteboard.data(forType: .png))
+    #expect(!pngData.isEmpty)
+
+    let extracted = try #require(PinBoardController.extractImageBacking(from: pasteboard))
+    #expect(extracted.cgImage.width == 180)
+    #expect(extracted.cgImage.height == 90)
+    #expect(extracted.scaleFactor == 3.0)
+}

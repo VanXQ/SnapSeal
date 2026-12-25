@@ -1,6 +1,7 @@
 import AppKit
 import CanvasModel
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -69,9 +70,22 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
     @discardableResult
     public func reopenLastClosed() -> Bool {
-        guard let reopened = store.reopenLastClosed() else {
+        guard var reopened = store.reopenLastClosed() else {
             return false
         }
+
+        let screens = NSScreen.screens
+        if !screens.isEmpty {
+            let currentFrame = reopened.lastFrameOnScreen.standardized
+            let isOnAnyScreen = screens.contains { $0.visibleFrame.intersects(currentFrame) }
+            if !isOnAnyScreen, let fallbackScreen = NSScreen.main ?? screens.first {
+                let recentered = Self.recenteredFrame(currentFrame, in: fallbackScreen.visibleFrame)
+                if let updated = store.updateFrame(id: reopened.id, frame: recentered) {
+                    reopened = updated
+                }
+            }
+        }
+
         presentPanel(for: reopened)
         return true
     }
@@ -91,10 +105,11 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         _ backing: ImageBackingStore,
         pasteboard: NSPasteboard = .general
     ) {
-        pasteboard.clearContents()
-        if let pngData = encodePNG(backing.cgImage, scaleFactor: backing.scaleFactor) {
-            pasteboard.setData(pngData, forType: .png)
+        guard let pngData = encodePNG(backing.cgImage, scaleFactor: backing.scaleFactor) else {
+            return
         }
+        pasteboard.clearContents()
+        pasteboard.setData(pngData, forType: .png)
     }
 
     @discardableResult
@@ -112,24 +127,65 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             ?? fileManager.urls(for: .desktopDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
 
-        do {
-            try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
-        } catch {
-            return nil
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: targetDirectory.path, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else {
+                return nil
+            }
+        } else {
+            do {
+                try fileManager.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
+            } catch {
+                return nil
+            }
         }
 
-        let destinationURL = makeUniqueScreenshotURL(
-            in: targetDirectory,
-            date: date,
-            fileManager: fileManager
+        let tempURL = targetDirectory.appendingPathComponent(
+            ".SnapSeal-\(UUID().uuidString).tmp",
+            isDirectory: false
         )
-
         do {
-            try pngData.write(to: destinationURL, options: .atomic)
-            return destinationURL
+            try pngData.write(to: tempURL, options: .withoutOverwriting)
         } catch {
             return nil
         }
+
+        let timestamp = formatTimestamp(date)
+        let baseName = "SnapSeal_\(timestamp)"
+        let maxAttempts = 10_000
+
+        for attempt in 1...maxAttempts {
+            let fileName = attempt == 1 ? "\(baseName).png" : "\(baseName)-\(attempt).png"
+            let candidateURL = targetDirectory.appendingPathComponent(fileName, isDirectory: false)
+            let renameStatus: Int32 = tempURL.withUnsafeFileSystemRepresentation { tempPath in
+                guard let tempPath else {
+                    errno = EINVAL
+                    return -1
+                }
+                return candidateURL.withUnsafeFileSystemRepresentation { destPath in
+                    guard let destPath else {
+                        errno = EINVAL
+                        return -1
+                    }
+                    return renamex_np(tempPath, destPath, UInt32(RENAME_EXCL))
+                }
+            }
+
+            if renameStatus == 0 {
+                return candidateURL
+            }
+            if errno == EEXIST {
+                continue
+            }
+            break
+        }
+
+        tempURL.withUnsafeFileSystemRepresentation { tempPath in
+            if let tempPath {
+                _ = unlink(tempPath)
+            }
+        }
+        return nil
     }
 
     public static func encodePNG(_ cgImage: CGImage, scaleFactor: CGFloat = 1.0) -> Data? {
@@ -232,7 +288,9 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
     func pinPanelDidRequestSave(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
-        Self.saveImageToDesktopPNG(item.backingStore)
+        if Self.saveImageToDesktopPNG(item.backingStore) == nil {
+            NSSound.beep()
+        }
     }
 
     func pinPanelDidRequestClose(_ panel: PinPanel) {
@@ -317,44 +375,62 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         )
     }
 
+    private static func recenteredFrame(_ frame: CGRect, in visible: CGRect) -> CGRect {
+        let width = frame.width
+        let height = frame.height
+        let x = visible.width >= width ? (visible.midX - width * 0.5) : visible.minX
+        let y = visible.height >= height ? (visible.midY - height * 0.5) : (visible.maxY - height)
+        return CGRect(
+            x: x.isFinite ? x : visible.minX,
+            y: y.isFinite ? y : visible.minY,
+            width: width,
+            height: height
+        ).standardized
+    }
+
     private static func decodeImageBacking(from data: Data) -> ImageBackingStore? {
         guard !data.isEmpty else { return nil }
 
         let source = CGImageSourceCreateWithData(data as CFData, nil)
         let sourceImage = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
-        let bitmapRep = NSBitmapImageRep(data: data)
+        let dpiScale = source.flatMap { scaleFactorFromImageSource($0) }
 
+        if let sourceImage, let dpiScale {
+            return ImageBackingStore(cgImage: sourceImage, scaleFactor: dpiScale)
+        }
+
+        let bitmapRep = NSBitmapImageRep(data: data)
         guard let cgImage = sourceImage ?? bitmapRep?.cgImage else {
             return nil
         }
 
-        let scaleFactor = deriveScaleFactor(source: source, bitmapRep: bitmapRep)
+        let scaleFactor = dpiScale
+            ?? bitmapRep.flatMap { scaleFactorFromBitmapRep($0) }
+            ?? 1.0
         return ImageBackingStore(cgImage: cgImage, scaleFactor: scaleFactor)
     }
 
-    private static func deriveScaleFactor(
-        source: CGImageSource?,
-        bitmapRep: NSBitmapImageRep?
-    ) -> CGFloat {
-        if let source,
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let dpiWidth = (properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue,
-           dpiWidth.isFinite,
-           dpiWidth > 0 {
-            return normalizeScaleFactor(CGFloat(dpiWidth / 72.0))
+    private static func scaleFactorFromImageSource(_ source: CGImageSource) -> CGFloat? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let dpiWidth = (properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue,
+              dpiWidth.isFinite,
+              dpiWidth > 0 else {
+            return nil
         }
+        return normalizeScaleFactor(CGFloat(dpiWidth / 72.0))
+    }
 
-        if let bitmapRep,
-           bitmapRep.pixelsWide > 0,
-           bitmapRep.size.width.isFinite,
-           bitmapRep.size.width > 0 {
-            let derived = CGFloat(bitmapRep.pixelsWide) / bitmapRep.size.width
-            if derived.isFinite, derived > 0 {
-                return normalizeScaleFactor(derived)
-            }
+    private static func scaleFactorFromBitmapRep(_ bitmapRep: NSBitmapImageRep) -> CGFloat? {
+        guard bitmapRep.pixelsWide > 0,
+              bitmapRep.size.width.isFinite,
+              bitmapRep.size.width > 0 else {
+            return nil
         }
-
-        return 1.0
+        let derived = CGFloat(bitmapRep.pixelsWide) / bitmapRep.size.width
+        guard derived.isFinite, derived > 0 else {
+            return nil
+        }
+        return normalizeScaleFactor(derived)
     }
 
     private static func normalizeScaleFactor(_ raw: CGFloat) -> CGFloat {
