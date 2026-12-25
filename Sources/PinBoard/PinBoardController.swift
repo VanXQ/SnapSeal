@@ -5,14 +5,19 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import RedactionCore
 import UniformTypeIdentifiers
 
 /// Manages floating desktop pins, clipboard pinning/copying, Retina PNG export, and recently-closed reopen.
 @MainActor
 public final class PinBoardController: NSObject, PinPanelDelegate {
+    public var onShowHUDMessage: (@MainActor (String, String?) -> Void)?
+
     private var store: PinBoardStore
     private var panelsByID: [UUID: PinPanel] = [:]
     private var previousFrontmostAppBeforeEditing: NSRunningApplication?
+    private var ocrTask: Task<Void, Never>?
+    private var ocrToken: UInt64 = 0
 
     private var hasEditingPin: Bool {
         store.activePins.contains { $0.isEditing }
@@ -106,6 +111,10 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     public func invalidateAll() {
+        ocrToken &+= 1
+        ocrTask?.cancel()
+        ocrTask = nil
+
         let panels = Array(panelsByID.values)
         panelsByID.removeAll()
         previousFrontmostAppBeforeEditing = nil
@@ -121,6 +130,19 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
     public nonisolated static func compositedBackingStore(for item: PinItem) -> ImageBackingStore {
         CanvasCompositor.render(document: item.document, backingStore: item.backingStore)
+    }
+
+    public nonisolated static func extractTextForPin(item: PinItem) async throws -> OCRResult {
+        let composited = compositedBackingStore(for: item)
+        return try await VisionOCRService.recognizeText(in: composited)
+    }
+
+    public static func copyTextToPasteboard(
+        _ text: String,
+        pasteboard: NSPasteboard = .general
+    ) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     public static func copyImageToPasteboard(
@@ -344,6 +366,37 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         guard let item = store.pin(for: panel.pinID) else { return }
         if Self.saveImageToDesktopPNG(Self.compositedBackingStore(for: item)) == nil {
             NSSound.beep()
+        }
+    }
+
+    func pinPanelDidRequestOCR(_ panel: PinPanel) {
+        guard let item = store.pin(for: panel.pinID) else { return }
+        ocrTask?.cancel()
+        ocrToken &+= 1
+        let token = ocrToken
+
+        ocrTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await Self.extractTextForPin(item: item)
+                guard let self, !Task.isCancelled, self.ocrToken == token else { return }
+                self.ocrTask = nil
+                if !result.fullText.isEmpty {
+                    Self.copyTextToPasteboard(result.fullText)
+                    self.onShowHUDMessage?(
+                        "Copied OCR text (\(result.fullText.count) chars)",
+                        "text.viewfinder"
+                    )
+                } else {
+                    self.onShowHUDMessage?("No text detected", "text.viewfinder")
+                }
+            } catch is CancellationError {
+                // Superseded or cancelled OCR request.
+            } catch {
+                guard let self, !Task.isCancelled, self.ocrToken == token else { return }
+                self.ocrTask = nil
+                self.onShowHUDMessage?("OCR failed", "exclamationmark.triangle")
+                NSSound.beep()
+            }
         }
     }
 

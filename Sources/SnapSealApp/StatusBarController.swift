@@ -9,6 +9,9 @@ protocol StatusBarControllerDelegate: AnyObject {
     func statusBarDidRequestToggleAutoCopyOnSelection()
     func statusBarDidRequestReopenLastClosedPin()
     func statusBarDidRequestRestoreAllClickThrough()
+    func statusBarDidRequestToggleHighRiskCopyGuard()
+    func statusBarHighRiskCopyGuardEnabled() -> Bool
+    func statusBarDidRequestOpenRedactionSettings()
     func statusBarDidRequestOpenPermissionGuide()
     func statusBarAutoCopyOnSelectionEnabled() -> Bool
     func statusBarCanReopenClosedPin() -> Bool
@@ -26,6 +29,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let autoCopyItem: NSMenuItem
     private let reopenLastClosedItem: NSMenuItem
     private let restoreClickThroughItem: NSMenuItem
+    private let highRiskCopyGuardItem: NSMenuItem
+    private let redactionSettingsItem: NSMenuItem
     private let permissionItem: NSMenuItem
     private let quitItem: NSMenuItem
 
@@ -61,6 +66,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             action: #selector(restoreClickThroughClicked),
             keyEquivalent: ""
         )
+        highRiskCopyGuardItem = NSMenuItem(
+            title: "High-Risk Secret Copy Guard",
+            action: #selector(highRiskCopyGuardToggled),
+            keyEquivalent: ""
+        )
+        redactionSettingsItem = NSMenuItem(
+            title: "Redaction Rules & Settings…",
+            action: #selector(redactionSettingsClicked),
+            keyEquivalent: ""
+        )
         permissionItem = NSMenuItem(
             title: "Grant Screen Recording Permission…",
             action: #selector(permissionGuideClicked),
@@ -93,6 +108,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         autoCopyItem.target = self
         reopenLastClosedItem.target = self
         restoreClickThroughItem.target = self
+        highRiskCopyGuardItem.target = self
+        redactionSettingsItem.target = self
         permissionItem.target = self
         quitItem.target = NSApplication.shared
 
@@ -101,6 +118,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         autoCopyItem.isEnabled = true
         reopenLastClosedItem.isEnabled = false
         restoreClickThroughItem.isEnabled = false
+        highRiskCopyGuardItem.isEnabled = true
+        redactionSettingsItem.isEnabled = true
         permissionItem.isEnabled = true
         quitItem.isEnabled = true
 
@@ -111,6 +130,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(reopenLastClosedItem)
         menu.addItem(restoreClickThroughItem)
         menu.addItem(.separator())
+        menu.addItem(highRiskCopyGuardItem)
+        menu.addItem(redactionSettingsItem)
         menu.addItem(permissionItem)
         menu.addItem(.separator())
         menu.addItem(quitItem)
@@ -136,6 +157,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             restoreClickThroughItem.title = "Restore All Click-Through Pins"
             restoreClickThroughItem.isEnabled = false
         }
+
+        let highRiskGuard = delegate?.statusBarHighRiskCopyGuardEnabled() ?? true
+        highRiskCopyGuardItem.state = highRiskGuard ? .on : .off
 
         if DisplayCaptureService.hasScreenRecordingPermission() {
             permissionItem.title = "Screen Recording: Granted ✓"
@@ -169,6 +193,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc
     private func restoreClickThroughClicked() {
         delegate?.statusBarDidRequestRestoreAllClickThrough()
+    }
+
+    @objc
+    private func highRiskCopyGuardToggled() {
+        delegate?.statusBarDidRequestToggleHighRiskCopyGuard()
+    }
+
+    @objc
+    private func redactionSettingsClicked() {
+        delegate?.statusBarDidRequestOpenRedactionSettings()
     }
 
     @objc

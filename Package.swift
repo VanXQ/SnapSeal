@@ -61,7 +61,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PinBoardTests",
-            dependencies: ["PinBoard", "CanvasModel", "CanvasRender"],
+            dependencies: ["PinBoard", "CanvasModel", "CanvasRender", "RedactionCore"],
             path: "Tests/PinBoardTests"
         ),
         .testTarget(

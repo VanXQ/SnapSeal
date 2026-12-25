@@ -15,6 +15,7 @@ protocol PinPanelDelegate: AnyObject {
     func pinPanel(_ panel: PinPanel, didUpdateDocument document: CanvasDocument)
     func pinPanelDidRequestCopy(_ panel: PinPanel)
     func pinPanelDidRequestSave(_ panel: PinPanel)
+    func pinPanelDidRequestOCR(_ panel: PinPanel)
     func pinPanelDidRequestClose(_ panel: PinPanel)
 }
 
@@ -95,13 +96,24 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
     }
 
     func requestCopyFromMenu() {
-        commitActiveInlineTextIfNeeded()
-        pinDelegate?.pinPanelDidRequestCopy(self)
+        if let canvasView = annotationCanvasView {
+            canvasView.requestGuardedCopy()
+        } else {
+            pinDelegate?.pinPanelDidRequestCopy(self)
+        }
     }
 
     func requestSaveFromMenu() {
+        if let canvasView = annotationCanvasView {
+            canvasView.requestGuardedSave()
+        } else {
+            pinDelegate?.pinPanelDidRequestSave(self)
+        }
+    }
+
+    func requestOCRFromMenu() {
         commitActiveInlineTextIfNeeded()
-        pinDelegate?.pinPanelDidRequestSave(self)
+        pinDelegate?.pinPanelDidRequestOCR(self)
     }
 
     func apply(item: PinItem) {
@@ -245,6 +257,13 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
         pinDelegate?.pinPanelDidToggleEditing(self)
     }
 
+    func annotationCanvasDidRequestOCR(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        view.commitActiveTextIfNeeded()
+        pinDelegate?.pinPanel(self, didUpdateDocument: view.document)
+        pinDelegate?.pinPanelDidRequestOCR(self)
+    }
+
     // MARK: - FloatingToolbarPanelDelegate
 
     func toolbarDidSelectTool(_ tool: AnnotationTool) {
@@ -277,6 +296,33 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
 
     func toolbarDidRequestRedo() {
         annotationCanvasView?.redo()
+    }
+
+    func toolbarDidRequestSmartRedact() {
+        guard let canvasView = annotationCanvasView else { return }
+        if !canvasView.document.uncoveredCandidates().isEmpty {
+            _ = canvasView.applySmartRedaction(forceApply: true)
+        } else {
+            canvasView.handleSmartRedactShortcut()
+        }
+    }
+
+    func toolbarDidRequestOCR() {
+        if let view = annotationCanvasView {
+            annotationCanvasDidRequestOCR(view)
+        }
+    }
+
+    func toolbarDidConfirmRedactAndProceed() {
+        annotationCanvasView?.confirmRedactAndProceed()
+    }
+
+    func toolbarDidConfirmProceedWithoutRedacting() {
+        annotationCanvasView?.confirmProceedWithoutRedacting()
+    }
+
+    func toolbarDidCancelHighRiskGuard() {
+        annotationCanvasView?.cancelHighRiskGuard()
     }
 
     func toolbarDidRequestPin() {
@@ -594,6 +640,9 @@ final class PinContentView: NSView {
         } else if modifiers.isEmpty, chars == "e" {
             panel.pinDelegate?.pinPanelDidToggleEditing(panel)
             return
+        } else if modifiers.isEmpty, chars == "o" {
+            panel.pinDelegate?.pinPanelDidRequestOCR(panel)
+            return
         } else if modifiers.isEmpty, chars == "x" {
             panel.pinDelegate?.pinPanelDidToggleClickThrough(panel)
             return
@@ -642,6 +691,15 @@ final class PinContentView: NSView {
         editItem.keyEquivalentModifierMask = []
         editItem.target = self
         menu.addItem(editItem)
+
+        let ocrItem = NSMenuItem(
+            title: "Extract Text (OCR) (O)",
+            action: #selector(handleOCRMenuAction(_:)),
+            keyEquivalent: "o"
+        )
+        ocrItem.keyEquivalentModifierMask = []
+        ocrItem.target = self
+        menu.addItem(ocrItem)
 
         menu.addItem(.separator())
 
@@ -699,6 +757,11 @@ final class PinContentView: NSView {
     @objc private func handleToggleEditingMenuAction(_ sender: Any?) {
         guard let panel = pinPanel else { return }
         panel.pinDelegate?.pinPanelDidToggleEditing(panel)
+    }
+
+    @objc private func handleOCRMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.requestOCRFromMenu()
     }
 
     @objc private func handleCopyMenuAction(_ sender: Any?) {

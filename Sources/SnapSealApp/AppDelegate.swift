@@ -4,6 +4,7 @@ import CanvasRender
 import CoreGraphics
 import Foundation
 import PinBoard
+import RedactionCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDelegate, CaptureSessionCoordinatorDelegate {
@@ -14,12 +15,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     private var statusBarController: StatusBarController?
     private var hotKeyManager: CarbonHotKeyManager?
     private lazy var permissionGuide = PermissionGuideWindow()
+    private lazy var redactionSettingsWindow = RedactionSettingsWindow()
+    private var captureOCRTask: Task<Void, Never>?
+    private var captureOCRToken: UInt64 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
         UserDefaults.standard.register(defaults: [Self.autoCopyDefaultsKey: true])
         captureCoordinator.autoCopyOnSelection = UserDefaults.standard.bool(forKey: Self.autoCopyDefaultsKey)
         captureCoordinator.delegate = self
+
+        pinBoardController.onShowHUDMessage = { message, symbol in
+            HUDToastController.shared.show(message: message, symbol: symbol)
+        }
 
         let statusBar = StatusBarController()
         statusBar.delegate = self
@@ -33,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        captureOCRToken &+= 1
+        captureOCRTask?.cancel()
+        captureOCRTask = nil
+        HUDToastController.shared.dismiss()
         captureCoordinator.cancelCaptureSession()
         pinBoardController.invalidateAll()
         hotKeyManager?.unregisterAll()
@@ -79,6 +91,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
         pinBoardController.restoreAllClickThrough()
     }
 
+    func statusBarHighRiskCopyGuardEnabled() -> Bool {
+        RedactionConfigStore.shared.currentResult().config.enableHighRiskCopyGuard
+    }
+
+    func statusBarDidRequestToggleHighRiskCopyGuard() {
+        let current = RedactionConfigStore.shared.currentResult().config.enableHighRiskCopyGuard
+        do {
+            _ = try RedactionConfigStore.shared.updateSettings(enableHighRiskCopyGuard: !current)
+        } catch {
+            redactionSettingsWindow.showAndFocus()
+            NSSound.beep()
+        }
+    }
+
+    func statusBarDidRequestOpenRedactionSettings() {
+        redactionSettingsWindow.showAndFocus()
+    }
+
     func statusBarDidRequestOpenPermissionGuide() {
         permissionGuide.showAndFocus()
     }
@@ -113,9 +143,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     }
 
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didCopyHexColor hex: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(hex, forType: .string)
+        PinBoardController.copyTextToPasteboard(hex)
+        HUDToastController.shared.show(message: "Copied \(hex)", symbol: "eyedropper")
+    }
+
+    func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didRequestOCRFor backing: ImageBackingStore) {
+        captureOCRTask?.cancel()
+        captureOCRToken &+= 1
+        let token = captureOCRToken
+
+        captureOCRTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await VisionOCRService.recognizeText(in: backing)
+                guard let self, !Task.isCancelled, self.captureOCRToken == token else { return }
+                self.captureOCRTask = nil
+                if !result.fullText.isEmpty {
+                    PinBoardController.copyTextToPasteboard(result.fullText)
+                    HUDToastController.shared.show(
+                        message: "Copied OCR text (\(result.fullText.count) chars)",
+                        symbol: "text.viewfinder"
+                    )
+                } else {
+                    HUDToastController.shared.show(
+                        message: "No text detected",
+                        symbol: "text.viewfinder"
+                    )
+                }
+            } catch is CancellationError {
+                // Superseded or cancelled capture OCR request.
+            } catch {
+                guard let self, !Task.isCancelled, self.captureOCRToken == token else { return }
+                self.captureOCRTask = nil
+                HUDToastController.shared.show(
+                    message: "OCR failed",
+                    symbol: "exclamationmark.triangle"
+                )
+                NSSound.beep()
+            }
+        }
     }
 
     func captureCoordinatorDidRequireScreenRecordingPermission(_ coordinator: CaptureSessionCoordinator) {
