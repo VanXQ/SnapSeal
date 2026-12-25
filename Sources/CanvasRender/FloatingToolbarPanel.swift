@@ -8,6 +8,7 @@ import SwiftUI
 /// and `FloatingToolbarPanel`.
 public struct AnnotationToolbarState: Sendable, Equatable {
     public var activeTool: AnnotationTool
+    public var selectedPayloadKind: AnnotationTool?
     public var strokeColor: RGBAColor
     public var lineWidth: CGFloat
     public var filled: Bool
@@ -19,6 +20,7 @@ public struct AnnotationToolbarState: Sendable, Equatable {
 
     public init(
         activeTool: AnnotationTool = .rectangle,
+        selectedPayloadKind: AnnotationTool? = nil,
         strokeColor: RGBAColor = AnnotationStyle.defaultAnnotation.strokeColor,
         lineWidth: CGFloat = 4.0,
         filled: Bool = false,
@@ -29,6 +31,7 @@ public struct AnnotationToolbarState: Sendable, Equatable {
         mode: AnnotationCanvasMode
     ) {
         self.activeTool = activeTool
+        self.selectedPayloadKind = selectedPayloadKind
         self.strokeColor = strokeColor
         self.lineWidth = lineWidth
         self.filled = filled
@@ -94,7 +97,7 @@ public final class FloatingToolbarPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         hidesOnDeactivate = false
-        level = (mode == .captureSelection) ? .screenSaver : .floating
+        level = Self.windowLevel(for: mode)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         model.onSelectTool = { [weak self] tool in
@@ -142,13 +145,17 @@ public final class FloatingToolbarPanel: NSPanel {
 
     public func update(state: AnnotationToolbarState) {
         let previousTool = viewModel.state.activeTool
+        let previousSelectedKind = viewModel.state.selectedPayloadKind
         let previousMode = viewModel.state.mode
         viewModel.state = state
 
-        // Contextual controls may change width when switching tools or mode.
-        if (previousTool != state.activeTool || previousMode != state.mode),
+        // Contextual controls may change width when switching tools, selection kind, or mode.
+        if (previousTool != state.activeTool
+            || previousSelectedKind != state.selectedPayloadKind
+            || previousMode != state.mode),
            let anchor = lastAnchorGlobalRect,
            isVisible {
+            hostingView.invalidateIntrinsicContentSize()
             position(near: anchor)
         }
     }
@@ -248,7 +255,19 @@ public final class FloatingToolbarPanel: NSPanel {
         setContentSize(initialSize)
     }
 
+    /// Returns the window level elevated by +1 above the corresponding host window
+    /// so clicking the canvas never buries the floating toolbar behind it.
+    public nonisolated static func windowLevel(for mode: AnnotationCanvasMode) -> NSWindow.Level {
+        switch mode {
+        case .captureSelection:
+            return NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        case .pinEditing:
+            return NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        }
+    }
+
     private func computeFittingPanelSize() -> CGSize {
+        hostingView.invalidateIntrinsicContentSize()
         hostingView.layoutSubtreeIfNeeded()
         let size = hostingView.fittingSize
         let width = (size.width.isFinite && size.width > 10) ? ceil(size.width) : 640
@@ -420,7 +439,8 @@ private struct FloatingToolbarContentView: View {
 
     @ViewBuilder
     private var contextualControlsSection: some View {
-        switch viewModel.state.activeTool {
+        let contextualTool = viewModel.state.selectedPayloadKind ?? viewModel.state.activeTool
+        switch contextualTool {
         case .rectangle, .ellipse:
             ToolbarIconButton(
                 systemImage: viewModel.state.filled ? "square.fill" : "square",

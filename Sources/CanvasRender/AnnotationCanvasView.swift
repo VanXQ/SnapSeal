@@ -63,6 +63,7 @@ public final class AnnotationCanvasView: NSView {
     public var toolbarState: AnnotationToolbarState {
         AnnotationToolbarState(
             activeTool: activeTool,
+            selectedPayloadKind: activeTool == .select ? currentSelectedPayloadKind : nil,
             strokeColor: activeStyle.strokeColor,
             lineWidth: activeStyle.lineWidth,
             filled: activeStyle.filled,
@@ -169,7 +170,7 @@ public final class AnnotationCanvasView: NSView {
                 changed = true
             }
             if case .highlighter(let points, let currentWidth) = item.payload {
-                let targetWidth = clampedWidth * scaleFactor
+                let targetWidth = highlighterStrokeWidthPx(scaleFactor: scaleFactor)
                 if currentWidth != targetWidth {
                     item.payload = .highlighter(points: points, width: targetWidth)
                     changed = true
@@ -500,8 +501,12 @@ public final class AnnotationCanvasView: NSView {
     override public func mouseDown(with event: NSEvent) {
         guard bounds.width > 0, bounds.height > 0 else { return }
 
+        let wasEditingText = isEditingText
         commitActiveTextIfNeeded()
         window?.makeFirstResponder(self)
+        if wasEditingText {
+            return
+        }
 
         let viewPoint = convert(event.locationInWindow, from: nil)
         let viewport = currentViewport()
@@ -721,6 +726,7 @@ public final class AnnotationCanvasView: NSView {
 
     override public func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard !isEditingText,
+              window?.isKeyWindow == true,
               window?.firstResponder === self,
               event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
@@ -956,22 +962,14 @@ public final class AnnotationCanvasView: NSView {
         case .loupe:
             let dist = hypot(currentPixel.x - anchorPixel.x, currentPixel.y - anchorPixel.y)
             let dragThreshold = 8.0 * scaleFactor
-            if dist >= dragThreshold {
-                let radius = min(CanvasHitTesting.maxLoupeRadiusPx, max(48.0 * scaleFactor, dist))
-                draft.payload = .loupe(
-                    sourceCenter: anchorPixel,
-                    displayCenter: currentPixel,
-                    radius: radius,
-                    magnification: 2.0
-                )
-            } else {
-                draft.payload = .loupe(
-                    sourceCenter: anchorPixel,
-                    displayCenter: anchorPixel,
-                    radius: 64.0 * scaleFactor,
-                    magnification: 2.0
-                )
-            }
+            let defaultRadius = 64.0 * scaleFactor
+            let resolvedDisplayCenter = dist >= dragThreshold ? currentPixel : anchorPixel
+            draft.payload = .loupe(
+                sourceCenter: anchorPixel,
+                displayCenter: resolvedDisplayCenter,
+                radius: defaultRadius,
+                magnification: 2.0
+            )
 
         case .select, .text:
             break
@@ -1257,6 +1255,24 @@ public final class AnnotationCanvasView: NSView {
 
     private func highlighterStrokeWidthPx(scaleFactor: CGFloat) -> CGFloat {
         max(12.0, activeStyle.lineWidth * 4.0) * scaleFactor
+    }
+
+    private var currentSelectedPayloadKind: AnnotationTool? {
+        guard let selectedID = document.selectedItemID,
+              let item = document.items.first(where: { $0.id == selectedID }) else {
+            return nil
+        }
+        switch item.payload {
+        case .rectangle: return .rectangle
+        case .ellipse: return .ellipse
+        case .arrow: return .arrow
+        case .stepBadge: return .stepBadge
+        case .highlighter: return .highlighter
+        case .text: return .text
+        case .spotlight: return .spotlight
+        case .loupe: return .loupe
+        case .redaction: return .redaction
+        }
     }
 
     private func isFillable(_ payload: AnnotationPayload) -> Bool {

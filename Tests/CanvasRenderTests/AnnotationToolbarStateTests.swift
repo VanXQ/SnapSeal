@@ -232,9 +232,9 @@ private func makeKeyEvent(
 @Test func canvasStyleMutationsSyncHighlighterWidthTextCapsuleAndRedactionStyle() {
     let store = makeSolidBackingStore(width: 240, height: 180, scaleFactor: 2.0)
 
-    // 1. Highlighter width syncs payload.width = width * scaleFactor
+    // 1. Highlighter width syncs payload.width via unified formula max(12, width * 4) * scaleFactor
     let highlighter = AnnotationItem(
-        payload: .highlighter(points: [CGPoint(x: 10, y: 20), CGPoint(x: 120, y: 20)], width: 16),
+        payload: .highlighter(points: [CGPoint(x: 10, y: 20), CGPoint(x: 120, y: 20)], width: 32),
         style: AnnotationStyle(strokeColor: .accentYellow, lineWidth: 4.0, filled: false)
     )
     let hlDoc = CanvasDocument(
@@ -251,7 +251,7 @@ private func makeKeyEvent(
     )
     hlCanvas.setLineWidth(7.0)
     if case .highlighter(_, let width) = hlCanvas.document.items[0].payload {
-        #expect(width == 14.0)
+        #expect(width == 56.0)
     } else {
         Issue.record("Expected highlighter payload")
     }
@@ -399,4 +399,65 @@ private func makeKeyEvent(
     pinCanvas.keyDown(with: try makeKeyEvent(characters: "c", keyCode: 8, modifiers: .command))
     #expect(pinDelegate.copyCount == 1)
     pinCanvas.teardown()
+}
+
+@Test func toolbarWindowLevelSitsOneAboveHostWindowLevel() {
+    #expect(
+        FloatingToolbarPanel.windowLevel(for: .captureSelection).rawValue
+            == NSWindow.Level.screenSaver.rawValue + 1
+    )
+    #expect(
+        FloatingToolbarPanel.windowLevel(for: .pinEditing).rawValue
+            == NSWindow.Level.floating.rawValue + 1
+    )
+}
+
+@MainActor
+@Test func canvasSelectModeExposesSelectedPayloadKindForContextualToolbar() {
+    let store = makeSolidBackingStore(width: 240, height: 180, scaleFactor: 2.0)
+    let redaction = AnnotationItem(
+        payload: .redaction(
+            rect: CGRect(x: 20, y: 20, width: 80, height: 40),
+            style: .smartFill,
+            source: .manual,
+            severity: .user
+        ),
+        style: .defaultAnnotation
+    )
+    let textItem = AnnotationItem(
+        payload: .text(origin: CGPoint(x: 20, y: 80), content: "Note", fontSize: 36, capsuleBackground: false),
+        style: .defaultAnnotation
+    )
+    let doc = CanvasDocument(
+        baseImageSize: store.pixelSize,
+        baseScaleFactor: 2.0,
+        items: [redaction, textItem],
+        selectedItemID: redaction.id
+    )
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 120, height: 90),
+        backingStore: store,
+        document: doc,
+        mode: .pinEditing
+    )
+
+    // Non-empty document starts in .select with selectedPayloadKind matching the selected redaction.
+    #expect(canvas.toolbarState.activeTool == .select)
+    #expect(canvas.toolbarState.selectedPayloadKind == .redaction)
+
+    // Switching to an explicit drawing tool clears selectedPayloadKind so the active tool drives contextual UI.
+    canvas.selectTool(.rectangle)
+    #expect(canvas.toolbarState.selectedPayloadKind == nil)
+
+    // Returning to .select exposes selectedPayloadKind again.
+    canvas.selectTool(.select)
+    #expect(canvas.toolbarState.selectedPayloadKind == .redaction)
+
+    // Deleting selected item clears selectedPayloadKind; undo restores it.
+    canvas.deleteSelectedItem()
+    #expect(canvas.toolbarState.selectedPayloadKind == nil)
+
+    canvas.undo()
+    #expect(canvas.toolbarState.selectedPayloadKind == .redaction)
+    canvas.teardown()
 }
