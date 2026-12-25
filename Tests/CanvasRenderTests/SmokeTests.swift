@@ -1,6 +1,7 @@
+import CaptureCore
 import Testing
 @testable import CanvasRender
 
 @Test func canvasRenderLoads() {
-    #expect(CanvasRenderModule.version == "0.1.0")
+    #expect(CanvasRenderModule.defaultSnapGranularity == SnapGranularity.window)
 }
