@@ -241,6 +241,7 @@ public enum RedactionConfigParser {
 
         // 5. customRules
         var validCustomRules: [CustomRedactionRule] = []
+        var seenRuleIDs = Set<String>()
         if let rawRules = root["customRules"] {
             if let entries = rawRules as? [Any] {
                 validCustomRules.reserveCapacity(entries.count)
@@ -249,7 +250,12 @@ public enum RedactionConfigParser {
                         warnings.append("customRules[\(index)]: expected rule object; skipped.")
                         continue
                     }
-                    if let rule = parseCustomRule(dict, index: index, warnings: &warnings) {
+                    if let rule = parseCustomRule(
+                        dict,
+                        index: index,
+                        seenRuleIDs: &seenRuleIDs,
+                        warnings: &warnings
+                    ) {
                         validCustomRules.append(rule)
                     }
                 }
@@ -279,40 +285,41 @@ public enum RedactionConfigParser {
     private static func parseCustomRule(
         _ dict: [String: Any],
         index: Int,
+        seenRuleIDs: inout Set<String>,
         warnings: inout [String]
     ) -> CustomRedactionRule? {
         let fallbackID = "custom-rule-\(index + 1)"
-        let ruleID: String
+        let baseRuleID: String
         if let rawID = dict["id"] as? String {
             let trimmedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedID.isEmpty {
                 warnings.append("customRules[\(index)]: empty 'id'; using fallback '\(fallbackID)'.")
-                ruleID = fallbackID
+                baseRuleID = fallbackID
             } else {
-                ruleID = trimmedID
+                baseRuleID = trimmedID
             }
         } else {
             warnings.append("customRules[\(index)]: missing or invalid 'id'; using fallback '\(fallbackID)'.")
-            ruleID = fallbackID
+            baseRuleID = fallbackID
         }
 
-        let label: String
+        let explicitLabel: String?
         if let rawLabel = dict["label"] as? String {
             let trimmedLabel = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedLabel.isEmpty {
-                warnings.append("customRules[\(index)] ('\(ruleID)'): empty 'label'; using '\(ruleID)'.")
-                label = ruleID
+                warnings.append("customRules[\(index)] ('\(baseRuleID)'): empty 'label'; using rule id.")
+                explicitLabel = nil
             } else {
-                label = trimmedLabel
+                explicitLabel = trimmedLabel
             }
         } else {
-            warnings.append("customRules[\(index)] ('\(ruleID)'): missing or invalid 'label'; using '\(ruleID)'.")
-            label = ruleID
+            warnings.append("customRules[\(index)] ('\(baseRuleID)'): missing or invalid 'label'; using rule id.")
+            explicitLabel = nil
         }
 
         guard let pattern = dict["pattern"] as? String,
               !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            warnings.append("customRules[\(index)] ('\(ruleID)'): missing or empty 'pattern'; rule skipped.")
+            warnings.append("customRules[\(index)] ('\(baseRuleID)'): missing or empty 'pattern'; rule skipped.")
             return nil
         }
 
@@ -323,7 +330,7 @@ public enum RedactionConfigParser {
                 severity = parsedSeverity
             } else {
                 warnings.append(
-                    "customRules[\(index)] ('\(ruleID)'): invalid 'severity' value '\(String(describing: rawSeverity))'; defaulting to '\(RedactionSeverity.medium.rawValue)'."
+                    "customRules[\(index)] ('\(baseRuleID)'): invalid 'severity' value '\(String(describing: rawSeverity))'; defaulting to '\(RedactionSeverity.medium.rawValue)'."
                 )
             }
         }
@@ -334,7 +341,7 @@ public enum RedactionConfigParser {
                 isRegex = parsedBool
             } else {
                 warnings.append(
-                    "customRules[\(index)] ('\(ruleID)'): 'isRegex' must be a boolean; defaulting to false."
+                    "customRules[\(index)] ('\(baseRuleID)'): 'isRegex' must be a boolean; defaulting to false."
                 )
             }
         }
@@ -344,15 +351,31 @@ public enum RedactionConfigParser {
                 _ = try NSRegularExpression(pattern: pattern, options: [])
             } catch {
                 warnings.append(
-                    "customRules[\(index)] ('\(ruleID)'): invalid regex pattern '\(pattern)' (\(error.localizedDescription)); rule skipped."
+                    "customRules[\(index)] ('\(baseRuleID)'): invalid regex pattern '\(pattern)' (\(error.localizedDescription)); rule skipped."
                 )
                 return nil
             }
         }
 
+        let finalRuleID: String
+        if seenRuleIDs.contains(baseRuleID) {
+            var suffix = 2
+            while seenRuleIDs.contains("\(baseRuleID)-\(suffix)") {
+                suffix += 1
+            }
+            let disambiguated = "\(baseRuleID)-\(suffix)"
+            warnings.append(
+                "customRules[\(index)]: duplicate rule id '\(baseRuleID)'; disambiguated to '\(disambiguated)'."
+            )
+            finalRuleID = disambiguated
+        } else {
+            finalRuleID = baseRuleID
+        }
+        seenRuleIDs.insert(finalRuleID)
+
         return CustomRedactionRule(
-            id: ruleID,
-            label: label,
+            id: finalRuleID,
+            label: explicitLabel ?? finalRuleID,
             pattern: pattern,
             severity: severity,
             isRegex: isRegex

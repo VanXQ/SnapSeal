@@ -98,30 +98,85 @@ public final class RedactionConfigStore: Sendable {
         return configURL
     }
 
-    /// Updates UI-managed settings while preserving existing user `allowlist` and `customRules`.
+    /// Updates UI-managed settings while preserving raw JSON entries (including hand-edited
+    /// invalid custom rules and unknown extra keys) when the file already exists on disk.
     /// Refuses to overwrite a syntactically corrupted or unreadable config file so hand-edited JSON is never lost.
     public func updateSettings(
         defaultStyle: RedactionStyle? = nil,
         enableHighRiskCopyGuard: Bool? = nil
     ) throws -> RedactionConfigLoadResult {
-        let current = reload()
-        if current.fileExists && current.hasFatalParseError {
+        let existingData: Data?
+        do {
+            existingData = try Data(contentsOf: configURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            existingData = nil
+        } catch let error as POSIXError where error.code == .ENOENT {
+            existingData = nil
+        } catch {
+            let current = reload()
+            let warnings = current.warnings.isEmpty
+                ? ["Failed to read redaction config at '\(configURL.path)': \(error.localizedDescription)."]
+                : current.warnings
             throw RedactionConfigStoreError.cannotModifyCorruptedConfig(
                 url: configURL,
-                warnings: current.warnings
+                warnings: warnings
             )
         }
 
-        var updated = current.config
-        if let defaultStyle {
-            updated.defaultStyle = defaultStyle
-        }
-        if let enableHighRiskCopyGuard {
-            updated.enableHighRiskCopyGuard = enableHighRiskCopyGuard
+        guard let data = existingData else {
+            var updated = RedactionConfig.default
+            if let defaultStyle {
+                updated.defaultStyle = defaultStyle
+            }
+            if let enableHighRiskCopyGuard {
+                updated.enableHighRiskCopyGuard = enableHighRiskCopyGuard
+            }
+            try save(updated)
+            return reload()
         }
 
-        try save(updated)
-        return currentResult()
+        let rootObject: Any
+        do {
+            rootObject = try JSONSerialization.jsonObject(with: data, options: [])
+        } catch {
+            let parsed = reload()
+            let warnings = parsed.warnings.isEmpty
+                ? ["Failed to parse redaction config JSON: \(error.localizedDescription)."]
+                : parsed.warnings
+            throw RedactionConfigStoreError.cannotModifyCorruptedConfig(
+                url: configURL,
+                warnings: warnings
+            )
+        }
+
+        guard var root = rootObject as? [String: Any] else {
+            let parsed = reload()
+            let warnings = parsed.warnings.isEmpty
+                ? ["Redaction config root JSON value must be an object."]
+                : parsed.warnings
+            throw RedactionConfigStoreError.cannotModifyCorruptedConfig(
+                url: configURL,
+                warnings: warnings
+            )
+        }
+
+        if let defaultStyle {
+            root["defaultStyle"] = defaultStyle.rawValue
+        }
+        if let enableHighRiskCopyGuard {
+            root["enableHighRiskCopyGuard"] = enableHighRiskCopyGuard
+        }
+
+        var serialized = try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        serialized.append(0x0A)
+
+        let parentDir = configURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try serialized.write(to: configURL, options: .atomic)
+        return reload()
     }
 
     private func loadAndCache(expectedFingerprint: FileFingerprint) -> RedactionConfigLoadResult {

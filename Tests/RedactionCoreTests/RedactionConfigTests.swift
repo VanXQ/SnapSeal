@@ -339,3 +339,198 @@ private func makeTempConfigURL(fileName: String = "redact-rules.json") throws ->
     #expect(parsed.config == RedactionConfig.default)
     #expect(parsed.config.customRules.isEmpty)
 }
+
+@Test func updateSettingsPreservesInvalidRegexRuleAndExtraJSONKeysOnDisk() throws {
+    let (dir, fileURL) = try makeTempConfigURL()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let rawJSON = """
+    {
+      "_comment": "Hand-edited team rules",
+      "teamMetadata": {
+        "owner": "security-ops",
+        "revision": 7
+      },
+      "version": 1,
+      "defaultStyle": "smartFill",
+      "enableHighRiskCopyGuard": true,
+      "allowlist": ["keep.internal"],
+      "customRules": [
+        {
+          "id": "wip-broken-regex",
+          "label": "WIP Broken",
+          "pattern": "[unclosed",
+          "severity": "high",
+          "isRegex": true
+        },
+        {
+          "id": "valid-literal",
+          "label": "Valid Literal",
+          "pattern": "PROJECT_OMEGA",
+          "severity": "medium",
+          "isRegex": false
+        }
+      ]
+    }
+    """
+    try rawJSON.data(using: .utf8)!.write(to: fileURL, options: .atomic)
+
+    let store = RedactionConfigStore(configURL: fileURL)
+    let updated = try store.updateSettings(defaultStyle: .blur, enableHighRiskCopyGuard: false)
+
+    #expect(updated.hasFatalParseError == false)
+    #expect(updated.config.defaultStyle == .blur)
+    #expect(updated.config.enableHighRiskCopyGuard == false)
+    #expect(updated.config.allowlist == ["keep.internal"])
+    #expect(updated.validCustomRules.map(\.id) == ["valid-literal"])
+    #expect(updated.warnings.contains { $0.contains("wip-broken-regex") })
+
+    // Verify raw JSON on disk kept both the broken rule AND unknown extra keys untouched
+    let diskData = try Data(contentsOf: fileURL)
+    let diskObject = try #require(JSONSerialization.jsonObject(with: diskData) as? [String: Any])
+    #expect(diskObject["_comment"] as? String == "Hand-edited team rules")
+    let metadata = try #require(diskObject["teamMetadata"] as? [String: Any])
+    #expect(metadata["owner"] as? String == "security-ops")
+    #expect(metadata["revision"] as? Int == 7)
+    let diskRules = try #require(diskObject["customRules"] as? [[String: Any]])
+    #expect(diskRules.count == 2)
+    #expect(diskRules[0]["id"] as? String == "wip-broken-regex")
+    #expect(diskRules[0]["pattern"] as? String == "[unclosed")
+    #expect(diskRules[1]["id"] as? String == "valid-literal")
+}
+
+@Test func duplicateCustomRuleIDsIncludingExplicitVsFallbackAreDisambiguatedWithWarnings() throws {
+    let json = """
+    {
+      "version": 1,
+      "customRules": [
+        {
+          "id": "custom-rule-2",
+          "label": "Explicit Named Like Fallback",
+          "pattern": "FIRST_SECRET",
+          "severity": "high",
+          "isRegex": false
+        },
+        {
+          "label": "Missing ID Collides With Explicit",
+          "pattern": "SECOND_SECRET",
+          "severity": "medium",
+          "isRegex": false
+        },
+        {
+          "id": "dup-rule",
+          "label": "Dup First",
+          "pattern": "DUP_ONE",
+          "severity": "medium",
+          "isRegex": false
+        },
+        {
+          "id": "dup-rule-2",
+          "label": "Preoccupied Suffix",
+          "pattern": "DUP_PREOCCUPIED",
+          "severity": "medium",
+          "isRegex": false
+        },
+        {
+          "id": "dup-rule",
+          "label": "Dup Second Skips Taken -2",
+          "pattern": "DUP_TWO",
+          "severity": "medium",
+          "isRegex": false
+        }
+      ]
+    }
+    """
+
+    let result = RedactionConfigParser.parse(data: try #require(json.data(using: .utf8)))
+
+    #expect(result.hasFatalParseError == false)
+    let ids = result.validCustomRules.map(\.id)
+    #expect(ids == [
+        "custom-rule-2",
+        "custom-rule-2-2",
+        "dup-rule",
+        "dup-rule-2",
+        "dup-rule-3"
+    ])
+    #expect(Set(ids).count == ids.count)
+    #expect(result.warnings.contains { $0.contains("custom-rule-2") && $0.contains("custom-rule-2-2") })
+    #expect(result.warnings.contains { $0.contains("dup-rule") && $0.contains("dup-rule-3") })
+}
+
+@Test func emptyZeroByteConfigFileFailsOpenWithFatalParseErrorAndWarning() throws {
+    let directResult = RedactionConfigParser.parse(data: Data())
+    #expect(directResult.hasFatalParseError == true)
+    #expect(directResult.config == RedactionConfig.default)
+    #expect(directResult.validCustomRules.isEmpty)
+    #expect(directResult.warnings.count == 1)
+
+    let (dir, fileURL) = try makeTempConfigURL()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try Data().write(to: fileURL, options: .atomic)
+
+    let store = RedactionConfigStore(configURL: fileURL)
+    let diskResult = store.currentResult()
+    #expect(diskResult.fileExists == true)
+    #expect(diskResult.hasFatalParseError == true)
+    #expect(diskResult.config == RedactionConfig.default)
+    #expect(!diskResult.warnings.isEmpty)
+}
+
+@Test func versionTrueAndIsRegexOneAreStrictlyRejectedAsWrongTypes() throws {
+    let json = """
+    {
+      "version": true,
+      "customRules": [
+        {
+          "id": "int-is-regex",
+          "label": "Int IsRegex",
+          "pattern": "[literal-not-regex",
+          "severity": "high",
+          "isRegex": 1
+        }
+      ]
+    }
+    """
+
+    let result = RedactionConfigParser.parse(data: try #require(json.data(using: .utf8)))
+
+    #expect(result.hasFatalParseError == false)
+    #expect(result.config.version == RedactionConfig.currentVersion)
+    #expect(result.warnings.contains { $0.contains("version") })
+    #expect(result.warnings.contains { $0.contains("isRegex") && $0.contains("int-is-regex") })
+    // Because isRegex defaulted to false, "[literal-not-regex" is kept as a literal rule rather than failing regex compilation
+    #expect(result.validCustomRules.count == 1)
+    #expect(result.validCustomRules[0].id == "int-is-regex")
+    #expect(result.validCustomRules[0].isRegex == false)
+    #expect(result.validCustomRules[0].pattern == "[literal-not-regex")
+}
+
+@Test func directoryAtConfigURLFailsOpenAndBlocksUpdateSettings() throws {
+    let (dir, fileURL) = try makeTempConfigURL()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Create a directory at configURL instead of a regular file
+    try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)
+
+    let store = RedactionConfigStore(configURL: fileURL)
+    let result = store.currentResult()
+
+    #expect(result.fileExists == true)
+    #expect(result.hasFatalParseError == true)
+    #expect(result.config == RedactionConfig.default)
+    #expect(result.validCustomRules.isEmpty)
+    #expect(!result.warnings.isEmpty)
+
+    do {
+        _ = try store.updateSettings(defaultStyle: .pixelate)
+        Issue.record("Expected updateSettings to throw cannotModifyCorruptedConfig for directory at configURL")
+    } catch let error as RedactionConfigStoreError {
+        if case .cannotModifyCorruptedConfig(let url, let warnings) = error {
+            #expect(url == fileURL)
+            #expect(!warnings.isEmpty)
+        } else {
+            Issue.record("Unexpected RedactionConfigStoreError: \(error)")
+        }
+    }
+}
