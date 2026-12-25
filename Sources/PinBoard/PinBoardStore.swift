@@ -1,0 +1,209 @@
+import CanvasModel
+import CoreGraphics
+import Foundation
+
+/// Pure, testable state machine managing active desktop pins and a bounded LIFO reopen history.
+public struct PinBoardStore: Sendable {
+    public private(set) var activePins: [PinItem] = []
+    public private(set) var closedHistory: [PinItem] = []
+    public let maxClosedHistory: Int
+
+    public var closedHistoryCount: Int {
+        closedHistory.count
+    }
+
+    public init(maxClosedHistory: Int = 10) {
+        self.maxClosedHistory = max(0, maxClosedHistory)
+    }
+
+    public func pin(for id: UUID) -> PinItem? {
+        activePins.first { $0.id == id }
+    }
+
+    @discardableResult
+    public mutating func addPin(
+        backingStore: ImageBackingStore,
+        document: CanvasDocument? = nil,
+        initialOrigin: CGPoint
+    ) -> PinItem {
+        let safeOrigin = CGPoint(
+            x: initialOrigin.x.isFinite ? initialOrigin.x : 0,
+            y: initialOrigin.y.isFinite ? initialOrigin.y : 0
+        )
+        let frame = CGRect(origin: safeOrigin, size: backingStore.logicalSize).standardized
+        let item = PinItem(
+            backingStore: backingStore,
+            document: document,
+            lastFrameOnScreen: frame
+        )
+        activePins.append(item)
+        return item
+    }
+
+    @discardableResult
+    public mutating func updateFrame(id: UUID, frame: CGRect) -> PinItem? {
+        guard let index = indexOfPin(id: id),
+              frame.origin.x.isFinite,
+              frame.origin.y.isFinite,
+              frame.size.width.isFinite,
+              frame.size.height.isFinite else {
+            return nil
+        }
+        let standardized = frame.standardized
+        guard standardized.width > 0, standardized.height > 0 else {
+            return nil
+        }
+        activePins[index].lastFrameOnScreen = standardized
+        return activePins[index]
+    }
+
+    @discardableResult
+    public mutating func adjustZoom(
+        id: UUID,
+        factor: CGFloat,
+        anchorGlobalPoint: CGPoint
+    ) -> PinItem? {
+        guard let index = indexOfPin(id: id),
+              !activePins[index].isCollapsed,
+              factor.isFinite,
+              factor > 0,
+              anchorGlobalPoint.x.isFinite,
+              anchorGlobalPoint.y.isFinite else {
+            return nil
+        }
+
+        let current = activePins[index]
+        let oldFrame = current.lastFrameOnScreen.standardized
+        let baseSize = current.baseLogicalSize
+        guard oldFrame.width > 0,
+              oldFrame.height > 0,
+              baseSize.width > 0,
+              baseSize.height > 0 else {
+            return nil
+        }
+
+        let rawZoom = current.zoom * factor
+        let clampedZoom = min(PinItem.maxZoom, max(PinItem.minZoom, rawZoom))
+        let newWidth = baseSize.width * clampedZoom
+        let newHeight = baseSize.height * clampedZoom
+        guard newWidth.isFinite, newHeight.isFinite, newWidth > 0, newHeight > 0 else {
+            return nil
+        }
+
+        let scaleX = newWidth / oldFrame.width
+        let scaleY = newHeight / oldFrame.height
+        let newOriginX = anchorGlobalPoint.x - (anchorGlobalPoint.x - oldFrame.origin.x) * scaleX
+        let newOriginY = anchorGlobalPoint.y - (anchorGlobalPoint.y - oldFrame.origin.y) * scaleY
+        guard newOriginX.isFinite, newOriginY.isFinite else {
+            return nil
+        }
+
+        activePins[index].zoom = clampedZoom
+        activePins[index].lastFrameOnScreen = CGRect(
+            x: newOriginX,
+            y: newOriginY,
+            width: newWidth,
+            height: newHeight
+        ).standardized
+        return activePins[index]
+    }
+
+    @discardableResult
+    public mutating func adjustOpacity(id: UUID, delta: CGFloat) -> PinItem? {
+        guard let index = indexOfPin(id: id), delta.isFinite else {
+            return nil
+        }
+        let nextOpacity = activePins[index].opacity + delta
+        activePins[index].opacity = min(PinItem.maxOpacity, max(PinItem.minOpacity, nextOpacity))
+        return activePins[index]
+    }
+
+    @discardableResult
+    public mutating func toggleCollapse(id: UUID) -> PinItem? {
+        guard let index = indexOfPin(id: id) else {
+            return nil
+        }
+
+        if activePins[index].isCollapsed {
+            activePins[index].isCollapsed = false
+            if let restoredFrame = activePins[index].expandedFrameBeforeCollapse {
+                activePins[index].lastFrameOnScreen = restoredFrame.standardized
+            } else {
+                let current = activePins[index].lastFrameOnScreen.standardized
+                let width = max(1, activePins[index].baseLogicalSize.width * activePins[index].zoom)
+                let height = max(1, activePins[index].baseLogicalSize.height * activePins[index].zoom)
+                activePins[index].lastFrameOnScreen = CGRect(
+                    x: current.minX,
+                    y: current.maxY - height,
+                    width: width,
+                    height: height
+                ).standardized
+            }
+            activePins[index].expandedFrameBeforeCollapse = nil
+        } else {
+            let expandedFrame = activePins[index].lastFrameOnScreen.standardized
+            let badgeSize = PinItem.collapsedDimension
+            activePins[index].expandedFrameBeforeCollapse = expandedFrame
+            activePins[index].isCollapsed = true
+            activePins[index].lastFrameOnScreen = CGRect(
+                x: expandedFrame.minX,
+                y: expandedFrame.maxY - badgeSize,
+                width: badgeSize,
+                height: badgeSize
+            ).standardized
+        }
+
+        return activePins[index]
+    }
+
+    @discardableResult
+    public mutating func toggleClickThrough(id: UUID) -> PinItem? {
+        guard let index = indexOfPin(id: id) else {
+            return nil
+        }
+        activePins[index].isClickThrough.toggle()
+        return activePins[index]
+    }
+
+    @discardableResult
+    public mutating func restoreAllClickThrough() -> [UUID] {
+        var restoredIDs: [UUID] = []
+        for index in activePins.indices where activePins[index].isClickThrough {
+            activePins[index].isClickThrough = false
+            restoredIDs.append(activePins[index].id)
+        }
+        return restoredIDs
+    }
+
+    @discardableResult
+    public mutating func closePin(id: UUID) -> PinItem? {
+        guard let index = indexOfPin(id: id) else {
+            return nil
+        }
+        var removed = activePins.remove(at: index)
+        removed.isClickThrough = false
+        removed.isEditing = false
+
+        if maxClosedHistory > 0 {
+            closedHistory.append(removed)
+            if closedHistory.count > maxClosedHistory {
+                closedHistory.removeFirst(closedHistory.count - maxClosedHistory)
+            }
+        }
+        return removed
+    }
+
+    @discardableResult
+    public mutating func reopenLastClosed() -> PinItem? {
+        guard var reopened = closedHistory.popLast() else {
+            return nil
+        }
+        reopened.isClickThrough = false
+        activePins.append(reopened)
+        return reopened
+    }
+
+    private func indexOfPin(id: UUID) -> Int? {
+        activePins.firstIndex { $0.id == id }
+    }
+}
