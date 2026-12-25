@@ -5,7 +5,7 @@ import Foundation
 /// Pure, testable state machine managing active desktop pins and a bounded LIFO reopen history.
 public struct PinBoardStore: Sendable {
     public private(set) var activePins: [PinItem] = []
-    public private(set) var closedHistory: [PinItem] = []
+    private var closedHistory: [PinItem] = []
     public let maxClosedHistory: Int
 
     public var closedHistoryCount: Int {
@@ -34,7 +34,14 @@ public struct PinBoardStore: Sendable {
             baseImageSize: backingStore.pixelSize,
             baseScaleFactor: backingStore.scaleFactor
         )
-        let frame = CGRect(origin: safeOrigin, size: resolvedDocument.logicalSize).standardized
+        let docSize = resolvedDocument.logicalSize
+        let initialSize: CGSize
+        if docSize.width.isFinite, docSize.height.isFinite, docSize.width > 0, docSize.height > 0 {
+            initialSize = docSize
+        } else {
+            initialSize = backingStore.logicalSize
+        }
+        let frame = CGRect(origin: safeOrigin, size: initialSize).standardized
         let item = PinItem(
             backingStore: backingStore,
             document: resolvedDocument,
@@ -88,8 +95,10 @@ public struct PinBoardStore: Sendable {
 
         let rawZoom = current.zoom * factor
         let clampedZoom = min(PinItem.maxZoom, max(PinItem.minZoom, rawZoom))
-        let newWidth = baseSize.width * clampedZoom
-        let newHeight = baseSize.height * clampedZoom
+        let minW = min(PinItem.minVisibleDimension, baseSize.width)
+        let minH = min(PinItem.minVisibleDimension, baseSize.height)
+        let newWidth = max(minW, baseSize.width * clampedZoom)
+        let newHeight = max(minH, baseSize.height * clampedZoom)
         guard newWidth.isFinite, newHeight.isFinite, newWidth > 0, newHeight > 0 else {
             return nil
         }

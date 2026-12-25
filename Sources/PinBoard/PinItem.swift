@@ -9,9 +9,10 @@ public struct PinItem: Sendable, Identifiable {
     public static let minOpacity: CGFloat = 0.15
     public static let maxOpacity: CGFloat = 1.0
     public static let collapsedDimension: CGFloat = 48.0
+    public static let minVisibleDimension: CGFloat = 16.0
 
     public let id: UUID
-    public var backingStore: ImageBackingStore
+    public let backingStore: ImageBackingStore
     public var document: CanvasDocument
     public var zoom: CGFloat
     public var opacity: CGFloat
@@ -22,7 +23,11 @@ public struct PinItem: Sendable, Identifiable {
     public var expandedFrameBeforeCollapse: CGRect?
 
     public var baseLogicalSize: CGSize {
-        document.logicalSize
+        let docSize = document.logicalSize
+        if docSize.width.isFinite, docSize.height.isFinite, docSize.width > 0, docSize.height > 0 {
+            return docSize
+        }
+        return backingStore.logicalSize
     }
 
     public init(

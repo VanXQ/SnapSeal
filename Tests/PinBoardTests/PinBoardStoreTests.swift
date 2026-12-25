@@ -83,10 +83,70 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     #expect(store.activePins.isEmpty)
     #expect(store.closedHistoryCount == 10)
 
-    let reopenedLatest = store.reopenLastClosed()
-    #expect(reopenedLatest?.id == ids[11])
-    #expect(store.closedHistoryCount == 9)
-    #expect(store.activePins.count == 1)
+    var reopenedIDs: [UUID] = []
+    while let reopened = store.reopenLastClosed() {
+        reopenedIDs.append(reopened.id)
+    }
+
+    #expect(reopenedIDs == Array(ids[2...11].reversed()))
+    #expect(reopenedIDs.first == ids[11])
+    #expect(reopenedIDs.last == ids[2])
+    #expect(store.closedHistoryCount == 0)
+    #expect(store.activePins.count == 10)
+    #expect(store.reopenLastClosed() == nil)
+}
+
+@Test func evictedClosedPinsDeallocateBackingStores() {
+    var store = PinBoardStore(maxClosedHistory: 10)
+    weak var firstBacking: ImageBackingStore?
+    weak var secondBacking: ImageBackingStore?
+    weak var keptBacking: ImageBackingStore?
+
+    for i in 0..<12 {
+        let backing = makePinBacking()
+        if i == 0 { firstBacking = backing }
+        if i == 1 { secondBacking = backing }
+        if i == 2 { keptBacking = backing }
+        let pin = store.addPin(backingStore: backing, initialOrigin: .zero)
+        store.closePin(id: pin.id)
+    }
+
+    #expect(firstBacking == nil)
+    #expect(secondBacking == nil)
+    #expect(keptBacking != nil)
+}
+
+@Test func extremeZoomOutEnforces16PtFloorWithoutInflatingSmallPins() {
+    var store = PinBoardStore()
+
+    // Normal 200x100 logical pin shrinks no smaller than 16x16 pt.
+    let normal = store.addPin(backingStore: makePinBacking(width: 400, height: 200, scale: 2.0), initialOrigin: CGPoint(x: 100, y: 100))
+    let shrunkNormal = store.adjustZoom(id: normal.id, factor: 0.001, anchorGlobalPoint: CGPoint(x: 200, y: 150))!
+    #expect(shrunkNormal.zoom == PinItem.minZoom)
+    #expect(shrunkNormal.lastFrameOnScreen.width == 16.0)
+    #expect(shrunkNormal.lastFrameOnScreen.height == 16.0)
+
+    // Tiny 10x10 logical pin (20x20 @ 2x) must NOT inflate to 16x16 pt on zoom-out.
+    let tiny = store.addPin(backingStore: makePinBacking(width: 20, height: 20, scale: 2.0), initialOrigin: CGPoint(x: 50, y: 50))
+    let shrunkTiny = store.adjustZoom(id: tiny.id, factor: 0.001, anchorGlobalPoint: CGPoint(x: 55, y: 55))!
+    #expect(shrunkTiny.zoom == PinItem.minZoom)
+    #expect(shrunkTiny.lastFrameOnScreen.width == 10.0)
+    #expect(shrunkTiny.lastFrameOnScreen.height == 10.0)
+}
+
+@Test func addPinFallsBackToBackingStoreSizeWhenCustomDocumentSizeIsInvalid() {
+    var store = PinBoardStore()
+    let backing = makePinBacking(width: 400, height: 200, scale: 2.0)
+
+    let zeroDoc = CanvasDocument(baseImageSize: .zero, baseScaleFactor: 2.0)
+    let fromZero = store.addPin(backingStore: backing, document: zeroDoc, initialOrigin: CGPoint(x: 10, y: 20))
+    #expect(fromZero.baseLogicalSize == CGSize(width: 200, height: 100))
+    #expect(fromZero.lastFrameOnScreen == CGRect(x: 10, y: 20, width: 200, height: 100))
+
+    let nanDoc = CanvasDocument(baseImageSize: CGSize(width: CGFloat.nan, height: 100), baseScaleFactor: 2.0)
+    let fromNaN = store.addPin(backingStore: backing, document: nanDoc, initialOrigin: CGPoint(x: 5, y: 5))
+    #expect(fromNaN.baseLogicalSize == CGSize(width: 200, height: 100))
+    #expect(fromNaN.lastFrameOnScreen == CGRect(x: 5, y: 5, width: 200, height: 100))
 }
 
 @Test func zoomingCollapsedPinReturnsNilAndLeavesStateUnchanged() {

@@ -123,21 +123,61 @@ public enum ClipboardContentRenderer {
     }
 
     static func isLikelyCode(_ text: String) -> Bool {
-        let codeTokens = [
-            "func ", "def ", "class ", "struct ", "enum ", "protocol ",
-            "import ", "const ", "let ", "var ", "return ", "fn ",
-            "->", "=>", "===", "!==", "&&", "||", "//", "/*", "*/",
-            "{", "}", ");", "];"
+        let strongCodeTokens = [
+            "->", "=>", "===", "!==", "!=", "&&", "||",
+            "/*", "*/", "{", "}", ");", "];"
         ]
-        if codeTokens.contains(where: { text.contains($0) }) {
+        if strongCodeTokens.contains(where: { text.contains($0) }) {
             return true
         }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        if lines.count >= 2 {
-            let indentedLines = lines.filter { $0.hasPrefix("    ") || $0.hasPrefix("\t") }
-            if !indentedLines.isEmpty {
+        if containsLineCommentOutsideURL(text) {
+            return true
+        }
+
+        let alwaysCodeLinePrefixes = [
+            "func ", "def ", "class ", "struct ", "enum ", "protocol ",
+            "import ", "fn ", "public ", "private ", "internal ",
+            "#include", "package "
+        ]
+        let contextualCodeLinePrefixes = ["let ", "var ", "const ", "return "]
+        let contextualPunctuation: [Character] = ["=", ":", ";", "(", "[", "{", "\"", "'"]
+
+        var lineCount = 0
+        var hasIndentedLine = false
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            lineCount += 1
+            if rawLine.hasPrefix("    ") || rawLine.hasPrefix("\t") {
+                hasIndentedLine = true
+            }
+            let trimmed = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+            guard !trimmed.isEmpty else { continue }
+
+            if trimmed.count > 1 && trimmed.hasSuffix(";") {
                 return true
             }
+            if alwaysCodeLinePrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+                return true
+            }
+            if contextualCodeLinePrefixes.contains(where: { trimmed.hasPrefix($0) }),
+               trimmed.contains(where: { contextualPunctuation.contains($0) }) {
+                return true
+            }
+        }
+
+        return lineCount >= 2 && hasIndentedLine
+    }
+
+    private static func containsLineCommentOutsideURL(_ text: String) -> Bool {
+        var searchStart = text.startIndex
+        while let range = text.range(of: "//", range: searchStart..<text.endIndex) {
+            if range.lowerBound == text.startIndex {
+                return true
+            }
+            let preceding = text[text.index(before: range.lowerBound)]
+            if preceding != ":" {
+                return true
+            }
+            searchStart = range.upperBound
         }
         return false
     }
@@ -310,36 +350,102 @@ public enum ClipboardContentRenderer {
     }
 
     private static func sanitizeTextForRendering(_ raw: String) -> String {
-        let normalizedNewlines = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        var keptLines: [Substring] = []
+        keptLines.reserveCapacity(min(maxTextLines, 64))
 
-        var lines = normalizedNewlines.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
-            lines.removeFirst()
+        var usedChars = 0
+        var hasStartedContent = false
+        var truncatedWithMoreContent = false
+
+        let scalars = raw.unicodeScalars
+        var cursor = scalars.startIndex
+        let end = scalars.endIndex
+
+        while cursor < end {
+            let lineStart = cursor
+            while cursor < end && scalars[cursor] != "\n" && scalars[cursor] != "\r" {
+                scalars.formIndex(after: &cursor)
+            }
+            let lineEnd = cursor
+
+            if cursor < end {
+                let separator = scalars[cursor]
+                scalars.formIndex(after: &cursor)
+                if separator == "\r", cursor < end, scalars[cursor] == "\n" {
+                    scalars.formIndex(after: &cursor)
+                }
+            }
+
+            let line = raw[lineStart..<lineEnd]
+            let isBlank = isBlankSubstring(line)
+
+            if !hasStartedContent {
+                if isBlank {
+                    continue
+                }
+                hasStartedContent = true
+            }
+
+            if keptLines.count >= maxTextLines {
+                if !isBlank || hasNonWhitespace(in: raw[cursor..<end]) {
+                    truncatedWithMoreContent = true
+                }
+                break
+            }
+
+            let newlineCost = keptLines.isEmpty ? 0 : 1
+            let remainingBudget = maxTextCharacters - usedChars - newlineCost
+            if remainingBudget <= 0 {
+                if !isBlank || hasNonWhitespace(in: raw[cursor..<end]) {
+                    truncatedWithMoreContent = true
+                }
+                break
+            }
+
+            if let cutoff = line.index(line.startIndex, offsetBy: remainingBudget, limitedBy: line.endIndex),
+               cutoff < line.endIndex {
+                let clipped = line[..<cutoff]
+                let remainder = line[cutoff...]
+                keptLines.append(clipped)
+                usedChars += newlineCost + remainingBudget
+                if !isBlankSubstring(remainder) || hasNonWhitespace(in: raw[cursor..<end]) {
+                    truncatedWithMoreContent = true
+                }
+                break
+            } else {
+                keptLines.append(line)
+                usedChars += newlineCost + line.count
+            }
         }
-        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-            lines.removeLast()
+
+        while let last = keptLines.last, isBlankSubstring(last) {
+            keptLines.removeLast()
         }
-        guard !lines.isEmpty else {
+
+        guard !keptLines.isEmpty else {
             return ""
         }
 
-        var truncated = false
-        if lines.count > maxTextLines {
-            lines = Array(lines.prefix(maxTextLines))
-            truncated = true
+        var result = ""
+        result.reserveCapacity(usedChars + (truncatedWithMoreContent ? 1 : 0))
+        for (index, line) in keptLines.enumerated() {
+            if index > 0 {
+                result.append("\n")
+            }
+            result.append(contentsOf: line)
         }
+        if truncatedWithMoreContent {
+            result.append("…")
+        }
+        return result
+    }
 
-        var joined = lines.joined(separator: "\n")
-        if joined.count > maxTextCharacters {
-            joined = String(joined.prefix(maxTextCharacters))
-            truncated = true
-        }
-        if truncated {
-            joined.append("…")
-        }
-        return joined
+    private static func isBlankSubstring(_ substring: Substring) -> Bool {
+        substring.unicodeScalars.allSatisfy { $0.properties.isWhitespace }
+    }
+
+    private static func hasNonWhitespace(in substring: Substring) -> Bool {
+        substring.unicodeScalars.contains { !$0.properties.isWhitespace }
     }
 
     private static func makeRetinaContext(logicalSize: CGSize, colorSpace: CGColorSpace) -> CGContext? {

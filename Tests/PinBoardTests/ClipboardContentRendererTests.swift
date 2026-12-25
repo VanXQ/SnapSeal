@@ -23,6 +23,8 @@ import Testing
     #expect(ClipboardContentRenderer.parseHexColor("#12345") == nil)
     #expect(ClipboardContentRenderer.parseHexColor("#12345G") == nil)
     #expect(ClipboardContentRenderer.parseHexColor("1E88E5") == nil)
+    #expect(ClipboardContentRenderer.parseHexColor("#Ｆ００") == nil)
+    #expect(ClipboardContentRenderer.parseHexColor("#F0\u{0301}0") == nil)
 }
 
 @Test func colorCardRendersAt2xRetinaScale() throws {
@@ -86,9 +88,13 @@ import Testing
     #expect(abs(Int(pixels[offset + 2]) - 0xF6) <= 4)
     #expect(pixels[offset + 3] == 255)
 
-    // Verify code detection and that text card renders visible ink contrast.
+    // Verify code detection does not misclassify plain prose or URLs.
     #expect(ClipboardContentRenderer.isLikelyCode("func greet() -> String { \"hi\" }"))
+    #expect(ClipboardContentRenderer.isLikelyCode("let count = 42"))
+    #expect(ClipboardContentRenderer.isLikelyCode("// comment line"))
     #expect(!ClipboardContentRenderer.isLikelyCode("Buy milk and eggs tomorrow"))
+    #expect(!ClipboardContentRenderer.isLikelyCode("let me know when you return"))
+    #expect(!ClipboardContentRenderer.isLikelyCode("https://example.com/docs/v1"))
 
     let textBacking = try #require(ClipboardContentRenderer.renderTextOrColorCard("Hello SnapSeal", darkMode: false))
     let textImage = textBacking.cgImage
@@ -112,6 +118,58 @@ import Testing
         }
     }
     #expect(hasDarkTextPixel)
+
+    // Verify dark-mode text card draws light ink on dark background.
+    let darkBacking = try #require(ClipboardContentRenderer.renderTextOrColorCard("Dark Mode Ink", darkMode: true))
+    let darkImage = darkBacking.cgImage
+    var darkPixels = [UInt8](repeating: 0, count: darkImage.width * darkImage.height * 4)
+    let darkCtx = try #require(CGContext(
+        data: &darkPixels,
+        width: darkImage.width,
+        height: darkImage.height,
+        bitsPerComponent: 8,
+        bytesPerRow: darkImage.width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    darkCtx.draw(darkImage, in: CGRect(x: 0, y: 0, width: darkImage.width, height: darkImage.height))
+
+    var hasLightTextPixel = false
+    for idx in stride(from: 0, to: darkPixels.count, by: 4) {
+        if darkPixels[idx] > 180 && darkPixels[idx + 1] > 180 && darkPixels[idx + 2] > 180 && darkPixels[idx + 3] > 200 {
+            hasLightTextPixel = true
+            break
+        }
+    }
+    #expect(hasLightTextPixel)
+}
+
+@Test func extremeAndUnicodeTextInputsStayBoundedAndFast() throws {
+    // 10,000-char unbroken string caps cleanly within max 2x Retina bounds (1024x1336).
+    let longUnbroken = String(repeating: "A", count: 10_000)
+    let unbrokenBacking = try #require(ClipboardContentRenderer.renderTextOrColorCard(longUnbroken, darkMode: false))
+    #expect(unbrokenBacking.scaleFactor == 2.0)
+    #expect(unbrokenBacking.pixelSize.width <= 1024)
+    #expect(unbrokenBacking.pixelSize.height <= 1336)
+
+    // >60 lines & >4000 chars truncates cleanly within bounds.
+    let manyLines = (1...120).map { "Line \($0): " + String(repeating: "x", count: 50) }.joined(separator: "\n")
+    let manyLinesBacking = try #require(ClipboardContentRenderer.renderTextOrColorCard(manyLines, darkMode: true))
+    #expect(manyLinesBacking.pixelSize.width <= 1024)
+    #expect(manyLinesBacking.pixelSize.height <= 1336)
+
+    // 5,000 leading blank lines skip in linear time and render compactly.
+    let leadingBlanks = String(repeating: "   \r\n", count: 5_000) + "Compact line after blanks"
+    let blanksBacking = try #require(ClipboardContentRenderer.renderTextOrColorCard(leadingBlanks, darkMode: false))
+    #expect(blanksBacking.scaleFactor == 2.0)
+    #expect(blanksBacking.pixelSize.height < 200)
+
+    // Unicode / CJK / emoji / CRLF input renders cleanly at 2x Retina.
+    let unicodeCRLF = "你好，SnapSeal！🚀✨\r\n日本語テスト\r\n한국어 테스트"
+    let unicodeBacking = try #require(ClipboardContentRenderer.renderTextOrColorCard(unicodeCRLF, darkMode: true))
+    #expect(unicodeBacking.scaleFactor == 2.0)
+    #expect(unicodeBacking.pixelSize.width > 100)
+    #expect(unicodeBacking.pixelSize.height > 80)
 }
 
 @Test func rendererIsSafeUnderConcurrentParallelInvocations() async {
