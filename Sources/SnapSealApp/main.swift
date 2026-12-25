@@ -1,8 +1,10 @@
-import CanvasRender
-import CaptureCore
-import CoreGraphics
-import PinBoard
+import AppKit
 
-_ = OverlaySelectionState(displayBounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
-_ = SnapGranularity.window
-_ = PinBoardStore()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
+}

@@ -1,0 +1,159 @@
+import AppKit
+import CaptureCore
+import Foundation
+
+@MainActor
+protocol StatusBarControllerDelegate: AnyObject {
+    func statusBarDidRequestCapture()
+    func statusBarDidRequestPinClipboard()
+    func statusBarDidRequestReopenLastClosedPin()
+    func statusBarDidRequestRestoreAllClickThrough()
+    func statusBarDidRequestOpenPermissionGuide()
+    func statusBarCanReopenClosedPin() -> Bool
+    func statusBarClickThroughCount() -> Int
+}
+
+@MainActor
+final class StatusBarController: NSObject, NSMenuDelegate {
+    weak var delegate: (any StatusBarControllerDelegate)?
+
+    private let statusItem: NSStatusItem
+    private let menu: NSMenu
+    private let captureItem: NSMenuItem
+    private let pinClipboardItem: NSMenuItem
+    private let reopenLastClosedItem: NSMenuItem
+    private let restoreClickThroughItem: NSMenuItem
+    private let permissionItem: NSMenuItem
+    private let quitItem: NSMenuItem
+
+    override init() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        menu = NSMenu()
+        menu.autoenablesItems = false
+
+        captureItem = NSMenuItem(
+            title: "Capture Screen (⌥C)",
+            action: #selector(captureClicked),
+            keyEquivalent: ""
+        )
+        pinClipboardItem = NSMenuItem(
+            title: "Pin Clipboard (⌥V)",
+            action: #selector(pinClipboardClicked),
+            keyEquivalent: ""
+        )
+        reopenLastClosedItem = NSMenuItem(
+            title: "Reopen Last Closed Pin",
+            action: #selector(reopenLastClosedClicked),
+            keyEquivalent: "t"
+        )
+        reopenLastClosedItem.keyEquivalentModifierMask = [.command, .shift]
+
+        restoreClickThroughItem = NSMenuItem(
+            title: "Restore All Click-Through Pins",
+            action: #selector(restoreClickThroughClicked),
+            keyEquivalent: ""
+        )
+        permissionItem = NSMenuItem(
+            title: "Grant Screen Recording Permission…",
+            action: #selector(permissionGuideClicked),
+            keyEquivalent: ""
+        )
+        quitItem = NSMenuItem(
+            title: "Quit SnapSeal",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+
+        super.init()
+
+        if let button = statusItem.button {
+            if let symbol = NSImage(
+                systemSymbolName: "viewfinder.circle",
+                accessibilityDescription: "SnapSeal"
+            ) {
+                symbol.isTemplate = true
+                button.image = symbol
+            } else {
+                button.title = "S"
+            }
+            button.toolTip = "SnapSeal"
+        }
+
+        captureItem.target = self
+        pinClipboardItem.target = self
+        reopenLastClosedItem.target = self
+        restoreClickThroughItem.target = self
+        permissionItem.target = self
+        quitItem.target = NSApplication.shared
+
+        captureItem.isEnabled = true
+        pinClipboardItem.isEnabled = true
+        reopenLastClosedItem.isEnabled = false
+        restoreClickThroughItem.isEnabled = false
+        permissionItem.isEnabled = true
+        quitItem.isEnabled = true
+
+        menu.addItem(captureItem)
+        menu.addItem(pinClipboardItem)
+        menu.addItem(.separator())
+        menu.addItem(reopenLastClosedItem)
+        menu.addItem(restoreClickThroughItem)
+        menu.addItem(.separator())
+        menu.addItem(permissionItem)
+        menu.addItem(.separator())
+        menu.addItem(quitItem)
+
+        menu.delegate = self
+        statusItem.menu = menu
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuWillOpen(_ menu: NSMenu) {
+        let canReopen = delegate?.statusBarCanReopenClosedPin() ?? false
+        reopenLastClosedItem.isEnabled = canReopen
+
+        let clickThroughCount = delegate?.statusBarClickThroughCount() ?? 0
+        if clickThroughCount > 0 {
+            restoreClickThroughItem.title = "Restore All Click-Through Pins (\(clickThroughCount))"
+            restoreClickThroughItem.isEnabled = true
+        } else {
+            restoreClickThroughItem.title = "Restore All Click-Through Pins"
+            restoreClickThroughItem.isEnabled = false
+        }
+
+        if DisplayCaptureService.hasScreenRecordingPermission() {
+            permissionItem.title = "Screen Recording: Granted ✓"
+        } else {
+            permissionItem.title = "Grant Screen Recording Permission…"
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc
+    private func captureClicked() {
+        delegate?.statusBarDidRequestCapture()
+    }
+
+    @objc
+    private func pinClipboardClicked() {
+        delegate?.statusBarDidRequestPinClipboard()
+    }
+
+    @objc
+    private func reopenLastClosedClicked() {
+        delegate?.statusBarDidRequestReopenLastClosedPin()
+    }
+
+    @objc
+    private func restoreClickThroughClicked() {
+        delegate?.statusBarDidRequestRestoreAllClickThrough()
+    }
+
+    @objc
+    private func permissionGuideClicked() {
+        delegate?.statusBarDidRequestOpenPermissionGuide()
+    }
+}
