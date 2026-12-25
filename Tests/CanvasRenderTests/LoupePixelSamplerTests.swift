@@ -128,3 +128,213 @@ private func makeSRGBImage(
     #expect(chromatic.green < 0x33)
     #expect(chromatic.blue < 0x33)
 }
+
+// MARK: - FastPixelSampler Parity Tests
+
+private func makeCGImageFromBytes(
+    width: Int,
+    height: Int,
+    bytes: [UInt8],
+    colorSpace: CGColorSpace,
+    bitmapInfo: CGBitmapInfo
+) throws -> CGImage {
+    let data = try #require(CFDataCreate(nil, bytes, bytes.count))
+    let provider = try #require(CGDataProvider(data: data))
+    return try #require(CGImage(
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bitsPerPixel: 32,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo,
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: false,
+        intent: .defaultIntent
+    ))
+}
+
+@Test func fastPixelSamplerMatchesReferenceOnBigEndianRGBASRGB() throws {
+    let image = makeSRGBImage(width: 4, height: 3) { x, y in
+        let r = UInt8((x * 60 + 15) & 0xFF)
+        let g = UInt8((y * 80 + 25) & 0xFF)
+        let b = UInt8(((x + y) * 35 + 10) & 0xFF)
+        return (r, g, b, 0xFF)
+    }
+    let store = ImageBackingStore(cgImage: image, scaleFactor: 2.0)
+    let fast = FastPixelSampler(backingStore: store)
+    #expect(fast.usesDirectFastPath)
+
+    for y in 0..<3 {
+        for x in 0..<4 {
+            let pt = CGPoint(x: Double(x) + 0.3, y: Double(y) + 0.7)
+            let expected = try #require(LoupePixelSampler.sample(in: store, atPixel: pt))
+            let actual = try #require(fast.sample(atPixel: pt))
+            #expect(actual == expected)
+        }
+    }
+
+    // Edge clamping and non-finite guards
+    #expect(fast.sample(atPixel: CGPoint(x: -50, y: -50)) == LoupePixelSampler.sample(in: store, atPixel: CGPoint(x: -50, y: -50)))
+    #expect(fast.sample(atPixel: CGPoint(x: 9999, y: 9999)) == LoupePixelSampler.sample(in: store, atPixel: CGPoint(x: 9999, y: 9999)))
+    #expect(fast.sample(atPixel: CGPoint(x: CGFloat.nan, y: 0)) == nil)
+    #expect(fast.sample(atPixel: CGPoint(x: 0, y: CGFloat.infinity)) == nil)
+}
+
+@Test func fastPixelSamplerMatchesReferenceOnLittleEndianBGRASRGB() throws {
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    // ScreenCaptureKit native 32BGRA memory layout: [B, G, R, A]
+    let pixels: [(b: UInt8, g: UInt8, r: UInt8, a: UInt8)] = [
+        (0xF6, 0x82, 0x3B, 0xFF), // #3B82F6
+        (0x81, 0xB9, 0x10, 0xFF), // #10B981
+        (0x44, 0x44, 0xEF, 0xFF), // #EF4444
+        (0x0B, 0x9E, 0xF5, 0xFF)  // #F59E0B
+    ]
+    let bytes = pixels.flatMap { [$0.b, $0.g, $0.r, $0.a] }
+    let bgraPremul = try makeCGImageFromBytes(
+        width: 2,
+        height: 2,
+        bytes: bytes,
+        colorSpace: srgb,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    )
+    let store = ImageBackingStore(cgImage: bgraPremul, scaleFactor: 2.0)
+    let fast = FastPixelSampler(backingStore: store)
+    #expect(fast.usesDirectFastPath)
+
+    for y in 0..<2 {
+        for x in 0..<2 {
+            let pt = CGPoint(x: x, y: y)
+            let expected = try #require(LoupePixelSampler.sample(in: store, atPixel: pt))
+            let actual = try #require(fast.sample(atPixel: pt))
+            #expect(actual == expected)
+        }
+    }
+    #expect(try #require(fast.sample(atPixel: CGPoint(x: 0, y: 0))).hexString == "#3B82F6")
+    #expect(try #require(fast.sample(atPixel: CGPoint(x: 1, y: 0))).hexString == "#10B981")
+    #expect(try #require(fast.sample(atPixel: CGPoint(x: 0, y: 1))).hexString == "#EF4444")
+    #expect(try #require(fast.sample(atPixel: CGPoint(x: 1, y: 1))).hexString == "#F59E0B")
+}
+
+@Test func fastPixelSamplerMatchesReferenceOnPremultipliedSemiTransparentSRGB() throws {
+    let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    // Valid premultiplied RGBA pixels spanning alpha = 0, 64, 128, 255
+    let bytes: [UInt8] = [
+        0x00, 0x00, 0x00, 0x00, // (0,0) fully transparent
+        0x20, 0x30, 0x40, 0x40, // (1,0) alpha = 64
+        0x64, 0x32, 0x19, 0x80, // (0,1) alpha = 128
+        0xDC, 0x5A, 0x28, 0xFF  // (1,1) opaque
+    ]
+    let image = try makeCGImageFromBytes(
+        width: 2,
+        height: 2,
+        bytes: bytes,
+        colorSpace: srgb,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+    )
+    let store = ImageBackingStore(cgImage: image, scaleFactor: 2.0)
+    let fast = FastPixelSampler(backingStore: store)
+    #expect(fast.usesDirectFastPath)
+
+    for y in 0..<2 {
+        for x in 0..<2 {
+            let pt = CGPoint(x: x, y: y)
+            let expected = try #require(LoupePixelSampler.sample(in: store, atPixel: pt))
+            let actual = try #require(fast.sample(atPixel: pt))
+            #expect(actual == expected)
+        }
+    }
+}
+
+@Test func fastPixelSamplerMatchesReferenceOnDisplayP3WideGamut() throws {
+    let p3Space = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+    let bytes: [UInt8] = [
+        0xFF, 0xFF, 0xFF, 0xFF, // (0,0) white
+        0x00, 0x00, 0x00, 0xFF, // (1,0) black
+        0xCC, 0x33, 0x33, 0xFF, // (2,0) saturated Display P3 red
+        0x22, 0xBB, 0x44, 0x80  // (3,0) semi-transparent Display P3 green (premul)
+    ]
+    let p3Image = try makeCGImageFromBytes(
+        width: 4,
+        height: 1,
+        bytes: bytes,
+        colorSpace: p3Space,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+    )
+    let store = ImageBackingStore(cgImage: p3Image, scaleFactor: 2.0)
+    let fast = FastPixelSampler(backingStore: store)
+    #expect(!fast.usesDirectFastPath)
+
+    // Sample repeatedly across pixels (including after opaque white -> semi-transparent) to verify
+    // the reused 1x1 CGContext clears cleanly and matches LoupePixelSampler identically.
+    for x in [0, 3, 2, 1, 3, 0] {
+        let pt = CGPoint(x: x, y: 0)
+        let expected = try #require(LoupePixelSampler.sample(in: store, atPixel: pt))
+        let actual = try #require(fast.sample(atPixel: pt))
+        #expect(actual == expected)
+    }
+}
+
+// MARK: - PixelLoupeView GPU contentsRect Geometry Tests
+
+@Test func loupePreviewGeometryCenterPixelFillsPreviewBoundsWithFlippedContentsRect() throws {
+    let previewBounds = CGRect(x: 0, y: 0, width: 136, height: 88)
+    let geom = try #require(
+        PixelLoupeView.computePreviewGeometry(
+            pixelX: 500,
+            pixelY: 300,
+            imageWidth: 1000,
+            imageHeight: 600,
+            previewBounds: previewBounds
+        )
+    )
+
+    #expect(geom.destFrame == previewBounds)
+    #expect(abs(geom.contentsRect.origin.x - (492.0 / 1000.0)) < 1e-9)
+    #expect(abs(geom.contentsRect.origin.y - ((600.0 - 306.0) / 600.0)) < 1e-9)
+    #expect(abs(geom.contentsRect.width - (17.0 / 1000.0)) < 1e-9)
+    #expect(abs(geom.contentsRect.height - (11.0 / 600.0)) < 1e-9)
+}
+
+@Test func loupePreviewGeometryTopLeftCornerOffsetsDestFrameWithoutStretching() throws {
+    let previewBounds = CGRect(x: 0, y: 0, width: 136, height: 88)
+    let geom = try #require(
+        PixelLoupeView.computePreviewGeometry(
+            pixelX: 0,
+            pixelY: 0,
+            imageWidth: 1000,
+            imageHeight: 600,
+            previewBounds: previewBounds
+        )
+    )
+
+    #expect(geom.contentsRect.minX == 0.0)
+    #expect(abs(geom.contentsRect.maxY - 1.0) < 1e-9)
+    #expect(abs(geom.contentsRect.width - (9.0 / 1000.0)) < 1e-9)
+    #expect(abs(geom.contentsRect.height - (6.0 / 600.0)) < 1e-9)
+
+    // 8 empty columns to the left (64pt), 5 empty rows above top edge (destMaxY = 48pt, destMinY = 0pt)
+    #expect(geom.destFrame == CGRect(x: 64, y: 0, width: 72, height: 48))
+}
+
+@Test func loupePreviewGeometryBottomRightCornerClampsToBottomLeftOfContentsRect() throws {
+    let previewBounds = CGRect(x: 0, y: 0, width: 136, height: 88)
+    let geom = try #require(
+        PixelLoupeView.computePreviewGeometry(
+            pixelX: 999,
+            pixelY: 599,
+            imageWidth: 1000,
+            imageHeight: 600,
+            previewBounds: previewBounds
+        )
+    )
+
+    #expect(abs(geom.contentsRect.maxX - 1.0) < 1e-9)
+    #expect(geom.contentsRect.minY == 0.0)
+    #expect(abs(geom.contentsRect.width - (9.0 / 1000.0)) < 1e-9)
+    #expect(abs(geom.contentsRect.height - (6.0 / 600.0)) < 1e-9)
+
+    // 9 visible columns on the left (0..72), 6 visible rows at the top (40..88)
+    #expect(geom.destFrame == CGRect(x: 0, y: 40, width: 72, height: 48))
+}

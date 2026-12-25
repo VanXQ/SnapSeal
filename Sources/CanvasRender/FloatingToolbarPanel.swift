@@ -2,7 +2,7 @@ import AppKit
 import CanvasModel
 import CoreGraphics
 import Foundation
-import SwiftUI
+import QuartzCore
 
 public enum HighRiskExportAction: Sendable, Equatable {
     case copy
@@ -104,7 +104,8 @@ public extension FloatingToolbarPanelDelegate {
 }
 
 /// Non-activating translucent floating capsule toolbar shared between capture selection editing
-/// and in-place pin editing. Clicking buttons never steals keyboard focus from `AnnotationCanvasView`.
+/// and in-place pin editing. Built with pure AppKit so clicking buttons never steals keyboard
+/// focus from `AnnotationCanvasView` and zero SwiftUI/AttributeGraph overhead is incurred.
 @MainActor
 public final class FloatingToolbarPanel: NSPanel {
     public nonisolated static let defaultAnchorGap: CGFloat = 10.0
@@ -112,20 +113,15 @@ public final class FloatingToolbarPanel: NSPanel {
 
     public weak var toolbarDelegate: (any FloatingToolbarPanelDelegate)?
 
-    private let viewModel: FloatingToolbarViewModel
-    private let hostingView: FirstMouseHostingView<FloatingToolbarContentView>
-    private let effectView: FirstMouseVisualEffectView
+    private let toolbarContentView: FloatingToolbarContentView
+    private var currentState: AnnotationToolbarState
     private var lastAnchorGlobalRect: CGRect?
 
     public init(mode: AnnotationCanvasMode, initialState: AnnotationToolbarState) {
         var resolvedState = initialState
         resolvedState.mode = mode
-        let model = FloatingToolbarViewModel(state: resolvedState)
-        self.viewModel = model
-
-        let content = FloatingToolbarContentView(viewModel: model)
-        self.hostingView = FirstMouseHostingView(rootView: content)
-        self.effectView = FirstMouseVisualEffectView(frame: .zero)
+        self.currentState = resolvedState
+        self.toolbarContentView = FloatingToolbarContentView(initialState: resolvedState)
 
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 40),
@@ -144,58 +140,7 @@ public final class FloatingToolbarPanel: NSPanel {
         level = Self.windowLevel(for: mode)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
-        model.onSelectTool = { [weak self] tool in
-            self?.toolbarDelegate?.toolbarDidSelectTool(tool)
-        }
-        model.onSelectColor = { [weak self] color in
-            self?.toolbarDelegate?.toolbarDidSelectColor(color)
-        }
-        model.onSelectLineWidth = { [weak self] width in
-            self?.toolbarDelegate?.toolbarDidSelectLineWidth(width)
-        }
-        model.onToggleFilled = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidToggleFilled()
-        }
-        model.onToggleTextCapsule = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidToggleTextCapsule()
-        }
-        model.onSelectRedactionStyle = { [weak self] style in
-            self?.toolbarDelegate?.toolbarDidSelectRedactionStyle(style)
-        }
-        model.onUndo = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestUndo()
-        }
-        model.onRedo = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestRedo()
-        }
-        model.onSmartRedact = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestSmartRedact()
-        }
-        model.onOCR = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestOCR()
-        }
-        model.onConfirmRedactAndProceed = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidConfirmRedactAndProceed()
-        }
-        model.onConfirmProceedWithoutRedacting = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidConfirmProceedWithoutRedacting()
-        }
-        model.onCancelHighRiskGuard = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidCancelHighRiskGuard()
-        }
-        model.onPin = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestPin()
-        }
-        model.onSave = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestSave()
-        }
-        model.onCopy = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestCopy()
-        }
-        model.onFinish = { [weak self] in
-            self?.toolbarDelegate?.toolbarDidRequestFinish()
-        }
-
+        wireContentCallbacks()
         configureContentView()
     }
 
@@ -203,8 +148,9 @@ public final class FloatingToolbarPanel: NSPanel {
     override public var canBecomeMain: Bool { false }
 
     public func update(state: AnnotationToolbarState) {
-        let previous = viewModel.state
-        viewModel.state = state
+        let previous = currentState
+        currentState = state
+        toolbarContentView.apply(state: state)
 
         // Contextual controls, redaction badge counts, or the high-risk confirmation bar
         // may change panel width or height.
@@ -221,7 +167,6 @@ public final class FloatingToolbarPanel: NSPanel {
         if needsRelayout,
            let anchor = lastAnchorGlobalRect,
            isVisible {
-            hostingView.invalidateIntrinsicContentSize()
             position(near: anchor)
         }
     }
@@ -294,33 +239,6 @@ public final class FloatingToolbarPanel: NSPanel {
         return CGRect(x: clampedX.rounded(), y: resolvedY.rounded(), width: width, height: height)
     }
 
-    // MARK: - Private Setup & Layout
-
-    private func configureContentView() {
-        effectView.material = .popover
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 12
-        effectView.layer?.masksToBounds = true
-        effectView.translatesAutoresizingMaskIntoConstraints = true
-        effectView.autoresizingMask = [.width, .height]
-
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        effectView.addSubview(hostingView)
-
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: effectView.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor)
-        ])
-
-        contentView = effectView
-        let initialSize = computeFittingPanelSize()
-        setContentSize(initialSize)
-    }
-
     /// Returns the window level elevated by +1 above the corresponding host window
     /// so clicking the canvas never buries the floating toolbar behind it.
     public nonisolated static func windowLevel(for mode: AnnotationCanvasMode) -> NSWindow.Level {
@@ -332,13 +250,72 @@ public final class FloatingToolbarPanel: NSPanel {
         }
     }
 
+    // MARK: - Private Setup & Layout
+
+    private func wireContentCallbacks() {
+        toolbarContentView.onSelectTool = { [weak self] tool in
+            self?.toolbarDelegate?.toolbarDidSelectTool(tool)
+        }
+        toolbarContentView.onSelectColor = { [weak self] color in
+            self?.toolbarDelegate?.toolbarDidSelectColor(color)
+        }
+        toolbarContentView.onSelectLineWidth = { [weak self] width in
+            self?.toolbarDelegate?.toolbarDidSelectLineWidth(width)
+        }
+        toolbarContentView.onToggleFilled = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidToggleFilled()
+        }
+        toolbarContentView.onToggleTextCapsule = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidToggleTextCapsule()
+        }
+        toolbarContentView.onSelectRedactionStyle = { [weak self] style in
+            self?.toolbarDelegate?.toolbarDidSelectRedactionStyle(style)
+        }
+        toolbarContentView.onUndo = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestUndo()
+        }
+        toolbarContentView.onRedo = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestRedo()
+        }
+        toolbarContentView.onSmartRedact = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestSmartRedact()
+        }
+        toolbarContentView.onOCR = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestOCR()
+        }
+        toolbarContentView.onConfirmRedactAndProceed = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidConfirmRedactAndProceed()
+        }
+        toolbarContentView.onConfirmProceedWithoutRedacting = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidConfirmProceedWithoutRedacting()
+        }
+        toolbarContentView.onCancelHighRiskGuard = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidCancelHighRiskGuard()
+        }
+        toolbarContentView.onPin = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestPin()
+        }
+        toolbarContentView.onSave = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestSave()
+        }
+        toolbarContentView.onCopy = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestCopy()
+        }
+        toolbarContentView.onFinish = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestFinish()
+        }
+    }
+
+    private func configureContentView() {
+        toolbarContentView.translatesAutoresizingMaskIntoConstraints = true
+        toolbarContentView.autoresizingMask = [.width, .height]
+        contentView = toolbarContentView
+        let initialSize = computeFittingPanelSize()
+        setContentSize(initialSize)
+    }
+
     private func computeFittingPanelSize() -> CGSize {
-        hostingView.invalidateIntrinsicContentSize()
-        hostingView.layoutSubtreeIfNeeded()
-        let size = hostingView.fittingSize
-        let width = (size.width.isFinite && size.width > 10) ? ceil(size.width) : 640
-        let height = (size.height.isFinite && size.height > 10) ? ceil(size.height) : 40
-        return CGSize(width: width, height: height)
+        toolbarContentView.computeFittingSize()
     }
 
     private static func targetScreenVisibleFrame(for anchorGlobalRect: CGRect) -> CGRect {
@@ -383,27 +360,480 @@ public final class FloatingToolbarPanel: NSPanel {
     }
 }
 
-// MARK: - First-Mouse AppKit Wrappers
+// MARK: - First-Mouse Pure AppKit Controls
 
 @MainActor
-private final class FirstMouseVisualEffectView: NSVisualEffectView {
+internal class FirstMouseVisualEffectView: NSVisualEffectView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 }
 
 @MainActor
-private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+internal class FirstMouseToolbarButton: NSButton {
+    var onPress: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        focusRingType = .none
+        title = ""
+        wantsLayer = true
+        if let buttonCell = cell as? NSButtonCell {
+            buttonCell.highlightsBy = []
+        }
+        target = self
+        action = #selector(handlePress)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, isEnabled else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    @objc private func handlePress() {
+        onPress?()
+    }
 }
 
-// MARK: - SwiftUI ViewModel & Capsule View
+@MainActor
+private final class ToolbarIconButton: FirstMouseToolbarButton {
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+
+    private var currentSymbol: String = ""
+    private var currentIsActive: Bool = false
+    private var currentIsAccentAction: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        imagePosition = .imageOnly
+        imageScaling = .scaleProportionallyDown
+        layer?.cornerRadius = 6
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 26),
+            heightAnchor.constraint(equalToConstant: 26)
+        ])
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    func configure(
+        symbol: String,
+        isActive: Bool,
+        isEnabled: Bool,
+        isAccentAction: Bool,
+        tooltip: String
+    ) {
+        if currentSymbol != symbol {
+            currentSymbol = symbol
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
+                image = img.withSymbolConfiguration(Self.symbolConfig) ?? img
+            } else {
+                image = nil
+            }
+        }
+        currentIsActive = isActive
+        currentIsAccentAction = isAccentAction
+        self.isEnabled = isEnabled
+        alphaValue = isEnabled ? 1.0 : 0.35
+        toolTip = tooltip
+        applyColors()
+    }
+
+    private func applyColors() {
+        let highlighted = currentIsActive || currentIsAccentAction
+        contentTintColor = highlighted ? .white : .labelColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = highlighted
+                ? NSColor.controlAccentColor.cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+}
 
 @MainActor
-private final class FloatingToolbarViewModel: ObservableObject {
-    @Published var state: AnnotationToolbarState
+private final class ColorSwatchButton: FirstMouseToolbarButton {
+    let swatchColor: RGBAColor
+    private let dotLayer = CALayer()
+    private let ringLayer = CALayer()
+    private var isSelectedSwatch: Bool = false
+
+    init(color: RGBAColor) {
+        self.swatchColor = color
+        super.init(frame: NSRect(x: 0, y: 0, width: 18, height: 22))
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 18),
+            heightAnchor.constraint(equalToConstant: 22)
+        ])
+
+        dotLayer.frame = CGRect(x: 3, y: 5, width: 12, height: 12)
+        dotLayer.cornerRadius = 6
+        dotLayer.borderWidth = 0.75
+        dotLayer.backgroundColor = NSColor(
+            srgbRed: color.red,
+            green: color.green,
+            blue: color.blue,
+            alpha: color.alpha
+        ).cgColor
+        layer?.addSublayer(dotLayer)
+
+        ringLayer.frame = CGRect(x: 0.5, y: 2.5, width: 17, height: 17)
+        ringLayer.cornerRadius = 8.5
+        ringLayer.borderWidth = 1.75
+        ringLayer.backgroundColor = NSColor.clear.cgColor
+        ringLayer.isHidden = true
+        layer?.addSublayer(ringLayer)
+
+        applyDynamicColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyDynamicColors()
+    }
+
+    func setSelected(_ selected: Bool) {
+        isSelectedSwatch = selected
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ringLayer.isHidden = !selected
+        CATransaction.commit()
+        applyDynamicColors()
+    }
+
+    private func applyDynamicColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dotLayer.borderColor = NSColor.labelColor.withAlphaComponent(0.28).cgColor
+            ringLayer.borderColor = NSColor.controlAccentColor.cgColor
+            ringLayer.isHidden = !isSelectedSwatch
+            CATransaction.commit()
+        }
+    }
+}
+
+@MainActor
+private final class LineWidthButton: FirstMouseToolbarButton {
+    let lineWidthValue: CGFloat
+    private let dotSize: CGFloat
+    private let dotLayer = CALayer()
+    private var isSelectedWidth: Bool = false
+
+    init(width: CGFloat, dotSize: CGFloat, tooltip: String) {
+        self.lineWidthValue = width
+        self.dotSize = dotSize
+        super.init(frame: NSRect(x: 0, y: 0, width: 22, height: 26))
+        toolTip = tooltip
+        layer?.cornerRadius = 6
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 22),
+            heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        dotLayer.frame = CGRect(
+            x: (22.0 - dotSize) * 0.5,
+            y: (26.0 - dotSize) * 0.5,
+            width: dotSize,
+            height: dotSize
+        )
+        dotLayer.cornerRadius = dotSize * 0.5
+        layer?.addSublayer(dotLayer)
+        applyColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    func setSelected(_ selected: Bool) {
+        isSelectedWidth = selected
+        applyColors()
+    }
+
+    private func applyColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.backgroundColor = isSelectedWidth
+                ? NSColor.controlAccentColor.cgColor
+                : NSColor.clear.cgColor
+            dotLayer.backgroundColor = isSelectedWidth
+                ? NSColor.white.cgColor
+                : NSColor.labelColor.withAlphaComponent(0.85).cgColor
+            CATransaction.commit()
+        }
+    }
+}
+
+@MainActor
+private final class ToolbarPillButton: FirstMouseToolbarButton {
+    enum FillStyle {
+        case clear
+        case accent
+        case subtle
+    }
+
+    private let textLabel = NSTextField(labelWithString: "")
+    private let isCapsule: Bool
+    private let fixedCornerRadius: CGFloat
+    private var fillStyle: FillStyle = .clear
+    private var labelColor: NSColor = .labelColor
+
+    init(
+        horizontalPadding: CGFloat,
+        verticalPadding: CGFloat,
+        isCapsule: Bool = false,
+        cornerRadius: CGFloat = 5
+    ) {
+        self.isCapsule = isCapsule
+        self.fixedCornerRadius = cornerRadius
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = cornerRadius
+        layer?.masksToBounds = true
+
+        textLabel.alignment = .center
+        textLabel.lineBreakMode = .byClipping
+        textLabel.maximumNumberOfLines = 1
+        textLabel.usesSingleLineMode = true
+        textLabel.translatesAutoresizingMaskIntoConstraints = false
+        textLabel.setContentHuggingPriority(.required, for: .horizontal)
+        textLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(textLabel)
+
+        NSLayoutConstraint.activate([
+            textLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: horizontalPadding),
+            textLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -horizontalPadding),
+            textLabel.topAnchor.constraint(equalTo: topAnchor, constant: verticalPadding),
+            textLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -verticalPadding)
+        ])
+    }
+
+    override func layout() {
+        super.layout()
+        if isCapsule {
+            layer?.cornerRadius = bounds.height * 0.5
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    func configure(
+        title: String,
+        font: NSFont,
+        textColor: NSColor,
+        fillStyle: FillStyle
+    ) {
+        textLabel.stringValue = title
+        textLabel.font = font
+        self.labelColor = textColor
+        self.fillStyle = fillStyle
+        applyColors()
+        invalidateIntrinsicContentSize()
+    }
+
+    private func applyColors() {
+        textLabel.textColor = labelColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            switch fillStyle {
+            case .clear:
+                layer?.backgroundColor = NSColor.clear.cgColor
+            case .accent:
+                layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            case .subtle:
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
+            }
+        }
+        if !isCapsule {
+            layer?.cornerRadius = fixedCornerRadius
+        }
+    }
+}
+
+@MainActor
+private final class SmartRedactButton: FirstMouseToolbarButton {
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+
+    private let stackView = NSStackView()
+    private let iconView = NSImageView()
+    private let countLabel = NSTextField(labelWithString: "")
+    private let scanDotView = NSView()
+    private var leadingConstraint: NSLayoutConstraint?
+    private var trailingConstraint: NSLayoutConstraint?
+
+    private var currentCount: Int = 0
+    private var currentHighCount: Int = 0
+    private var currentIsScanning: Bool = false
+    private var currentIsHighlighting: Bool = false
+    private var currentSymbolName: String = ""
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = 6
+        layer?.masksToBounds = true
+
+        stackView.orientation = .horizontal
+        stackView.alignment = .centerY
+        stackView.spacing = 3
+        stackView.detachesHiddenViews = true
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        countLabel.lineBreakMode = .byClipping
+        countLabel.maximumNumberOfLines = 1
+        countLabel.usesSingleLineMode = true
+        countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        countLabel.isHidden = true
+
+        scanDotView.wantsLayer = true
+        scanDotView.layer?.cornerRadius = 2.0
+        scanDotView.translatesAutoresizingMaskIntoConstraints = false
+        scanDotView.isHidden = true
+        NSLayoutConstraint.activate([
+            scanDotView.widthAnchor.constraint(equalToConstant: 4),
+            scanDotView.heightAnchor.constraint(equalToConstant: 4)
+        ])
+
+        stackView.addArrangedSubview(iconView)
+        stackView.addArrangedSubview(countLabel)
+        stackView.addArrangedSubview(scanDotView)
+        addSubview(stackView)
+
+        let leading = stackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5)
+        let trailing = stackView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5)
+        self.leadingConstraint = leading
+        self.trailingConstraint = trailing
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 26),
+            heightAnchor.constraint(equalToConstant: 26),
+            stackView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            leading,
+            trailing
+        ])
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func configure(
+        uncoveredCount: Int,
+        highRiskCount: Int,
+        isScanning: Bool,
+        isHighlighting: Bool
+    ) {
+        currentCount = uncoveredCount
+        currentHighCount = highRiskCount
+        currentIsScanning = isScanning
+        currentIsHighlighting = isHighlighting
+
+        let symbol = uncoveredCount > 0 ? "lock.shield.fill" : "lock.shield"
+        if currentSymbolName != symbol {
+            currentSymbolName = symbol
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Smart Redact") {
+                iconView.image = img.withSymbolConfiguration(Self.symbolConfig) ?? img
+            }
+        }
+
+        if uncoveredCount > 0 {
+            countLabel.stringValue = "\(uncoveredCount)"
+            countLabel.isHidden = false
+            scanDotView.isHidden = true
+            leadingConstraint?.constant = 6
+            trailingConstraint?.constant = -6
+        } else {
+            countLabel.stringValue = ""
+            countLabel.isHidden = true
+            scanDotView.isHidden = !isScanning
+            leadingConstraint?.constant = 5
+            trailingConstraint?.constant = -5
+        }
+
+        if uncoveredCount > 0 {
+            toolTip = "Smart Redact — \(uncoveredCount) detected (R)"
+        } else if isScanning {
+            toolTip = "Scanning for sensitive text… (R)"
+        } else {
+            toolTip = "Smart Redact (R)"
+        }
+
+        applyAppearance()
+        invalidateIntrinsicContentSize()
+    }
+
+    private func applyAppearance() {
+        let badgeTint: NSColor = currentHighCount > 0 ? .systemRed : .systemOrange
+
+        let foreground: NSColor
+        let background: NSColor
+        if currentIsHighlighting {
+            foreground = .white
+            background = currentCount > 0 ? badgeTint : .controlAccentColor
+        } else if currentCount > 0 {
+            foreground = badgeTint
+            background = badgeTint.withAlphaComponent(0.14)
+        } else {
+            foreground = NSColor.labelColor.withAlphaComponent(currentIsScanning ? 0.55 : 1.0)
+            background = .clear
+        }
+
+        iconView.contentTintColor = foreground
+        countLabel.textColor = foreground
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = background.cgColor
+            scanDotView.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.75).cgColor
+        }
+    }
+}
+
+// MARK: - Pure AppKit Floating Toolbar Content View
+
+@MainActor
+internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
+    private static let lineWidthChoices: [(width: CGFloat, dotSize: CGFloat, label: String)] = [
+        (2.0, 5.0, "Thin (2pt)"),
+        (4.0, 8.0, "Medium (4pt)"),
+        (7.0, 11.0, "Thick (7pt)")
+    ]
+
+    private static let fixedToolSpecs: [(tool: AnnotationTool, symbol: String, tooltip: String)] = [
+        (.select, "cursorarrow", "Select (1)"),
+        (.rectangle, "rectangle", "Rectangle (2)"),
+        (.ellipse, "circle", "Ellipse (3)"),
+        (.arrow, "arrow.up.right", "Arrow (4)"),
+        (.stepBadge, "1.circle", "Step Badge (5)"),
+        (.highlighter, "highlighter", "Highlighter (6)"),
+        (.text, "textformat", "Text (7)")
+    ]
 
     var onSelectTool: ((AnnotationTool) -> Void)?
     var onSelectColor: ((RGBAColor) -> Void)?
@@ -423,472 +853,567 @@ private final class FloatingToolbarViewModel: ObservableObject {
     var onCopy: (() -> Void)?
     var onFinish: (() -> Void)?
 
-    init(state: AnnotationToolbarState) {
-        self.state = state
+    private var toolbarState: AnnotationToolbarState
+
+    private let rootStack = NSStackView()
+
+    // High-risk confirmation bar
+    private let highRiskGuardContainer = NSView()
+    private let highRiskWarningIcon = NSImageView()
+    private let highRiskWarningLabel = NSTextField(labelWithString: "")
+    private let redactAndProceedButton = ToolbarPillButton(horizontalPadding: 9, verticalPadding: 4, isCapsule: true)
+    private let proceedAnywayButton = ToolbarPillButton(horizontalPadding: 8, verticalPadding: 4, isCapsule: true)
+    private let cancelGuardButton = ToolbarPillButton(horizontalPadding: 6, verticalPadding: 4, isCapsule: false, cornerRadius: 5)
+    private let highRiskDivider = NSView()
+
+    // Main row
+    private let toolbarRow = NSStackView()
+    private var toolButtons: [AnnotationTool: ToolbarIconButton] = [:]
+    private let spotlightLoupeButton = ToolbarIconButton(frame: .zero)
+    private let redactionToolButton = ToolbarIconButton(frame: .zero)
+
+    private var colorSwatchButtons: [ColorSwatchButton] = []
+    private var lineWidthButtons: [LineWidthButton] = []
+
+    // Contextual controls
+    private let fillToggleButton = ToolbarIconButton(frame: .zero)
+    private let capsuleToggleButton = ToolbarIconButton(frame: .zero)
+    private let redactionStyleContainer = NSView()
+    private var redactionStyleButtons: [(style: RedactionStyle, title: String, button: ToolbarPillButton)] = []
+
+    // History, smart tools, actions
+    private let undoButton = ToolbarIconButton(frame: .zero)
+    private let redoButton = ToolbarIconButton(frame: .zero)
+    private let smartRedactButton = SmartRedactButton(frame: .zero)
+    private let ocrButton = ToolbarIconButton(frame: .zero)
+    private let pinButton = ToolbarIconButton(frame: .zero)
+    private let saveButton = ToolbarIconButton(frame: .zero)
+    private let copyButton = ToolbarIconButton(frame: .zero)
+    private let doneButton = ToolbarIconButton(frame: .zero)
+
+    private var verticalDividers: [NSView] = []
+
+    // Test-inspection accessors (internal)
+    internal var isHighRiskGuardVisible: Bool { !highRiskGuardContainer.isHidden }
+    internal var isFillToggleVisible: Bool { !fillToggleButton.isHidden }
+    internal var isCapsuleToggleVisible: Bool { !capsuleToggleButton.isHidden }
+    internal var isRedactionStylePickerVisible: Bool { !redactionStyleContainer.isHidden }
+    internal var isPinButtonVisible: Bool { !pinButton.isHidden }
+    internal var isDoneButtonVisible: Bool { !doneButton.isHidden }
+    internal var isUndoEnabled: Bool { undoButton.isEnabled }
+    internal var isRedoEnabled: Bool { redoButton.isEnabled }
+
+    init(initialState: AnnotationToolbarState) {
+        self.toolbarState = initialState
+        super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 40))
+        configureViewHierarchy()
+        apply(state: initialState)
     }
-}
 
-private struct FloatingToolbarContentView: View {
-    private static let lineWidthChoices: [(width: CGFloat, dotSize: CGFloat, label: String)] = [
-        (2.0, 5.0, "Thin (2pt)"),
-        (4.0, 8.0, "Medium (4pt)"),
-        (7.0, 11.0, "Thick (7pt)")
-    ]
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
 
-    @ObservedObject var viewModel: FloatingToolbarViewModel
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyDynamicLayerColors()
+    }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            if let prompt = viewModel.state.highRiskGuardPrompt {
-                highRiskGuardBar(prompt: prompt)
-                Rectangle()
-                    .fill(Color.primary.opacity(0.14))
-                    .frame(height: 1)
-            }
+    func apply(state: AnnotationToolbarState) {
+        self.toolbarState = state
 
-            HStack(spacing: 4) {
-                toolButtonsSection
-                toolbarDivider
-                styleControlsSection
-                contextualControlsSection
-                toolbarDivider
-                historySection
-                toolbarDivider
-                smartToolsSection
-                toolbarDivider
-                actionsSection
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+        // 1. High-risk confirmation bar
+        if let prompt = state.highRiskGuardPrompt {
+            let count = prompt.uncoveredHighRiskCount
+            let noun = count == 1 ? "secret" : "secrets"
+            highRiskWarningLabel.stringValue = "Detected \(count) unredacted \(noun)"
+            let primaryTitle = prompt.pendingAction == .copy ? "Redact & Copy (⏎)" : "Redact & Save (⏎)"
+            let secondaryTitle = prompt.pendingAction == .copy ? "Copy Anyway (⇧⏎)" : "Save Anyway (⇧⏎)"
+
+            redactAndProceedButton.configure(
+                title: primaryTitle,
+                font: .systemFont(ofSize: 11, weight: .semibold),
+                textColor: .white,
+                fillStyle: .accent
+            )
+            proceedAnywayButton.configure(
+                title: secondaryTitle,
+                font: .systemFont(ofSize: 11, weight: .medium),
+                textColor: .labelColor,
+                fillStyle: .subtle
+            )
+            cancelGuardButton.configure(
+                title: "Cancel (Esc)",
+                font: .systemFont(ofSize: 11, weight: .medium),
+                textColor: .secondaryLabelColor,
+                fillStyle: .clear
+            )
+            highRiskGuardContainer.isHidden = false
+            highRiskDivider.isHidden = false
+        } else {
+            highRiskGuardContainer.isHidden = true
+            highRiskDivider.isHidden = true
         }
-        .fixedSize()
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
-        )
-    }
 
-    private func highRiskGuardBar(prompt: HighRiskGuardPrompt) -> some View {
-        let count = prompt.uncoveredHighRiskCount
-        let noun = count == 1 ? "secret" : "secrets"
-        let primaryTitle = prompt.pendingAction == .copy ? "Redact & Copy (⏎)" : "Redact & Save (⏎)"
-        let secondaryTitle = prompt.pendingAction == .copy ? "Copy Anyway (⇧⏎)" : "Save Anyway (⇧⏎)"
-
-        return HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.red)
-
-            Text("Detected \(count) unredacted \(noun)")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.primary)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            Button {
-                viewModel.onConfirmRedactAndProceed?()
-            } label: {
-                Text(primaryTitle)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor, in: Capsule(style: .continuous))
-                    .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                viewModel.onConfirmProceedWithoutRedacting?()
-            } label: {
-                Text(secondaryTitle)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.primary.opacity(0.10), in: Capsule(style: .continuous))
-                    .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                viewModel.onCancelHighRiskGuard?()
-            } label: {
-                Text("Cancel (Esc)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.11))
-    }
-
-    private var smartToolsSection: some View {
-        HStack(spacing: 2) {
-            smartRedactButton
-
-            ToolbarIconButton(
-                systemImage: "text.viewfinder",
-                isActive: false,
+        // 2. Tool buttons 1-9
+        for spec in Self.fixedToolSpecs {
+            toolButtons[spec.tool]?.configure(
+                symbol: spec.symbol,
+                isActive: state.activeTool == spec.tool,
                 isEnabled: true,
                 isAccentAction: false,
-                tooltip: "Extract Text via OCR (O)"
-            ) {
-                viewModel.onOCR?()
-            }
-        }
-    }
-
-    private var smartRedactButton: some View {
-        let count = viewModel.state.uncoveredRedactionCount
-        let highCount = viewModel.state.uncoveredHighRiskCount
-        let isScanning = viewModel.state.isScanningRedactions
-        let isHighlighting = viewModel.state.isHighlightingUncoveredCandidates
-
-        let symbol = count > 0 ? "lock.shield.fill" : "lock.shield"
-        let badgeTint: Color = highCount > 0 ? .red : .orange
-
-        let foreground: Color
-        let background: Color
-        if isHighlighting {
-            foreground = .white
-            background = count > 0 ? badgeTint : Color.accentColor
-        } else if count > 0 {
-            foreground = badgeTint
-            background = badgeTint.opacity(0.14)
-        } else {
-            foreground = Color.primary.opacity(isScanning ? 0.55 : 1.0)
-            background = .clear
-        }
-
-        let tooltip: String
-        if count > 0 {
-            tooltip = "Smart Redact — \(count) detected (R)"
-        } else if isScanning {
-            tooltip = "Scanning for sensitive text… (R)"
-        } else {
-            tooltip = "Smart Redact (R)"
-        }
-
-        return Button {
-            viewModel.onSmartRedact?()
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .medium))
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                }
-            }
-            .foregroundStyle(foreground)
-            .padding(.horizontal, count > 0 ? 6 : 0)
-            .frame(minWidth: 26, minHeight: 26)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(background)
+                tooltip: spec.tooltip
             )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help(tooltip)
-    }
 
-    // MARK: - Sections
-
-    private var toolButtonsSection: some View {
-        HStack(spacing: 2) {
-            toolButton(tool: .select, symbol: "cursorarrow", tooltip: "Select (1)")
-            toolButton(tool: .rectangle, symbol: "rectangle", tooltip: "Rectangle (2)")
-            toolButton(tool: .ellipse, symbol: "circle", tooltip: "Ellipse (3)")
-            toolButton(tool: .arrow, symbol: "arrow.up.right", tooltip: "Arrow (4)")
-            toolButton(tool: .stepBadge, symbol: "1.circle", tooltip: "Step Badge (5)")
-            toolButton(tool: .highlighter, symbol: "highlighter", tooltip: "Highlighter (6)")
-            toolButton(tool: .text, symbol: "textformat", tooltip: "Text (7)")
-            spotlightLoupeButton
-            toolButton(tool: .redaction, symbol: "eye.slash", tooltip: "Redaction (9)")
-        }
-    }
-
-    private var spotlightLoupeButton: some View {
-        let isLoupe = viewModel.state.activeTool == .loupe
-        let isActive = viewModel.state.activeTool == .spotlight || isLoupe
-        let symbol = isLoupe ? "plus.magnifyingglass" : "flashlight.on.fill"
-        let tooltip = isLoupe ? "Loupe — press 8 for Spotlight (8)" : "Spotlight — press 8 for Loupe (8)"
-
-        return ToolbarIconButton(
-            systemImage: symbol,
-            isActive: isActive,
+        let isLoupe = state.activeTool == .loupe
+        let isSpotlightOrLoupe = state.activeTool == .spotlight || isLoupe
+        spotlightLoupeButton.configure(
+            symbol: isLoupe ? "plus.magnifyingglass" : "flashlight.on.fill",
+            isActive: isSpotlightOrLoupe,
             isEnabled: true,
             isAccentAction: false,
-            tooltip: tooltip
-        ) {
-            if let next = AnnotationTool.fromShortcutDigit(8, currentTool: viewModel.state.activeTool) {
-                viewModel.onSelectTool?(next)
-            }
+            tooltip: isLoupe ? "Loupe — press 8 for Spotlight (8)" : "Spotlight — press 8 for Loupe (8)"
+        )
+
+        redactionToolButton.configure(
+            symbol: "eye.slash",
+            isActive: state.activeTool == .redaction,
+            isEnabled: true,
+            isAccentAction: false,
+            tooltip: "Redaction (9)"
+        )
+
+        // 3. Color swatches & line widths
+        for swatch in colorSwatchButtons {
+            swatch.setSelected(state.strokeColor == swatch.swatchColor)
         }
-    }
-
-    private var styleControlsSection: some View {
-        HStack(spacing: 5) {
-            HStack(spacing: 4) {
-                ForEach(Array(RGBAColor.defaultPalette.enumerated()), id: \.offset) { _, color in
-                    colorSwatchButton(color)
-                }
-            }
-
-            HStack(spacing: 2) {
-                ForEach(Self.lineWidthChoices, id: \.width) { choice in
-                    lineWidthButton(width: choice.width, dotSize: choice.dotSize, tooltip: choice.label)
-                }
-            }
+        for widthButton in lineWidthButtons {
+            widthButton.setSelected(abs(state.lineWidth - widthButton.lineWidthValue) < 0.75)
         }
-    }
 
-    @ViewBuilder
-    private var contextualControlsSection: some View {
-        let contextualTool = viewModel.state.selectedPayloadKind ?? viewModel.state.activeTool
+        // 4. Contextual controls (visibility toggled via isHidden — zero view rebuild churn)
+        let contextualTool = state.selectedPayloadKind ?? state.activeTool
         switch contextualTool {
         case .rectangle, .ellipse:
-            ToolbarIconButton(
-                systemImage: viewModel.state.filled ? "square.fill" : "square",
-                isActive: viewModel.state.filled,
+            fillToggleButton.configure(
+                symbol: state.filled ? "square.fill" : "square",
+                isActive: state.filled,
                 isEnabled: true,
                 isAccentAction: false,
                 tooltip: "Toggle Fill"
-            ) {
-                viewModel.onToggleFilled?()
-            }
+            )
+            fillToggleButton.isHidden = false
+            capsuleToggleButton.isHidden = true
+            redactionStyleContainer.isHidden = true
 
         case .text:
-            ToolbarIconButton(
-                systemImage: viewModel.state.textCapsuleBackground ? "capsule.fill" : "capsule",
-                isActive: viewModel.state.textCapsuleBackground,
+            capsuleToggleButton.configure(
+                symbol: state.textCapsuleBackground ? "capsule.fill" : "capsule",
+                isActive: state.textCapsuleBackground,
                 isEnabled: true,
                 isAccentAction: false,
                 tooltip: "Toggle Text Capsule"
-            ) {
-                viewModel.onToggleTextCapsule?()
-            }
+            )
+            fillToggleButton.isHidden = true
+            capsuleToggleButton.isHidden = false
+            redactionStyleContainer.isHidden = true
 
         case .redaction:
-            HStack(spacing: 2) {
-                redactionStylePill(.smartFill, title: "Smart")
-                redactionStylePill(.pixelate, title: "Mosaic")
-                redactionStylePill(.blur, title: "Blur")
+            for entry in redactionStyleButtons {
+                let selected = (state.redactionStyle == entry.style)
+                entry.button.configure(
+                    title: entry.title,
+                    font: .systemFont(ofSize: 11, weight: selected ? .semibold : .medium),
+                    textColor: selected ? .white : .labelColor,
+                    fillStyle: selected ? .accent : .clear
+                )
             }
-            .padding(2)
-            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            fillToggleButton.isHidden = true
+            capsuleToggleButton.isHidden = true
+            redactionStyleContainer.isHidden = false
 
         default:
-            EmptyView()
+            fillToggleButton.isHidden = true
+            capsuleToggleButton.isHidden = true
+            redactionStyleContainer.isHidden = true
         }
-    }
 
-    private var historySection: some View {
-        HStack(spacing: 2) {
-            ToolbarIconButton(
-                systemImage: "arrow.uturn.backward",
-                isActive: false,
-                isEnabled: viewModel.state.canUndo,
-                isAccentAction: false,
-                tooltip: "Undo (⌘Z)"
-            ) {
-                viewModel.onUndo?()
-            }
+        // 5. History
+        undoButton.configure(
+            symbol: "arrow.uturn.backward",
+            isActive: false,
+            isEnabled: state.canUndo,
+            isAccentAction: false,
+            tooltip: "Undo (⌘Z)"
+        )
+        redoButton.configure(
+            symbol: "arrow.uturn.forward",
+            isActive: false,
+            isEnabled: state.canRedo,
+            isAccentAction: false,
+            tooltip: "Redo (⇧⌘Z)"
+        )
 
-            ToolbarIconButton(
-                systemImage: "arrow.uturn.forward",
-                isActive: false,
-                isEnabled: viewModel.state.canRedo,
-                isAccentAction: false,
-                tooltip: "Redo (⇧⌘Z)"
-            ) {
-                viewModel.onRedo?()
-            }
-        }
-    }
-
-    private var actionsSection: some View {
-        HStack(spacing: 2) {
-            if viewModel.state.mode == .captureSelection {
-                ToolbarIconButton(
-                    systemImage: "pin",
-                    isActive: false,
-                    isEnabled: true,
-                    isAccentAction: false,
-                    tooltip: "Pin to Screen (T)"
-                ) {
-                    viewModel.onPin?()
-                }
-            }
-
-            ToolbarIconButton(
-                systemImage: "square.and.arrow.down",
-                isActive: false,
-                isEnabled: true,
-                isAccentAction: false,
-                tooltip: "Save PNG (⌘S)"
-            ) {
-                viewModel.onSave?()
-            }
-
-            ToolbarIconButton(
-                systemImage: "doc.on.doc",
-                isActive: false,
-                isEnabled: true,
-                isAccentAction: viewModel.state.mode == .captureSelection,
-                tooltip: viewModel.state.mode == .captureSelection ? "Copy (⌘C / Return)" : "Copy (⌘C)"
-            ) {
-                viewModel.onCopy?()
-            }
-
-            if viewModel.state.mode == .pinEditing {
-                ToolbarIconButton(
-                    systemImage: "checkmark.circle.fill",
-                    isActive: false,
-                    isEnabled: true,
-                    isAccentAction: true,
-                    tooltip: "Done (E / Return)"
-                ) {
-                    viewModel.onFinish?()
-                }
-            }
-        }
-    }
-
-    private var toolbarDivider: some View {
-        Rectangle()
-            .fill(Color.primary.opacity(0.16))
-            .frame(width: 1, height: 18)
-            .padding(.horizontal, 2)
-    }
-
-    // MARK: - Subcomponents
-
-    private func toolButton(tool: AnnotationTool, symbol: String, tooltip: String) -> some View {
-        ToolbarIconButton(
-            systemImage: symbol,
-            isActive: viewModel.state.activeTool == tool,
+        // 6. Smart Redact & OCR
+        smartRedactButton.configure(
+            uncoveredCount: state.uncoveredRedactionCount,
+            highRiskCount: state.uncoveredHighRiskCount,
+            isScanning: state.isScanningRedactions,
+            isHighlighting: state.isHighlightingUncoveredCandidates
+        )
+        ocrButton.configure(
+            symbol: "text.viewfinder",
+            isActive: false,
             isEnabled: true,
             isAccentAction: false,
-            tooltip: tooltip
-        ) {
-            viewModel.onSelectTool?(tool)
-        }
+            tooltip: "Extract Text via OCR (O)"
+        )
+
+        // 7. Actions
+        pinButton.configure(
+            symbol: "pin",
+            isActive: false,
+            isEnabled: true,
+            isAccentAction: false,
+            tooltip: "Pin to Screen (T)"
+        )
+        pinButton.isHidden = (state.mode != .captureSelection)
+
+        saveButton.configure(
+            symbol: "square.and.arrow.down",
+            isActive: false,
+            isEnabled: true,
+            isAccentAction: false,
+            tooltip: "Save PNG (⌘S)"
+        )
+
+        copyButton.configure(
+            symbol: "doc.on.doc",
+            isActive: false,
+            isEnabled: true,
+            isAccentAction: state.mode == .captureSelection,
+            tooltip: state.mode == .captureSelection ? "Copy (⌘C / Return)" : "Copy (⌘C)"
+        )
+
+        doneButton.configure(
+            symbol: "checkmark.circle.fill",
+            isActive: false,
+            isEnabled: true,
+            isAccentAction: true,
+            tooltip: "Done (E / Return)"
+        )
+        doneButton.isHidden = (state.mode != .pinEditing)
+
+        invalidateIntrinsicContentSize()
     }
 
-    private func colorSwatchButton(_ color: RGBAColor) -> some View {
-        let isSelected = viewModel.state.strokeColor == color
-        let swatchColor = Color(red: color.red, green: color.green, blue: color.blue, opacity: color.alpha)
+    func computeFittingSize() -> CGSize {
+        layoutSubtreeIfNeeded()
+        let size = rootStack.fittingSize
+        let width = (size.width.isFinite && size.width > 10) ? ceil(size.width) : 640
+        let height = (size.height.isFinite && size.height > 10) ? ceil(size.height) : 40
+        return CGSize(width: width, height: height)
+    }
 
-        return Button {
-            viewModel.onSelectColor?(color)
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(swatchColor)
-                    .frame(width: 12, height: 12)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.primary.opacity(0.28), lineWidth: 0.75)
-                    )
-                if isSelected {
-                    Circle()
-                        .strokeBorder(Color.accentColor, lineWidth: 1.75)
-                        .frame(width: 17, height: 17)
-                }
+    // MARK: - Test Helper Trigger
+
+    internal func simulateSpotlightLoupeClick() {
+        spotlightLoupeButton.performClick(nil)
+    }
+
+    // MARK: - View Hierarchy Setup
+
+    private func configureViewHierarchy() {
+        material = .popover
+        blendingMode = .behindWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.75
+
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 0
+        rootStack.detachesHiddenViews = true
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rootStack)
+
+        NSLayoutConstraint.activate([
+            rootStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rootStack.topAnchor.constraint(equalTo: topAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        buildHighRiskGuardRow()
+        buildMainToolbarRow()
+        applyDynamicLayerColors()
+    }
+
+    private func buildHighRiskGuardRow() {
+        highRiskGuardContainer.wantsLayer = true
+        highRiskGuardContainer.translatesAutoresizingMaskIntoConstraints = false
+        highRiskGuardContainer.isHidden = true
+
+        let guardStack = NSStackView()
+        guardStack.orientation = .horizontal
+        guardStack.alignment = .centerY
+        guardStack.spacing = 8
+        guardStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        guardStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let warnConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        if let icon = NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: "Warning") {
+            highRiskWarningIcon.image = icon.withSymbolConfiguration(warnConfig) ?? icon
+        }
+        highRiskWarningIcon.contentTintColor = .systemRed
+        highRiskWarningIcon.setContentHuggingPriority(.required, for: .horizontal)
+        highRiskWarningIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        highRiskWarningLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        highRiskWarningLabel.textColor = .labelColor
+        highRiskWarningLabel.lineBreakMode = .byTruncatingTail
+        highRiskWarningLabel.maximumNumberOfLines = 1
+        highRiskWarningLabel.usesSingleLineMode = true
+        highRiskWarningLabel.setContentHuggingPriority(.required, for: .horizontal)
+        highRiskWarningLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        spacer.widthAnchor.constraint(greaterThanOrEqualToConstant: 4).isActive = true
+
+        redactAndProceedButton.onPress = { [weak self] in
+            self?.onConfirmRedactAndProceed?()
+        }
+        proceedAnywayButton.onPress = { [weak self] in
+            self?.onConfirmProceedWithoutRedacting?()
+        }
+        cancelGuardButton.onPress = { [weak self] in
+            self?.onCancelHighRiskGuard?()
+        }
+
+        guardStack.addArrangedSubview(highRiskWarningIcon)
+        guardStack.addArrangedSubview(highRiskWarningLabel)
+        guardStack.addArrangedSubview(spacer)
+        guardStack.addArrangedSubview(redactAndProceedButton)
+        guardStack.addArrangedSubview(proceedAnywayButton)
+        guardStack.addArrangedSubview(cancelGuardButton)
+        highRiskGuardContainer.addSubview(guardStack)
+
+        NSLayoutConstraint.activate([
+            guardStack.leadingAnchor.constraint(equalTo: highRiskGuardContainer.leadingAnchor),
+            guardStack.trailingAnchor.constraint(equalTo: highRiskGuardContainer.trailingAnchor),
+            guardStack.topAnchor.constraint(equalTo: highRiskGuardContainer.topAnchor),
+            guardStack.bottomAnchor.constraint(equalTo: highRiskGuardContainer.bottomAnchor)
+        ])
+
+        highRiskDivider.wantsLayer = true
+        highRiskDivider.translatesAutoresizingMaskIntoConstraints = false
+        highRiskDivider.isHidden = true
+        highRiskDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+        rootStack.addArrangedSubview(highRiskGuardContainer)
+        rootStack.addArrangedSubview(highRiskDivider)
+
+        NSLayoutConstraint.activate([
+            highRiskGuardContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            highRiskDivider.widthAnchor.constraint(equalTo: rootStack.widthAnchor)
+        ])
+    }
+
+    private func buildMainToolbarRow() {
+        toolbarRow.orientation = .horizontal
+        toolbarRow.alignment = .centerY
+        toolbarRow.spacing = 4
+        toolbarRow.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+        toolbarRow.detachesHiddenViews = true
+        toolbarRow.translatesAutoresizingMaskIntoConstraints = false
+
+        // 1. Tool buttons (1-9)
+        let toolStack = makeHorizontalStack(spacing: 2)
+        for spec in Self.fixedToolSpecs {
+            let button = ToolbarIconButton(frame: .zero)
+            let tool = spec.tool
+            button.onPress = { [weak self] in
+                self?.onSelectTool?(tool)
             }
-            .frame(width: 18, height: 22)
-            .contentShape(Rectangle())
+            toolButtons[tool] = button
+            toolStack.addArrangedSubview(button)
         }
-        .buttonStyle(.plain)
+
+        spotlightLoupeButton.onPress = { [weak self] in
+            guard let self else { return }
+            if let next = AnnotationTool.fromShortcutDigit(8, currentTool: self.toolbarState.activeTool) {
+                self.onSelectTool?(next)
+            }
+        }
+        toolStack.addArrangedSubview(spotlightLoupeButton)
+
+        redactionToolButton.onPress = { [weak self] in
+            self?.onSelectTool?(.redaction)
+        }
+        toolStack.addArrangedSubview(redactionToolButton)
+
+        // 2. Style controls (8 colors + 3 line widths)
+        let styleStack = makeHorizontalStack(spacing: 5)
+        let colorStack = makeHorizontalStack(spacing: 4)
+        for color in RGBAColor.defaultPalette {
+            let swatch = ColorSwatchButton(color: color)
+            swatch.onPress = { [weak self] in
+                self?.onSelectColor?(color)
+            }
+            colorSwatchButtons.append(swatch)
+            colorStack.addArrangedSubview(swatch)
+        }
+        let widthStack = makeHorizontalStack(spacing: 2)
+        for choice in Self.lineWidthChoices {
+            let btn = LineWidthButton(width: choice.width, dotSize: choice.dotSize, tooltip: choice.label)
+            let width = choice.width
+            btn.onPress = { [weak self] in
+                self?.onSelectLineWidth?(width)
+            }
+            lineWidthButtons.append(btn)
+            widthStack.addArrangedSubview(btn)
+        }
+        styleStack.addArrangedSubview(colorStack)
+        styleStack.addArrangedSubview(widthStack)
+
+        // 3. Contextual controls
+        fillToggleButton.onPress = { [weak self] in
+            self?.onToggleFilled?()
+        }
+        capsuleToggleButton.onPress = { [weak self] in
+            self?.onToggleTextCapsule?()
+        }
+
+        redactionStyleContainer.wantsLayer = true
+        redactionStyleContainer.layer?.cornerRadius = 7
+        redactionStyleContainer.layer?.masksToBounds = true
+        redactionStyleContainer.translatesAutoresizingMaskIntoConstraints = false
+        let redactionPillsStack = makeHorizontalStack(spacing: 2)
+        redactionPillsStack.edgeInsets = NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2)
+        let styleSpecs: [(RedactionStyle, String)] = [
+            (.smartFill, "Smart"),
+            (.pixelate, "Mosaic"),
+            (.blur, "Blur")
+        ]
+        for (style, title) in styleSpecs {
+            let pill = ToolbarPillButton(horizontalPadding: 6, verticalPadding: 3, isCapsule: false, cornerRadius: 5)
+            pill.onPress = { [weak self] in
+                self?.onSelectRedactionStyle?(style)
+            }
+            redactionStyleButtons.append((style: style, title: title, button: pill))
+            redactionPillsStack.addArrangedSubview(pill)
+        }
+        redactionStyleContainer.addSubview(redactionPillsStack)
+        NSLayoutConstraint.activate([
+            redactionPillsStack.leadingAnchor.constraint(equalTo: redactionStyleContainer.leadingAnchor),
+            redactionPillsStack.trailingAnchor.constraint(equalTo: redactionStyleContainer.trailingAnchor),
+            redactionPillsStack.topAnchor.constraint(equalTo: redactionStyleContainer.topAnchor),
+            redactionPillsStack.bottomAnchor.constraint(equalTo: redactionStyleContainer.bottomAnchor)
+        ])
+
+        // 4. History
+        let historyStack = makeHorizontalStack(spacing: 2)
+        undoButton.onPress = { [weak self] in
+            self?.onUndo?()
+        }
+        redoButton.onPress = { [weak self] in
+            self?.onRedo?()
+        }
+        historyStack.addArrangedSubview(undoButton)
+        historyStack.addArrangedSubview(redoButton)
+
+        // 5. Smart tools
+        let smartToolsStack = makeHorizontalStack(spacing: 2)
+        smartRedactButton.onPress = { [weak self] in
+            self?.onSmartRedact?()
+        }
+        ocrButton.onPress = { [weak self] in
+            self?.onOCR?()
+        }
+        smartToolsStack.addArrangedSubview(smartRedactButton)
+        smartToolsStack.addArrangedSubview(ocrButton)
+
+        // 6. Actions
+        let actionsStack = makeHorizontalStack(spacing: 2)
+        pinButton.onPress = { [weak self] in
+            self?.onPin?()
+        }
+        saveButton.onPress = { [weak self] in
+            self?.onSave?()
+        }
+        copyButton.onPress = { [weak self] in
+            self?.onCopy?()
+        }
+        doneButton.onPress = { [weak self] in
+            self?.onFinish?()
+        }
+        actionsStack.addArrangedSubview(pinButton)
+        actionsStack.addArrangedSubview(saveButton)
+        actionsStack.addArrangedSubview(copyButton)
+        actionsStack.addArrangedSubview(doneButton)
+
+        toolbarRow.addArrangedSubview(toolStack)
+        toolbarRow.addArrangedSubview(makeVerticalDivider())
+        toolbarRow.addArrangedSubview(styleStack)
+        toolbarRow.addArrangedSubview(fillToggleButton)
+        toolbarRow.addArrangedSubview(capsuleToggleButton)
+        toolbarRow.addArrangedSubview(redactionStyleContainer)
+        toolbarRow.addArrangedSubview(makeVerticalDivider())
+        toolbarRow.addArrangedSubview(historyStack)
+        toolbarRow.addArrangedSubview(makeVerticalDivider())
+        toolbarRow.addArrangedSubview(smartToolsStack)
+        toolbarRow.addArrangedSubview(makeVerticalDivider())
+        toolbarRow.addArrangedSubview(actionsStack)
+
+        rootStack.addArrangedSubview(toolbarRow)
     }
 
-    private func lineWidthButton(width: CGFloat, dotSize: CGFloat, tooltip: String) -> some View {
-        let isSelected = abs(viewModel.state.lineWidth - width) < 0.75
-
-        return Button {
-            viewModel.onSelectLineWidth?(width)
-        } label: {
-            Circle()
-                .fill(isSelected ? Color.white : Color.primary.opacity(0.85))
-                .frame(width: dotSize, height: dotSize)
-                .frame(width: 22, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isSelected ? Color.accentColor : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(tooltip)
+    private func makeHorizontalStack(spacing: CGFloat) -> NSStackView {
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = spacing
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
     }
 
-    private func redactionStylePill(_ style: RedactionStyle, title: String) -> some View {
-        let isSelected = viewModel.state.redactionStyle == style
-
-        return Button {
-            viewModel.onSelectRedactionStyle?(style)
-        } label: {
-            Text(title)
-                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isSelected ? Color.accentColor : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct ToolbarIconButton: View {
-    let systemImage: String
-    let isActive: Bool
-    let isEnabled: Bool
-    let isAccentAction: Bool
-    let tooltip: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(foregroundColor)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(backgroundColor)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1.0 : 0.35)
-        .help(tooltip)
+    private func makeVerticalDivider() -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        let line = NSView()
+        line.wantsLayer = true
+        line.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(line)
+        NSLayoutConstraint.activate([
+            container.widthAnchor.constraint(equalToConstant: 5),
+            container.heightAnchor.constraint(equalToConstant: 18),
+            line.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            line.topAnchor.constraint(equalTo: container.topAnchor),
+            line.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            line.widthAnchor.constraint(equalToConstant: 1)
+        ])
+        verticalDividers.append(line)
+        return container
     }
 
-    private var foregroundColor: Color {
-        if isActive || isAccentAction {
-            return .white
+    private func applyDynamicLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            highRiskGuardContainer.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.11).cgColor
+            highRiskDivider.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            redactionStyleContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            let dividerColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
+            for line in verticalDividers {
+                line.layer?.backgroundColor = dividerColor
+            }
         }
-        return .primary
-    }
-
-    private var backgroundColor: Color {
-        if isActive || isAccentAction {
-            return .accentColor
-        }
-        return .clear
     }
 }

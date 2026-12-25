@@ -3,6 +3,7 @@ import CanvasModel
 import CanvasRender
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 @MainActor
 protocol PinPanelDelegate: AnyObject {
@@ -29,6 +30,10 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
     private var annotationCanvasView: AnnotationCanvasView?
     private var toolbarPanel: FloatingToolbarPanel?
     private var lastLogicalSize: CGSize
+    private var shadowInvalidationTask: Task<Void, Never>?
+    private var hasAppliedInitialItem: Bool = false
+    private var lastAppliedCollapsed: Bool = false
+    private var lastAppliedEditing: Bool = false
     nonisolated(unsafe) private var backingObserver: (any NSObjectProtocol)?
 
     init(item: PinItem) {
@@ -119,6 +124,10 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
     func apply(item: PinItem) {
         var effectiveItem = item
 
+        let needsImmediateShadow = !hasAppliedInitialItem
+            || (lastAppliedCollapsed != effectiveItem.isCollapsed)
+            || (lastAppliedEditing != effectiveItem.isEditing)
+
         let targetFrame = item.lastFrameOnScreen.standardized
         if targetFrame.width.isFinite, targetFrame.height.isFinite,
            targetFrame.width > 0, targetFrame.height > 0 {
@@ -141,16 +150,40 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
             }
             pinContentView.update(item: effectiveItem)
         }
-        invalidateShadow()
+
+        hasAppliedInitialItem = true
+        lastAppliedCollapsed = effectiveItem.isCollapsed
+        lastAppliedEditing = effectiveItem.isEditing
+
+        if needsImmediateShadow {
+            shadowInvalidationTask?.cancel()
+            shadowInvalidationTask = nil
+            invalidateShadow()
+        } else {
+            scheduleDebouncedShadowInvalidation()
+        }
     }
 
     func invalidate() {
+        shadowInvalidationTask?.cancel()
+        shadowInvalidationTask = nil
         exitEditMode(commitAndSync: false)
+        pinContentView.teardown()
         if let observer = backingObserver {
             NotificationCenter.default.removeObserver(observer)
             backingObserver = nil
         }
         pinDelegate = nil
+    }
+
+    private func scheduleDebouncedShadowInvalidation() {
+        shadowInvalidationTask?.cancel()
+        shadowInvalidationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self else { return }
+            self.shadowInvalidationTask = nil
+            self.invalidateShadow()
+        }
     }
 
     private func enterEditMode(with item: PinItem) {
@@ -224,7 +257,9 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
             }
         }
         toolbarPanel?.position(near: frame)
-        pinContentView.needsDisplay = true
+        pinContentView.syncBackingProperties()
+        shadowInvalidationTask?.cancel()
+        shadowInvalidationTask = nil
         invalidateShadow()
     }
 
@@ -354,6 +389,10 @@ final class PinContentView: NSView {
     private var dragStartWindowOrigin: CGPoint?
     private var hoverTrackingArea: NSTrackingArea?
 
+    private let clipLayer = CALayer()
+    private let imageLayer = CALayer()
+    private let borderLayer = CAShapeLayer()
+
     private var pinPanel: PinPanel? {
         window as? PinPanel
     }
@@ -362,7 +401,9 @@ final class PinContentView: NSView {
         self.item = item
         super.init(frame: CGRect(origin: .zero, size: item.lastFrameOnScreen.standardized.size))
         wantsLayer = true
-        layer?.backgroundColor = NSColor.clear.cgColor
+        layerContentsRedrawPolicy = .never
+        configureLayerHierarchy()
+        syncLayers()
     }
 
     @available(*, unavailable)
@@ -375,6 +416,21 @@ final class PinContentView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncLayerGeometry()
+    }
+
+    override func layout() {
+        super.layout()
+        syncLayerGeometry()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingProperties()
     }
 
     override func updateTrackingAreas() {
@@ -398,7 +454,120 @@ final class PinContentView: NSView {
             cachedCompositeImage = nil
             cachedRenderedItems = nil
         }
-        needsDisplay = true
+        syncLayers()
+    }
+
+    func syncBackingProperties() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        borderLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    func teardown() {
+        cachedCompositeImage = nil
+        cachedRenderedItems = nil
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+            hoverTrackingArea = nil
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = nil
+        borderLayer.path = nil
+        CATransaction.commit()
+    }
+
+    private func configureLayerHierarchy() {
+        guard let hostLayer = layer else { return }
+        hostLayer.backgroundColor = NSColor.clear.cgColor
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        clipLayer.masksToBounds = true
+        hostLayer.addSublayer(clipLayer)
+
+        imageLayer.magnificationFilter = .trilinear
+        imageLayer.minificationFilter = .trilinear
+        imageLayer.contentsGravity = .resize
+        clipLayer.addSublayer(imageLayer)
+
+        borderLayer.fillColor = nil
+        borderLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        hostLayer.addSublayer(borderLayer)
+
+        CATransaction.commit()
+    }
+
+    private func syncLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if item.isEditing {
+            clipLayer.isHidden = true
+            borderLayer.isHidden = true
+        } else {
+            clipLayer.isHidden = false
+            borderLayer.isHidden = false
+
+            let cornerRadius: CGFloat = item.isCollapsed ? 10.0 : 4.0
+            clipLayer.cornerRadius = cornerRadius
+            imageLayer.contentsGravity = item.isCollapsed ? .resizeAspectFill : .resize
+
+            let cgImage = resolvedDisplayImage()
+            if imageLayer.contents as AnyObject? !== cgImage as AnyObject {
+                imageLayer.contents = cgImage
+            }
+
+            if item.isClickThrough {
+                borderLayer.strokeColor = NSColor.systemOrange.withAlphaComponent(0.92).cgColor
+                borderLayer.lineWidth = 2.0
+                borderLayer.lineDashPattern = [6, 4]
+            } else {
+                borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.35).cgColor
+                borderLayer.lineWidth = 1.0
+                borderLayer.lineDashPattern = nil
+            }
+        }
+
+        applyLayerGeometryInCurrentTransaction()
+        CATransaction.commit()
+    }
+
+    private func syncLayerGeometry() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyLayerGeometryInCurrentTransaction()
+        CATransaction.commit()
+    }
+
+    private func applyLayerGeometryInCurrentTransaction() {
+        let currentBounds = bounds
+        clipLayer.frame = currentBounds
+        imageLayer.frame = clipLayer.bounds
+        borderLayer.frame = currentBounds
+
+        guard !item.isEditing, currentBounds.width > 0, currentBounds.height > 0 else {
+            borderLayer.path = nil
+            return
+        }
+
+        let cornerRadius: CGFloat = item.isCollapsed ? 10.0 : 4.0
+        let borderInset: CGFloat = item.isClickThrough ? 1.0 : 0.5
+        let borderRect = currentBounds.insetBy(dx: borderInset, dy: borderInset)
+        guard borderRect.width > 0, borderRect.height > 0 else {
+            borderLayer.path = nil
+            return
+        }
+        let borderRadius = max(0, cornerRadius - borderInset)
+        borderLayer.path = CGPath(
+            roundedRect: borderRect,
+            cornerWidth: borderRadius,
+            cornerHeight: borderRadius,
+            transform: nil
+        )
     }
 
     private func resolvedDisplayImage() -> CGImage {
@@ -418,73 +587,6 @@ final class PinContentView: NSView {
         cachedCompositeImage = rendered.cgImage
         cachedRenderedItems = items
         return rendered.cgImage
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let bounds = self.bounds
-        guard bounds.width > 0, bounds.height > 0 else { return }
-
-        ctx.clear(bounds)
-        if item.isEditing {
-            return
-        }
-
-        let cornerRadius: CGFloat = item.isCollapsed ? 10.0 : 4.0
-
-        let clipPath = CGPath(
-            roundedRect: bounds,
-            cornerWidth: cornerRadius,
-            cornerHeight: cornerRadius,
-            transform: nil
-        )
-        ctx.saveGState()
-        ctx.addPath(clipPath)
-        ctx.clip()
-        ctx.interpolationQuality = .high
-
-        let cgImage = resolvedDisplayImage()
-        if item.isCollapsed {
-            let imageSize = CGSize(width: cgImage.width, height: cgImage.height)
-            let drawRect = Self.aspectFillRect(for: imageSize, in: bounds)
-            ctx.draw(cgImage, in: drawRect)
-        } else {
-            ctx.draw(cgImage, in: bounds)
-        }
-        ctx.restoreGState()
-
-        ctx.saveGState()
-        if item.isClickThrough {
-            let borderInset: CGFloat = 1.0
-            let borderRect = bounds.insetBy(dx: borderInset, dy: borderInset)
-            let borderRadius = max(0, cornerRadius - borderInset)
-            let borderPath = CGPath(
-                roundedRect: borderRect,
-                cornerWidth: borderRadius,
-                cornerHeight: borderRadius,
-                transform: nil
-            )
-            ctx.addPath(borderPath)
-            ctx.setStrokeColor(NSColor.systemOrange.withAlphaComponent(0.92).cgColor)
-            ctx.setLineWidth(2.0)
-            ctx.setLineDash(phase: 0, lengths: [6.0, 4.0])
-            ctx.strokePath()
-        } else {
-            let borderInset: CGFloat = 0.5
-            let borderRect = bounds.insetBy(dx: borderInset, dy: borderInset)
-            let borderRadius = max(0, cornerRadius - borderInset)
-            let borderPath = CGPath(
-                roundedRect: borderRect,
-                cornerWidth: borderRadius,
-                cornerHeight: borderRadius,
-                transform: nil
-            )
-            ctx.addPath(borderPath)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor)
-            ctx.setLineWidth(1.0)
-            ctx.strokePath()
-        }
-        ctx.restoreGState()
     }
 
     // MARK: - Mouse & Scroll Events
@@ -787,23 +889,5 @@ final class PinContentView: NSView {
     @objc private func handleCloseMenuAction(_ sender: Any?) {
         guard let panel = pinPanel else { return }
         panel.pinDelegate?.pinPanelDidRequestClose(panel)
-    }
-
-    // MARK: - Helpers
-
-    private static func aspectFillRect(for imageSize: CGSize, in targetBounds: CGRect) -> CGRect {
-        guard imageSize.width > 0, imageSize.height > 0,
-              targetBounds.width > 0, targetBounds.height > 0 else {
-            return targetBounds
-        }
-        let scale = max(targetBounds.width / imageSize.width, targetBounds.height / imageSize.height)
-        let scaledWidth = imageSize.width * scale
-        let scaledHeight = imageSize.height * scale
-        return CGRect(
-            x: targetBounds.midX - scaledWidth * 0.5,
-            y: targetBounds.midY - scaledHeight * 0.5,
-            width: scaledWidth,
-            height: scaledHeight
-        )
     }
 }

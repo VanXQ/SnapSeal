@@ -1,7 +1,6 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import SwiftUI
 
 /// Lightweight non-activating auto-dismissing HUD pill toast for OCR, HEX color,
 /// and smart-redaction feedback. Safe to invoke in headless test environments.
@@ -133,17 +132,124 @@ public final class HUDToastController {
     }
 }
 
+// MARK: - Pure AppKit Pill Content View
+
+@MainActor
+internal final class HUDToastContentView: NSVisualEffectView {
+    private static let symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+
+    private let stackView = NSStackView()
+    private let iconView = NSImageView()
+    private let messageLabel = NSTextField(labelWithString: "")
+
+    internal var isIconVisible: Bool {
+        !iconView.isHidden
+    }
+
+    internal var displayedMessage: String {
+        messageLabel.stringValue
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyDynamicBorderColor()
+    }
+
+    func update(message: String, symbol: String?) {
+        messageLabel.stringValue = message
+
+        if let symbol, !symbol.isEmpty,
+           let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            iconView.image = image.withSymbolConfiguration(Self.symbolConfiguration) ?? image
+            iconView.isHidden = false
+        } else {
+            iconView.image = nil
+            iconView.isHidden = true
+        }
+
+        invalidateIntrinsicContentSize()
+    }
+
+    func computeFittingSize() -> CGSize {
+        layoutSubtreeIfNeeded()
+        let size = stackView.fittingSize
+        let width = (size.width.isFinite && size.width > 10) ? ceil(size.width) : 180
+        let height = (size.height.isFinite && size.height > 10) ? ceil(size.height) : 34
+        return CGSize(width: width, height: height)
+    }
+
+    func updateCornerRadius(_ radius: CGFloat) {
+        layer?.cornerRadius = max(8, radius)
+    }
+
+    private func configure() {
+        material = .hudWindow
+        blendingMode = .behindWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 17
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.75
+        applyDynamicBorderColor()
+
+        stackView.orientation = .horizontal
+        stackView.alignment = .centerY
+        stackView.spacing = 6
+        stackView.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        stackView.detachesHiddenViews = true
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = .labelColor
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        iconView.isHidden = true
+
+        messageLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        messageLabel.textColor = .labelColor
+        messageLabel.lineBreakMode = .byTruncatingTail
+        messageLabel.maximumNumberOfLines = 1
+        messageLabel.usesSingleLineMode = true
+        messageLabel.setContentHuggingPriority(.required, for: .horizontal)
+        messageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        stackView.addArrangedSubview(iconView)
+        stackView.addArrangedSubview(messageLabel)
+        addSubview(stackView)
+
+        NSLayoutConstraint.activate([
+            stackView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stackView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stackView.topAnchor.constraint(equalTo: topAnchor),
+            stackView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    private func applyDynamicBorderColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
+        }
+    }
+}
+
 // MARK: - Non-Activating Pill Panel
 
 @MainActor
 private final class HUDToastPanel: NSPanel {
-    private let viewModel = HUDToastViewModel()
-    private let hostingView: NSHostingView<HUDToastContentView>
-    private let effectView: NSVisualEffectView
+    private let toastContentView: HUDToastContentView
 
     init() {
-        self.hostingView = NSHostingView(rootView: HUDToastContentView(viewModel: viewModel))
-        self.effectView = NSVisualEffectView(frame: .zero)
+        self.toastContentView = HUDToastContentView(frame: NSRect(x: 0, y: 0, width: 180, height: 34))
 
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 180, height: 34),
@@ -163,77 +269,23 @@ private final class HUDToastPanel: NSPanel {
         level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
-        effectView.material = .hudWindow
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 17
-        effectView.layer?.masksToBounds = true
-        effectView.translatesAutoresizingMaskIntoConstraints = true
-        effectView.autoresizingMask = [.width, .height]
-
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        effectView.addSubview(hostingView)
-
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: effectView.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor)
-        ])
-
-        contentView = effectView
+        toastContentView.translatesAutoresizingMaskIntoConstraints = true
+        toastContentView.autoresizingMask = [.width, .height]
+        contentView = toastContentView
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
     func update(message: String, symbol: String?) {
-        viewModel.message = message
-        viewModel.symbol = symbol
+        toastContentView.update(message: message, symbol: symbol)
     }
 
     func computeFittingSize() -> CGSize {
-        hostingView.invalidateIntrinsicContentSize()
-        hostingView.layoutSubtreeIfNeeded()
-        let size = hostingView.fittingSize
-        let width = (size.width.isFinite && size.width > 10) ? ceil(size.width) : 180
-        let height = (size.height.isFinite && size.height > 10) ? ceil(size.height) : 34
-        return CGSize(width: width, height: height)
+        toastContentView.computeFittingSize()
     }
 
     func updateCornerRadius(_ radius: CGFloat) {
-        effectView.layer?.cornerRadius = max(8, radius)
-    }
-}
-
-@MainActor
-private final class HUDToastViewModel: ObservableObject {
-    @Published var message: String = ""
-    @Published var symbol: String?
-}
-
-private struct HUDToastContentView: View {
-    @ObservedObject var viewModel: HUDToastViewModel
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if let symbol = viewModel.symbol, !symbol.isEmpty {
-                Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.primary)
-            }
-            Text(viewModel.message)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.primary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .fixedSize()
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
-        )
+        toastContentView.updateCornerRadius(radius)
     }
 }

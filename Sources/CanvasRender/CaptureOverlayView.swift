@@ -72,6 +72,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     private let handlesLayer = CAShapeLayer()
     private let dimensionBadgeView = DimensionBadgeView(frame: .zero)
     private let loupeView: PixelLoupeView
+    private var pixelSampler: FastPixelSampler?
 
     init(
         frameData: CapturedDisplayFrame,
@@ -86,6 +87,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         self.autoCopyOnSelection = autoCopyOnSelection
         self.state = OverlaySelectionState(displayBounds: localBounds)
         self.loupeView = PixelLoupeView(backingStore: frameData.backingStore)
+        self.pixelSampler = FastPixelSampler(backingStore: frameData.backingStore)
         super.init(frame: localBounds)
 
         wantsLayer = true
@@ -159,6 +161,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         handlesLayer.path = nil
         CATransaction.commit()
         loupeView.teardown()
+        pixelSampler = nil
     }
 
     override func updateTrackingAreas() {
@@ -689,10 +692,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
 
     private func sampleColor(at localPoint: CGPoint) {
         let pixelPoint = frameData.geometry.localAppKitPointToPixelPoint(localPoint)
-        currentSampledColor = LoupePixelSampler.sample(
-            in: frameData.backingStore,
-            atPixel: pixelPoint
-        )
+        currentSampledColor = pixelSampler?.sample(atPixel: pixelPoint)
     }
 
     private func completeCopySelection() {

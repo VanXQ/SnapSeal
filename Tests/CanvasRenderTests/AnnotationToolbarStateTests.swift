@@ -461,3 +461,108 @@ private func makeKeyEvent(
     #expect(canvas.toolbarState.selectedPayloadKind == .redaction)
     canvas.teardown()
 }
+
+// MARK: - Pure AppKit Toolbar & HUD Content Sizing Tests
+
+@MainActor
+@Test func pureAppKitToolbarTogglesContextualControlsAndResizesForHighRiskGuard() {
+    var state = AnnotationToolbarState(
+        activeTool: .arrow,
+        mode: .captureSelection
+    )
+    let toolbarView = FloatingToolbarContentView(initialState: state)
+
+    // Base captureSelection mode: Pin shown, Done hidden, no contextual controls, no guard row
+    #expect(toolbarView.isPinButtonVisible)
+    #expect(!toolbarView.isDoneButtonVisible)
+    #expect(!toolbarView.isFillToggleVisible)
+    #expect(!toolbarView.isCapsuleToggleVisible)
+    #expect(!toolbarView.isRedactionStylePickerVisible)
+    #expect(!toolbarView.isHighRiskGuardVisible)
+    #expect(!toolbarView.isUndoEnabled)
+    #expect(!toolbarView.isRedoEnabled)
+
+    let arrowSize = toolbarView.computeFittingSize()
+    #expect(arrowSize.width > 400)
+    #expect(arrowSize.height >= 34 && arrowSize.height <= 46)
+
+    // Rectangle shows fill toggle
+    state.activeTool = .rectangle
+    toolbarView.apply(state: state)
+    #expect(toolbarView.isFillToggleVisible)
+    #expect(!toolbarView.isCapsuleToggleVisible)
+    #expect(!toolbarView.isRedactionStylePickerVisible)
+
+    // Text shows capsule toggle
+    state.activeTool = .text
+    toolbarView.apply(state: state)
+    #expect(!toolbarView.isFillToggleVisible)
+    #expect(toolbarView.isCapsuleToggleVisible)
+    #expect(!toolbarView.isRedactionStylePickerVisible)
+
+    // Redaction shows 3-pill style picker and widens the toolbar
+    state.activeTool = .redaction
+    toolbarView.apply(state: state)
+    #expect(!toolbarView.isFillToggleVisible)
+    #expect(!toolbarView.isCapsuleToggleVisible)
+    #expect(toolbarView.isRedactionStylePickerVisible)
+    let redactionSize = toolbarView.computeFittingSize()
+    #expect(redactionSize.width > arrowSize.width)
+
+    // Pin editing mode swaps Pin -> Done
+    state.mode = .pinEditing
+    state.canUndo = true
+    state.canRedo = true
+    toolbarView.apply(state: state)
+    #expect(!toolbarView.isPinButtonVisible)
+    #expect(toolbarView.isDoneButtonVisible)
+    #expect(toolbarView.isUndoEnabled)
+    #expect(toolbarView.isRedoEnabled)
+
+    // High-risk guard prompt expands toolbar vertically and collapses cleanly when dismissed
+    state.highRiskGuardPrompt = HighRiskGuardPrompt(uncoveredHighRiskCount: 2, pendingAction: .copy)
+    toolbarView.apply(state: state)
+    #expect(toolbarView.isHighRiskGuardVisible)
+    let guardSize = toolbarView.computeFittingSize()
+    #expect(guardSize.height > redactionSize.height + 16)
+
+    state.highRiskGuardPrompt = nil
+    toolbarView.apply(state: state)
+    #expect(!toolbarView.isHighRiskGuardVisible)
+    let collapsedSize = toolbarView.computeFittingSize()
+    #expect(collapsedSize.height == redactionSize.height)
+
+    // Spotlight/Loupe button click dispatches shortcut digit 8 toggle
+    var selectedTools: [AnnotationTool] = []
+    toolbarView.onSelectTool = { selectedTools.append($0) }
+    state.activeTool = .spotlight
+    toolbarView.apply(state: state)
+    toolbarView.simulateSpotlightLoupeClick()
+    #expect(selectedTools == [.loupe])
+
+    // First-mouse behavior works without activating panel
+    let button = FirstMouseToolbarButton(frame: NSRect(x: 0, y: 0, width: 26, height: 26))
+    #expect(button.acceptsFirstMouse(for: nil))
+}
+
+@MainActor
+@Test func pureAppKitHUDToastContentSizesCleanlyWithAndWithoutSymbol() {
+    let toastView = HUDToastContentView(frame: .zero)
+
+    toastView.update(message: "Copied", symbol: nil)
+    #expect(!toastView.isIconVisible)
+    #expect(toastView.displayedMessage == "Copied")
+    let shortNoIcon = toastView.computeFittingSize()
+    #expect(shortNoIcon.width >= 50)
+    #expect(shortNoIcon.height >= 28 && shortNoIcon.height <= 44)
+
+    toastView.update(message: "Copied", symbol: "doc.on.doc")
+    #expect(toastView.isIconVisible)
+    let shortWithIcon = toastView.computeFittingSize()
+    #expect(shortWithIcon.width > shortNoIcon.width)
+
+    toastView.update(message: "Detected 3 sensitive credentials — redacted safely", symbol: "lock.shield.fill")
+    let longWithIcon = toastView.computeFittingSize()
+    #expect(longWithIcon.width > shortWithIcon.width + 80)
+    #expect(abs(longWithIcon.height - shortWithIcon.height) <= 2)
+}

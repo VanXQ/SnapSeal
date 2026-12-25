@@ -170,6 +170,15 @@ public final class AnnotationCanvasView: NSView {
         addCursorRect(bounds, cursor: cursor)
     }
 
+    override public func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        baseImageLayer.frame = bounds
+        CATransaction.commit()
+        foregroundView.frame = bounds
+    }
+
     override public func layout() {
         super.layout()
         CATransaction.begin()

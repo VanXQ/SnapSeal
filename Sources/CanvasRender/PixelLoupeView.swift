@@ -2,6 +2,7 @@ import AppKit
 import CanvasModel
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 /// Lightweight pill view (~100x22 pt) rendering the active selection's physical pixel dimensions.
 @MainActor
@@ -89,7 +90,8 @@ final class DimensionBadgeView: NSView {
     }
 }
 
-/// Lightweight 136x132 pt loupe view so mouse movement only repaints a tiny tile instead of a full 5K display.
+/// GPU-composited 136x132 pt pixel loupe backed purely by `CALayer.contentsRect` and static vector/text layers.
+/// Zero CPU `draw(_:)` repaints or `CGImage.cropping(to:)` calls occur during cursor tracking.
 @MainActor
 final class PixelLoupeView: NSView {
     static let cardSize = CGSize(width: 136, height: 132)
@@ -100,15 +102,93 @@ final class PixelLoupeView: NSView {
     private static let edgeMargin: CGFloat = 10
 
     private var backingStore: ImageBackingStore?
-    private var pixelX: Int = 0
-    private var pixelY: Int = 0
-    private var sampledColor: SampledPixelColor?
+    private var lastPixelX: Int?
+    private var lastPixelY: Int?
+    private var lastSampledColor: SampledPixelColor?
+    private var lastPrimaryText: String?
+
+    private let cardLayer = CALayer()
+    private let previewContainerLayer = CALayer()
+    private let magnifiedImageLayer = CALayer()
+    private let crosshairLayer = CAShapeLayer()
+    private let centerCellOuterLayer = CAShapeLayer()
+    private let centerCellInnerLayer = CAShapeLayer()
+    private let footerLayer = CALayer()
+    private let dividerLayer = CALayer()
+    private let swatchLayer = CALayer()
+    private let primaryTextLayer = CATextLayer()
+    private let hintTextLayer = CATextLayer()
+
+    /// Computes the destination frame (inside non-flipped AppKit `previewBounds`) and normalized
+    /// CoreAnimation `contentsRect` (bottom-left Y=0 -> image bottom, Y=1 -> image top) for an
+    /// exact nearest-neighbor pixel grid centered on `(pixelX, pixelY)` without edge stretching.
+    internal nonisolated static func computePreviewGeometry(
+        pixelX: Int,
+        pixelY: Int,
+        imageWidth: Int,
+        imageHeight: Int,
+        previewBounds: CGRect,
+        gridColumns: Int = 17,
+        gridRows: Int = 11
+    ) -> (destFrame: CGRect, contentsRect: CGRect)? {
+        guard imageWidth > 0,
+              imageHeight > 0,
+              gridColumns > 0,
+              gridRows > 0,
+              previewBounds.width > 0,
+              previewBounds.height > 0 else {
+            return nil
+        }
+
+        let radiusX = gridColumns / 2
+        let radiusY = gridRows / 2
+        let srcMinX = max(0, pixelX - radiusX)
+        let srcMaxX = min(imageWidth, pixelX + radiusX + 1)
+        let srcMinY = max(0, pixelY - radiusY)
+        let srcMaxY = min(imageHeight, pixelY + radiusY + 1)
+
+        guard srcMaxX > srcMinX, srcMaxY > srcMinY else {
+            return nil
+        }
+
+        let cellWidth = previewBounds.width / CGFloat(gridColumns)
+        let cellHeight = previewBounds.height / CGFloat(gridRows)
+
+        let colStart = srcMinX - (pixelX - radiusX)
+        let colCount = srcMaxX - srcMinX
+        let rowStartFromTop = srcMinY - (pixelY - radiusY)
+        let rowEndFromTop = rowStartFromTop + (srcMaxY - srcMinY)
+
+        let destX = previewBounds.minX + CGFloat(colStart) * cellWidth
+        let destWidth = CGFloat(colCount) * cellWidth
+        let destMaxY = previewBounds.maxY - CGFloat(rowStartFromTop) * cellHeight
+        let destMinY = previewBounds.maxY - CGFloat(rowEndFromTop) * cellHeight
+        let destFrame = CGRect(
+            x: destX,
+            y: destMinY,
+            width: destWidth,
+            height: destMaxY - destMinY
+        )
+
+        let invW = 1.0 / CGFloat(imageWidth)
+        let invH = 1.0 / CGFloat(imageHeight)
+        let contentsRect = CGRect(
+            x: CGFloat(srcMinX) * invW,
+            y: CGFloat(imageHeight - srcMaxY) * invH,
+            width: CGFloat(srcMaxX - srcMinX) * invW,
+            height: CGFloat(srcMaxY - srcMinY) * invH
+        )
+
+        return (destFrame: destFrame, contentsRect: contentsRect)
+    }
 
     init(backingStore: ImageBackingStore) {
         self.backingStore = backingStore
         super.init(frame: CGRect(origin: .zero, size: Self.cardSize))
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
         isHidden = true
+        configureLayerHierarchy(backingImage: backingStore.cgImage)
     }
 
     @available(*, unavailable)
@@ -122,9 +202,31 @@ final class PixelLoupeView: NSView {
         nil
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        primaryTextLayer.contentsScale = scale
+        hintTextLayer.contentsScale = scale
+        crosshairLayer.contentsScale = scale
+        centerCellOuterLayer.contentsScale = scale
+        centerCellInnerLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
     func teardown() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        magnifiedImageLayer.contents = nil
+        magnifiedImageLayer.isHidden = true
+        CATransaction.commit()
+
         backingStore = nil
-        sampledColor = nil
+        lastPixelX = nil
+        lastPixelY = nil
+        lastSampledColor = nil
+        lastPrimaryText = nil
         isHidden = true
     }
 
@@ -172,180 +274,177 @@ final class PixelLoupeView: NSView {
 
         frame = CGRect(origin: CGPoint(x: round(cardX), y: round(cardY)), size: cardSize)
 
-        let contentChanged = (px != pixelX || py != pixelY || sampledColor != self.sampledColor || isHidden)
-        pixelX = px
-        pixelY = py
-        self.sampledColor = sampledColor
-        isHidden = false
+        let pixelChanged = (px != lastPixelX || py != lastPixelY)
+        let resolvedColor = sampledColor
+            ?? LoupePixelSampler.sample(in: backingStore, atPixel: CGPoint(x: px, y: py))
+        let colorChanged = (resolvedColor != lastSampledColor)
+        let hexString = resolvedColor?.hexString ?? "#000000"
+        let nextPrimaryText = "\(px), \(py)  \(hexString)"
+        let textChanged = (nextPrimaryText != lastPrimaryText)
 
-        if contentChanged {
-            needsDisplay = true
+        if pixelChanged || colorChanged || textChanged || isHidden {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+
+            if pixelChanged {
+                if let geom = Self.computePreviewGeometry(
+                    pixelX: px,
+                    pixelY: py,
+                    imageWidth: imageWidth,
+                    imageHeight: imageHeight,
+                    previewBounds: previewContainerLayer.bounds,
+                    gridColumns: Self.gridColumns,
+                    gridRows: Self.gridRows
+                ) {
+                    magnifiedImageLayer.frame = geom.destFrame
+                    magnifiedImageLayer.contentsRect = geom.contentsRect
+                    magnifiedImageLayer.isHidden = false
+                } else {
+                    magnifiedImageLayer.isHidden = true
+                }
+                lastPixelX = px
+                lastPixelY = py
+            }
+
+            if colorChanged || lastSampledColor == nil {
+                if let resolvedColor {
+                    swatchLayer.backgroundColor = NSColor(
+                        srgbRed: CGFloat(resolvedColor.red) / 255.0,
+                        green: CGFloat(resolvedColor.green) / 255.0,
+                        blue: CGFloat(resolvedColor.blue) / 255.0,
+                        alpha: 1.0
+                    ).cgColor
+                } else {
+                    swatchLayer.backgroundColor = NSColor.black.cgColor
+                }
+                lastSampledColor = resolvedColor
+            }
+
+            if textChanged {
+                primaryTextLayer.string = nextPrimaryText
+                lastPrimaryText = nextPrimaryText
+            }
+
+            CATransaction.commit()
         }
+
+        isHidden = false
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard !bounds.isEmpty,
-              let backingStore,
-              let context = NSGraphicsContext.current?.cgContext else {
-            return
-        }
+    private func configureLayerHierarchy(backingImage: CGImage) {
+        guard let hostLayer = layer else { return }
 
-        let backingImage = backingStore.cgImage
-        let imageWidth = backingImage.width
-        let imageHeight = backingImage.height
-        guard imageWidth > 0, imageHeight > 0 else { return }
+        let cardW = Self.cardSize.width
+        let cardH = Self.cardSize.height
+        let previewH = Self.previewHeight
+        let footerH = cardH - previewH
+        let previewBounds = CGRect(x: 0, y: 0, width: cardW, height: previewH)
+        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
 
-        let cardRect = bounds
-        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
-        let previewRect = CGRect(
-            x: cardRect.minX,
-            y: cardRect.maxY - Self.previewHeight,
-            width: cardRect.width,
-            height: Self.previewHeight
-        )
-        let footerRect = CGRect(
-            x: cardRect.minX,
-            y: cardRect.minY,
-            width: cardRect.width,
-            height: cardRect.height - Self.previewHeight
-        )
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
 
-        context.saveGState()
-        context.addPath(cardPath)
-        context.clip()
+        cardLayer.frame = CGRect(origin: .zero, size: Self.cardSize)
+        cardLayer.cornerRadius = 8.0
+        cardLayer.masksToBounds = true
+        cardLayer.borderWidth = 1.0
+        cardLayer.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
+        hostLayer.addSublayer(cardLayer)
 
-        context.setFillColor(NSColor(white: 0.08, alpha: 1.0).cgColor)
-        context.fill(previewRect)
+        // Preview container (#141414 background + GPU-magnified image + static crosshair)
+        previewContainerLayer.frame = CGRect(x: 0, y: footerH, width: cardW, height: previewH)
+        previewContainerLayer.backgroundColor = NSColor(white: 0.08, alpha: 1.0).cgColor
+        previewContainerLayer.masksToBounds = true
+        cardLayer.addSublayer(previewContainerLayer)
 
-        // Exact 17x11 square pixel grid (8x8 pt per cell) without stretching edge pixels
-        let gridColumns = Self.gridColumns
-        let gridRows = Self.gridRows
-        let radiusX = gridColumns / 2
-        let radiusY = gridRows / 2
-        let srcMinX = max(0, pixelX - radiusX)
-        let srcMaxX = min(imageWidth, pixelX + radiusX + 1)
-        let srcMinY = max(0, pixelY - radiusY)
-        let srcMaxY = min(imageHeight, pixelY + radiusY + 1)
+        magnifiedImageLayer.frame = previewBounds
+        magnifiedImageLayer.contents = backingImage
+        magnifiedImageLayer.magnificationFilter = .nearest
+        magnifiedImageLayer.minificationFilter = .nearest
+        magnifiedImageLayer.contentsGravity = .resize
+        previewContainerLayer.addSublayer(magnifiedImageLayer)
 
-        let cellWidth = previewRect.width / CGFloat(gridColumns)
-        let cellHeight = previewRect.height / CGFloat(gridRows)
-
-        if srcMaxX > srcMinX && srcMaxY > srcMinY {
-            let cropRect = CGRect(
-                x: srcMinX,
-                y: srcMinY,
-                width: srcMaxX - srcMinX,
-                height: srcMaxY - srcMinY
-            )
-            if let cropped = backingImage.cropping(to: cropRect) {
-                let colStart = srcMinX - (pixelX - radiusX)
-                let colCount = srcMaxX - srcMinX
-                let rowStartFromTop = srcMinY - (pixelY - radiusY)
-                let rowEndFromTop = rowStartFromTop + (srcMaxY - srcMinY)
-
-                let destX = previewRect.minX + CGFloat(colStart) * cellWidth
-                let destWidth = CGFloat(colCount) * cellWidth
-                let destMaxY = previewRect.maxY - CGFloat(rowStartFromTop) * cellHeight
-                let destMinY = previewRect.maxY - CGFloat(rowEndFromTop) * cellHeight
-                let destRect = CGRect(
-                    x: destX,
-                    y: destMinY,
-                    width: destWidth,
-                    height: destMaxY - destMinY
-                )
-
-                context.saveGState()
-                context.interpolationQuality = .none
-                context.draw(cropped, in: destRect)
-                context.restoreGState()
-            }
-        }
-
-        // Crosshair centered on the sampled physical pixel cell
+        let cellWidth = previewBounds.width / CGFloat(Self.gridColumns)
+        let cellHeight = previewBounds.height / CGFloat(Self.gridRows)
+        let radiusX = Self.gridColumns / 2
+        let radiusY = Self.gridRows / 2
         let centerCell = CGRect(
-            x: previewRect.minX + CGFloat(radiusX) * cellWidth,
-            y: previewRect.minY + CGFloat(radiusY) * cellHeight,
+            x: CGFloat(radiusX) * cellWidth,
+            y: CGFloat(radiusY) * cellHeight,
             width: cellWidth,
             height: cellHeight
         )
-        context.setStrokeColor(NSColor.cyan.withAlphaComponent(0.75).cgColor)
-        context.setLineWidth(1.0)
-        context.beginPath()
-        context.move(to: CGPoint(x: previewRect.minX, y: centerCell.midY))
-        context.addLine(to: CGPoint(x: centerCell.minX, y: centerCell.midY))
-        context.move(to: CGPoint(x: centerCell.maxX, y: centerCell.midY))
-        context.addLine(to: CGPoint(x: previewRect.maxX, y: centerCell.midY))
-        context.move(to: CGPoint(x: centerCell.midX, y: previewRect.minY))
-        context.addLine(to: CGPoint(x: centerCell.midX, y: centerCell.minY))
-        context.move(to: CGPoint(x: centerCell.midX, y: centerCell.maxY))
-        context.addLine(to: CGPoint(x: centerCell.midX, y: previewRect.maxY))
-        context.strokePath()
 
-        context.setStrokeColor(NSColor.black.withAlphaComponent(0.85).cgColor)
-        context.setLineWidth(1.5)
-        context.stroke(centerCell.insetBy(dx: -0.5, dy: -0.5))
-        context.setStrokeColor(NSColor.white.cgColor)
-        context.setLineWidth(1.0)
-        context.stroke(centerCell)
+        let crosshairPath = CGMutablePath()
+        crosshairPath.move(to: CGPoint(x: previewBounds.minX, y: centerCell.midY))
+        crosshairPath.addLine(to: CGPoint(x: centerCell.minX, y: centerCell.midY))
+        crosshairPath.move(to: CGPoint(x: centerCell.maxX, y: centerCell.midY))
+        crosshairPath.addLine(to: CGPoint(x: previewBounds.maxX, y: centerCell.midY))
+        crosshairPath.move(to: CGPoint(x: centerCell.midX, y: previewBounds.minY))
+        crosshairPath.addLine(to: CGPoint(x: centerCell.midX, y: centerCell.minY))
+        crosshairPath.move(to: CGPoint(x: centerCell.midX, y: centerCell.maxY))
+        crosshairPath.addLine(to: CGPoint(x: centerCell.midX, y: previewBounds.maxY))
+
+        crosshairLayer.frame = previewBounds
+        crosshairLayer.path = crosshairPath
+        crosshairLayer.fillColor = nil
+        crosshairLayer.strokeColor = NSColor.cyan.withAlphaComponent(0.75).cgColor
+        crosshairLayer.lineWidth = 1.0
+        crosshairLayer.contentsScale = scale
+        previewContainerLayer.addSublayer(crosshairLayer)
+
+        centerCellOuterLayer.frame = previewBounds
+        centerCellOuterLayer.path = CGPath(rect: centerCell.insetBy(dx: -0.5, dy: -0.5), transform: nil)
+        centerCellOuterLayer.fillColor = nil
+        centerCellOuterLayer.strokeColor = NSColor.black.withAlphaComponent(0.85).cgColor
+        centerCellOuterLayer.lineWidth = 1.5
+        centerCellOuterLayer.contentsScale = scale
+        previewContainerLayer.addSublayer(centerCellOuterLayer)
+
+        centerCellInnerLayer.frame = previewBounds
+        centerCellInnerLayer.path = CGPath(rect: centerCell, transform: nil)
+        centerCellInnerLayer.fillColor = nil
+        centerCellInnerLayer.strokeColor = NSColor.white.cgColor
+        centerCellInnerLayer.lineWidth = 1.0
+        centerCellInnerLayer.contentsScale = scale
+        previewContainerLayer.addSublayer(centerCellInnerLayer)
 
         // Footer panel
-        context.setFillColor(NSColor(white: 0.09, alpha: 0.92).cgColor)
-        context.fill(footerRect)
+        footerLayer.frame = CGRect(x: 0, y: 0, width: cardW, height: footerH)
+        footerLayer.backgroundColor = NSColor(white: 0.09, alpha: 0.92).cgColor
+        cardLayer.addSublayer(footerLayer)
 
-        context.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor)
-        context.setLineWidth(1.0)
-        context.beginPath()
-        context.move(to: CGPoint(x: footerRect.minX, y: footerRect.maxY - 0.5))
-        context.addLine(to: CGPoint(x: footerRect.maxX, y: footerRect.maxY - 0.5))
-        context.strokePath()
+        dividerLayer.frame = CGRect(x: 0, y: footerH - 1.0, width: cardW, height: 1.0)
+        dividerLayer.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        footerLayer.addSublayer(dividerLayer)
 
-        let sampled = sampledColor
-            ?? LoupePixelSampler.sample(in: backingStore, atPixel: CGPoint(x: pixelX, y: pixelY))
-        let hexString = sampled?.hexString ?? "#000000"
+        let swatchRect = CGRect(x: 8, y: footerH - 17, width: 9, height: 9)
+        swatchLayer.frame = swatchRect
+        swatchLayer.backgroundColor = NSColor.black.cgColor
+        swatchLayer.borderWidth = 0.75
+        swatchLayer.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
+        footerLayer.addSublayer(swatchLayer)
 
-        let swatchRect = CGRect(x: footerRect.minX + 8, y: footerRect.maxY - 17, width: 9, height: 9)
-        if let sampled {
-            context.setFillColor(
-                NSColor(
-                    srgbRed: CGFloat(sampled.red) / 255.0,
-                    green: CGFloat(sampled.green) / 255.0,
-                    blue: CGFloat(sampled.blue) / 255.0,
-                    alpha: 1.0
-                ).cgColor
-            )
-        } else {
-            context.setFillColor(NSColor.black.cgColor)
-        }
-        context.fill(swatchRect)
-        context.setStrokeColor(NSColor.white.withAlphaComponent(0.45).cgColor)
-        context.setLineWidth(0.75)
-        context.stroke(swatchRect)
+        primaryTextLayer.frame = CGRect(x: swatchRect.maxX + 4, y: footerH - 19, width: cardW - swatchRect.maxX - 8, height: 13)
+        primaryTextLayer.font = NSFont.monospacedSystemFont(ofSize: 9.0, weight: .semibold)
+        primaryTextLayer.fontSize = 9.0
+        primaryTextLayer.foregroundColor = NSColor.white.cgColor
+        primaryTextLayer.alignmentMode = .left
+        primaryTextLayer.truncationMode = .end
+        primaryTextLayer.isWrapped = false
+        primaryTextLayer.contentsScale = scale
+        footerLayer.addSublayer(primaryTextLayer)
 
-        let primaryLine = NSAttributedString(
-            string: "\(pixelX), \(pixelY)  \(hexString)",
-            attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .semibold),
-                .foregroundColor: NSColor.white
-            ]
-        )
-        primaryLine.draw(at: CGPoint(x: swatchRect.maxX + 4, y: footerRect.maxY - 19))
+        hintTextLayer.frame = CGRect(x: 8, y: 6, width: cardW - 16, height: 12)
+        hintTextLayer.font = NSFont.systemFont(ofSize: 8.5, weight: .medium)
+        hintTextLayer.fontSize = 8.5
+        hintTextLayer.foregroundColor = NSColor.white.withAlphaComponent(0.72).cgColor
+        hintTextLayer.alignmentMode = .left
+        hintTextLayer.isWrapped = false
+        hintTextLayer.contentsScale = scale
+        hintTextLayer.string = "C: Copy HEX  Tab: Snap"
+        footerLayer.addSublayer(hintTextLayer)
 
-        let hintLine = NSAttributedString(
-            string: "C: Copy HEX  Tab: Snap",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 8.5, weight: .medium),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.72)
-            ]
-        )
-        hintLine.draw(at: CGPoint(x: footerRect.minX + 8, y: footerRect.minY + 7))
-
-        context.restoreGState()
-
-        context.saveGState()
-        context.addPath(cardPath)
-        context.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
-        context.setLineWidth(1.0)
-        context.strokePath()
-        context.restoreGState()
+        CATransaction.commit()
     }
 }
