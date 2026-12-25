@@ -68,13 +68,13 @@ public struct AnnotationStyle: Sendable, Equatable, Hashable {
     public static let defaultHighlighter = AnnotationStyle(strokeColor: .accentYellow, lineWidth: 16.0, filled: false)
 }
 
-public enum RedactionStyle: String, Sendable, Equatable, Hashable, CaseIterable {
+public enum RedactionStyle: String, Sendable, Equatable, Hashable, CaseIterable, Codable {
     case smartFill
     case pixelate
     case blur
 }
 
-public enum RedactionSeverity: String, Sendable, Equatable, Hashable {
+public enum RedactionSeverity: String, Sendable, Equatable, Hashable, Codable {
     case high
     case medium
     case user

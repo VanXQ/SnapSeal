@@ -42,4 +42,16 @@ public struct CanvasUndoStack: Sendable, Equatable {
     public mutating func replaceCurrentWithoutHistory(_ document: CanvasDocument) {
         current = document
     }
+
+    /// Synchronizes background-scanned redaction candidates across `current` and all undo/redo snapshots
+    /// without altering undo/redo availability or pushing a new history entry.
+    public mutating func updateRedactionCandidates(_ candidates: [RedactionCandidate]) {
+        current.redactionCandidates = candidates
+        for idx in undoHistory.indices {
+            undoHistory[idx].redactionCandidates = candidates
+        }
+        for idx in redoHistory.indices {
+            redoHistory[idx].redactionCandidates = candidates
+        }
+    }
 }
