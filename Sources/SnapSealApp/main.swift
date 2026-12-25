@@ -1,5 +1,6 @@
+import CanvasModel
 import CanvasRender
 import PinBoard
 
-_ = CanvasRenderModule.modelVersion
-_ = PinBoardModule.modelVersion
+_ = CanvasRenderModule.version
+_ = PinBoardModule.version

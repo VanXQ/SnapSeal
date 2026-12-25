@@ -1,5 +1,5 @@
 import CanvasModel
 
 public enum CaptureCoreModule {
-    public static let modelVersion = CanvasModelModule.version
+    public static let version = "0.1.0"
 }

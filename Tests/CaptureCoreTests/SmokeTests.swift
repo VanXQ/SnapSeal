@@ -2,5 +2,5 @@ import Testing
 @testable import CaptureCore
 
 @Test func captureCoreLoads() {
-    #expect(CaptureCoreModule.modelVersion == "0.1.0")
+    #expect(CaptureCoreModule.version == "0.1.0")
 }
