@@ -1,0 +1,464 @@
+import AppKit
+import CanvasModel
+import CoreGraphics
+import Foundation
+
+@MainActor
+protocol PinPanelDelegate: AnyObject {
+    func pinPanelDidMove(_ panel: PinPanel, to frame: CGRect)
+    func pinPanel(_ panel: PinPanel, didScrollZoomBy factor: CGFloat, anchorGlobalPoint: CGPoint)
+    func pinPanel(_ panel: PinPanel, didAdjustOpacityBy delta: CGFloat)
+    func pinPanelDidToggleCollapse(_ panel: PinPanel)
+    func pinPanelDidToggleClickThrough(_ panel: PinPanel)
+    func pinPanelDidRequestCopy(_ panel: PinPanel)
+    func pinPanelDidRequestSave(_ panel: PinPanel)
+    func pinPanelDidRequestClose(_ panel: PinPanel)
+}
+
+/// Non-activating floating borderless panel that displays a pinned image across Spaces and full-screen apps.
+@MainActor
+final class PinPanel: NSPanel {
+    let pinID: UUID
+    weak var pinDelegate: (any PinPanelDelegate)?
+
+    private let pinContentView: PinContentView
+    private var lastLogicalSize: CGSize
+    nonisolated(unsafe) private var backingObserver: (any NSObjectProtocol)?
+
+    init(item: PinItem) {
+        self.pinID = item.id
+        self.lastLogicalSize = item.lastFrameOnScreen.standardized.size
+        self.pinContentView = PinContentView(item: item)
+
+        super.init(
+            contentRect: item.lastFrameOnScreen.standardized,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        isReleasedWhenClosed = false
+        isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isMovableByWindowBackground = false
+        hidesOnDeactivate = false
+        acceptsMouseMovedEvents = true
+
+        contentView = pinContentView
+        apply(item: item)
+
+        backingObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeBackingPropertiesNotification,
+            object: self,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleBackingPropertiesDidChange()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = backingObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    func apply(item: PinItem) {
+        let targetFrame = item.lastFrameOnScreen.standardized
+        if targetFrame.width.isFinite, targetFrame.height.isFinite,
+           targetFrame.width > 0, targetFrame.height > 0 {
+            lastLogicalSize = targetFrame.size
+            setFrame(targetFrame, display: true)
+        }
+        alphaValue = item.opacity
+        ignoresMouseEvents = item.isClickThrough
+        pinContentView.update(item: item)
+        invalidateShadow()
+    }
+
+    func invalidate() {
+        if let observer = backingObserver {
+            NotificationCenter.default.removeObserver(observer)
+            backingObserver = nil
+        }
+        pinDelegate = nil
+    }
+
+    private func handleBackingPropertiesDidChange() {
+        if lastLogicalSize.width.isFinite,
+           lastLogicalSize.height.isFinite,
+           lastLogicalSize.width > 0,
+           lastLogicalSize.height > 0 {
+            let currentFrame = frame
+            if abs(currentFrame.width - lastLogicalSize.width) > 0.5
+                || abs(currentFrame.height - lastLogicalSize.height) > 0.5 {
+                let preservedFrame = CGRect(origin: currentFrame.origin, size: lastLogicalSize)
+                setFrame(preservedFrame, display: true)
+                pinDelegate?.pinPanelDidMove(self, to: preservedFrame)
+            }
+        }
+        pinContentView.needsDisplay = true
+        invalidateShadow()
+    }
+}
+
+@MainActor
+final class PinContentView: NSView {
+    private static let chordModifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+
+    private var item: PinItem
+    private var dragStartMouseLocation: CGPoint?
+    private var dragStartWindowOrigin: CGPoint?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    private var pinPanel: PinPanel? {
+        window as? PinPanel
+    }
+
+    init(item: PinItem) {
+        self.item = item
+        super.init(frame: CGRect(origin: .zero, size: item.lastFrameOnScreen.standardized.size))
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    func update(item: PinItem) {
+        self.item = item
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let bounds = self.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        let cornerRadius: CGFloat = item.isCollapsed ? 10.0 : 4.0
+        ctx.clear(bounds)
+
+        let clipPath = CGPath(
+            roundedRect: bounds,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
+        ctx.saveGState()
+        ctx.addPath(clipPath)
+        ctx.clip()
+        ctx.interpolationQuality = .high
+
+        let cgImage = item.backingStore.cgImage
+        if item.isCollapsed {
+            let imageSize = CGSize(width: cgImage.width, height: cgImage.height)
+            let drawRect = Self.aspectFillRect(for: imageSize, in: bounds)
+            ctx.draw(cgImage, in: drawRect)
+        } else {
+            ctx.draw(cgImage, in: bounds)
+        }
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        if item.isClickThrough {
+            let borderInset: CGFloat = 1.0
+            let borderRect = bounds.insetBy(dx: borderInset, dy: borderInset)
+            let borderRadius = max(0, cornerRadius - borderInset)
+            let borderPath = CGPath(
+                roundedRect: borderRect,
+                cornerWidth: borderRadius,
+                cornerHeight: borderRadius,
+                transform: nil
+            )
+            ctx.addPath(borderPath)
+            ctx.setStrokeColor(NSColor.systemOrange.withAlphaComponent(0.92).cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.setLineDash(phase: 0, lengths: [6.0, 4.0])
+            ctx.strokePath()
+        } else {
+            let borderInset: CGFloat = 0.5
+            let borderRect = bounds.insetBy(dx: borderInset, dy: borderInset)
+            let borderRadius = max(0, cornerRadius - borderInset)
+            let borderPath = CGPath(
+                roundedRect: borderRect,
+                cornerWidth: borderRadius,
+                cornerHeight: borderRadius,
+                transform: nil
+            )
+            ctx.addPath(borderPath)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+    }
+
+    // MARK: - Mouse & Scroll Events
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        guard !item.isClickThrough,
+              let panel = pinPanel,
+              NSApp?.isActive == true else {
+            return
+        }
+        panel.makeKey()
+        panel.makeFirstResponder(self)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let panel = pinPanel else { return }
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(self)
+
+        if event.clickCount == 2 {
+            dragStartMouseLocation = nil
+            dragStartWindowOrigin = nil
+            panel.pinDelegate?.pinPanelDidToggleCollapse(panel)
+            return
+        }
+
+        dragStartMouseLocation = NSEvent.mouseLocation
+        dragStartWindowOrigin = panel.frame.origin
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let panel = pinPanel,
+              let startMouse = dragStartMouseLocation,
+              let startOrigin = dragStartWindowOrigin else {
+            return
+        }
+        let currentMouse = NSEvent.mouseLocation
+        let nextOrigin = CGPoint(
+            x: startOrigin.x + (currentMouse.x - startMouse.x),
+            y: startOrigin.y + (currentMouse.y - startMouse.y)
+        )
+        panel.setFrameOrigin(nextOrigin)
+        panel.pinDelegate?.pinPanelDidMove(panel, to: panel.frame)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStartMouseLocation = nil
+        dragStartWindowOrigin = nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let panel = pinPanel else { return }
+
+        let modifiers = event.modifierFlags.intersection(Self.chordModifierMask)
+        let isOpacityGesture = modifiers.contains(.command) || modifiers.contains(.shift)
+        // macOS converts Shift + vertical mouse wheel into horizontal scrollingDeltaX.
+        let delta: CGFloat
+        if isOpacityGesture && abs(event.scrollingDeltaY) <= 0.01 {
+            delta = event.scrollingDeltaX
+        } else {
+            delta = event.scrollingDeltaY
+        }
+        guard abs(delta) > 0.01 else { return }
+
+        if isOpacityGesture {
+            let opacityDelta: CGFloat = delta > 0 ? 0.05 : -0.05
+            panel.pinDelegate?.pinPanel(panel, didAdjustOpacityBy: opacityDelta)
+        } else {
+            let zoomFactor: CGFloat = delta > 0 ? 1.08 : (1.0 / 1.08)
+            panel.pinDelegate?.pinPanel(
+                panel,
+                didScrollZoomBy: zoomFactor,
+                anchorGlobalPoint: NSEvent.mouseLocation
+            )
+        }
+    }
+
+    // MARK: - Keyboard Events
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let panel = pinPanel,
+              panel.isKeyWindow,
+              event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let modifiers = event.modifierFlags.intersection(Self.chordModifierMask)
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if modifiers == .command {
+            if chars == "c" {
+                panel.pinDelegate?.pinPanelDidRequestCopy(panel)
+                return true
+            }
+            if chars == "s" {
+                panel.pinDelegate?.pinPanelDidRequestSave(panel)
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let panel = pinPanel else {
+            super.keyDown(with: event)
+            return
+        }
+        let modifiers = event.modifierFlags.intersection(Self.chordModifierMask)
+
+        if event.keyCode == 53, modifiers.isEmpty {
+            panel.pinDelegate?.pinPanelDidRequestClose(panel)
+            return
+        }
+
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if modifiers == .command {
+            if chars == "c" {
+                panel.pinDelegate?.pinPanelDidRequestCopy(panel)
+                return
+            }
+            if chars == "s" {
+                panel.pinDelegate?.pinPanelDidRequestSave(panel)
+                return
+            }
+        } else if modifiers.isEmpty, chars == "x" {
+            panel.pinDelegate?.pinPanelDidToggleClickThrough(panel)
+            return
+        }
+
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidRequestClose(panel)
+    }
+
+    // MARK: - Context Menu
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let panel = pinPanel else { return }
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(self)
+
+        let menu = NSMenu(title: "Pin Actions")
+
+        let copyItem = NSMenuItem(
+            title: "Copy Image",
+            action: #selector(handleCopyMenuAction(_:)),
+            keyEquivalent: "c"
+        )
+        copyItem.keyEquivalentModifierMask = [.command]
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        let saveItem = NSMenuItem(
+            title: "Save PNG",
+            action: #selector(handleSaveMenuAction(_:)),
+            keyEquivalent: "s"
+        )
+        saveItem.keyEquivalentModifierMask = [.command]
+        saveItem.target = self
+        menu.addItem(saveItem)
+
+        menu.addItem(.separator())
+
+        let collapseItem = NSMenuItem(
+            title: item.isCollapsed ? "Expand" : "Collapse",
+            action: #selector(handleToggleCollapseMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        collapseItem.target = self
+        menu.addItem(collapseItem)
+
+        let clickThroughItem = NSMenuItem(
+            title: item.isClickThrough ? "Disable Click-Through" : "Enable Click-Through",
+            action: #selector(handleToggleClickThroughMenuAction(_:)),
+            keyEquivalent: "x"
+        )
+        clickThroughItem.keyEquivalentModifierMask = []
+        clickThroughItem.target = self
+        menu.addItem(clickThroughItem)
+
+        menu.addItem(.separator())
+
+        let closeItem = NSMenuItem(
+            title: "Close Pin",
+            action: #selector(handleCloseMenuAction(_:)),
+            keyEquivalent: "\u{1b}"
+        )
+        closeItem.keyEquivalentModifierMask = []
+        closeItem.target = self
+        menu.addItem(closeItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func handleCopyMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidRequestCopy(panel)
+    }
+
+    @objc private func handleSaveMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidRequestSave(panel)
+    }
+
+    @objc private func handleToggleCollapseMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidToggleCollapse(panel)
+    }
+
+    @objc private func handleToggleClickThroughMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidToggleClickThrough(panel)
+    }
+
+    @objc private func handleCloseMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidRequestClose(panel)
+    }
+
+    // MARK: - Helpers
+
+    private static func aspectFillRect(for imageSize: CGSize, in targetBounds: CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              targetBounds.width > 0, targetBounds.height > 0 else {
+            return targetBounds
+        }
+        let scale = max(targetBounds.width / imageSize.width, targetBounds.height / imageSize.height)
+        let scaledWidth = imageSize.width * scale
+        let scaledHeight = imageSize.height * scale
+        return CGRect(
+            x: targetBounds.midX - scaledWidth * 0.5,
+            y: targetBounds.midY - scaledHeight * 0.5,
+            width: scaledWidth,
+            height: scaledHeight
+        )
+    }
+}

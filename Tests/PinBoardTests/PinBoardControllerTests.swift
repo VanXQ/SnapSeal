@@ -1,0 +1,206 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+@testable import CanvasModel
+@testable import PinBoard
+
+private func makeTestImage(
+    width: Int = 320,
+    height: Int = 180,
+    scale: CGFloat = 2.0
+) -> ImageBackingStore {
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    ctx.setFillColor(red: 0.15, green: 0.45, blue: 0.85, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return ImageBackingStore(cgImage: ctx.makeImage()!, scaleFactor: scale)
+}
+
+@MainActor
+@Test func encodePNGProducesValidPNGWithExactDimensionsAndRetinaDPI() throws {
+    let backing = makeTestImage(width: 320, height: 180, scale: 2.0)
+    let pngData = try #require(PinBoardController.encodePNG(backing.cgImage, scaleFactor: 2.0))
+    #expect(!pngData.isEmpty)
+
+    // Verify PNG magic signature.
+    let expectedSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    #expect(Array(pngData.prefix(8)) == expectedSignature)
+
+    let source = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+    let decodedImage = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    #expect(decodedImage.width == 320)
+    #expect(decodedImage.height == 180)
+
+    let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    let dpiWidth = try #require((properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue)
+    let dpiHeight = try #require((properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue)
+    #expect(abs(dpiWidth - 144.0) < 0.1)
+    #expect(abs(dpiHeight - 144.0) < 0.1)
+}
+
+@MainActor
+@Test func pasteboardImageRoundTripPreservesDimensionsAndRetinaScale() throws {
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+
+    let original = makeTestImage(width: 400, height: 240, scale: 2.0)
+    PinBoardController.copyImageToPasteboard(original, pasteboard: pasteboard)
+
+    let extracted = try #require(PinBoardController.extractImageBacking(from: pasteboard))
+    #expect(extracted.cgImage.width == 400)
+    #expect(extracted.cgImage.height == 240)
+    #expect(extracted.scaleFactor == 2.0)
+    #expect(extracted.logicalSize == CGSize(width: 200, height: 120))
+}
+
+@MainActor
+@Test func pasteboardTextDoesNotExtractAsImageAndRendersViaRenderer() throws {
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+
+    pasteboard.clearContents()
+    pasteboard.setString("#3366FF", forType: .string)
+
+    #expect(PinBoardController.extractImageBacking(from: pasteboard) == nil)
+    let text = try #require(pasteboard.string(forType: .string))
+    #expect(text == "#3366FF")
+
+    let rendered = try #require(ClipboardContentRenderer.renderTextOrColorCard(text, darkMode: false))
+    #expect(rendered.scaleFactor == ClipboardContentRenderer.retinaScale)
+    #expect(rendered.cgImage.width > 0)
+    #expect(rendered.cgImage.height > 0)
+}
+
+@MainActor
+@Test func saveImageToDesktopPNGWritesUniqueTimestampedFilesWithoutOverwriting() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealPinBoardTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone.current
+    let fixedDate = try #require(calendar.date(from: DateComponents(
+        year: 2026,
+        month: 12,
+        day: 25,
+        hour: 14,
+        minute: 30,
+        second: 45
+    )))
+
+    let firstBacking = makeTestImage(width: 200, height: 120, scale: 2.0)
+    let secondBacking = makeTestImage(width: 300, height: 160, scale: 2.0)
+    let thirdBacking = makeTestImage(width: 100, height: 100, scale: 1.0)
+
+    let firstURL = try #require(PinBoardController.saveImageToDesktopPNG(
+        firstBacking,
+        directory: tempDir,
+        date: fixedDate
+    ))
+    let secondURL = try #require(PinBoardController.saveImageToDesktopPNG(
+        secondBacking,
+        directory: tempDir,
+        date: fixedDate
+    ))
+    let thirdURL = try #require(PinBoardController.saveImageToDesktopPNG(
+        thirdBacking,
+        directory: tempDir,
+        date: fixedDate
+    ))
+
+    #expect(firstURL.lastPathComponent == "SnapSeal_20261225_143045.png")
+    #expect(secondURL.lastPathComponent == "SnapSeal_20261225_143045-2.png")
+    #expect(thirdURL.lastPathComponent == "SnapSeal_20261225_143045-3.png")
+
+    // Verify first file was not overwritten by second save.
+    let firstData = try Data(contentsOf: firstURL)
+    let firstSource = try #require(CGImageSourceCreateWithData(firstData as CFData, nil))
+    let firstDecoded = try #require(CGImageSourceCreateImageAtIndex(firstSource, 0, nil))
+    #expect(firstDecoded.width == 200)
+    #expect(firstDecoded.height == 120)
+
+    let secondData = try Data(contentsOf: secondURL)
+    let secondSource = try #require(CGImageSourceCreateWithData(secondData as CFData, nil))
+    let secondDecoded = try #require(CGImageSourceCreateImageAtIndex(secondSource, 0, nil))
+    #expect(secondDecoded.width == 300)
+    #expect(secondDecoded.height == 160)
+}
+
+@MainActor
+@Test func pasteboardTIFFExtractionDerivesRetinaScaleFactor() throws {
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+
+    let backing = makeTestImage(width: 240, height: 120, scale: 2.0)
+    let rep = NSBitmapImageRep(cgImage: backing.cgImage)
+    rep.size = CGSize(width: 120, height: 60) // 2x logical size
+    let tiffData = try #require(rep.tiffRepresentation)
+
+    pasteboard.clearContents()
+    pasteboard.setData(tiffData, forType: .tiff)
+
+    let extracted = try #require(PinBoardController.extractImageBacking(from: pasteboard))
+    #expect(extracted.cgImage.width == 240)
+    #expect(extracted.cgImage.height == 120)
+    #expect(extracted.scaleFactor == 2.0)
+    #expect(extracted.logicalSize == CGSize(width: 120, height: 60))
+}
+
+@MainActor
+@Test func pinFromEmptyOrWhitespacePasteboardReturnsFalseHeadlessly() {
+    let controller = PinBoardController()
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+
+    pasteboard.clearContents()
+    #expect(controller.pinFromPasteboard(pasteboard) == false)
+    #expect(controller.activePinCount == 0)
+
+    pasteboard.clearContents()
+    pasteboard.setString("   \n\t  ", forType: .string)
+    #expect(controller.pinFromPasteboard(pasteboard) == false)
+    #expect(controller.activePinCount == 0)
+    #expect(controller.canReopenClosedPin == false)
+    #expect(controller.clickThroughPinCount == 0)
+}
+
+@MainActor
+@Test func makeUniqueScreenshotURLSkipsExistingCollisions() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealUniqueNameTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone.current
+    let fixedDate = try #require(calendar.date(from: DateComponents(
+        year: 2026,
+        month: 1,
+        day: 9,
+        hour: 8,
+        minute: 5,
+        second: 3
+    )))
+
+    let first = PinBoardController.makeUniqueScreenshotURL(in: tempDir, date: fixedDate)
+    #expect(first.lastPathComponent == "SnapSeal_20260109_080503.png")
+
+    FileManager.default.createFile(atPath: first.path, contents: Data())
+    let second = PinBoardController.makeUniqueScreenshotURL(in: tempDir, date: fixedDate)
+    #expect(second.lastPathComponent == "SnapSeal_20260109_080503-2.png")
+
+    FileManager.default.createFile(atPath: second.path, contents: Data())
+    let third = PinBoardController.makeUniqueScreenshotURL(in: tempDir, date: fixedDate)
+    #expect(third.lastPathComponent == "SnapSeal_20260109_080503-3.png")
+}
