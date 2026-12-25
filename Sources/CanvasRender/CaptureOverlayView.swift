@@ -6,7 +6,8 @@ import Foundation
 
 @MainActor
 protocol CaptureOverlayViewDelegate: AnyObject {
-    func overlayViewDidBecomeActive(_ view: CaptureOverlayView)
+    func overlayViewDidRequestHoverActivation(_ view: CaptureOverlayView)
+    func overlayViewDidRequestPointerActivation(_ view: CaptureOverlayView)
     func overlayView(_ view: CaptureOverlayView, didCompleteCopy backing: ImageBackingStore)
     func overlayView(_ view: CaptureOverlayView, didCompleteSave backing: ImageBackingStore)
     func overlayView(_ view: CaptureOverlayView, didCompletePin backing: ImageBackingStore, globalFrame: CGRect)
@@ -19,7 +20,8 @@ final class CaptureOverlayView: NSView {
     private static let relevantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
     private static let loupeCardSize = CGSize(width: 136, height: 132)
     private static let loupePreviewHeight: CGFloat = 88
-    private static let loupeSampleGridCount: Int = 17
+    private static let loupeGridColumns: Int = 17
+    private static let loupeGridRows: Int = 11
     private static let loupeCursorOffset: CGFloat = 20
     private static let loupeEdgeMargin: CGFloat = 10
     private static let handleSize: CGFloat = 7
@@ -74,9 +76,15 @@ final class CaptureOverlayView: NSView {
         trackingAreaRef = area
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .crosshair)
+    }
+
     func setActive(_ active: Bool, initialGlobalMouseLocation: CGPoint?) {
         isActiveOverlay = active
         if active {
+            window?.invalidateCursorRects(for: self)
             if let globalPoint = initialGlobalMouseLocation {
                 let localPoint = CGPoint(
                     x: globalPoint.x - frameData.geometry.appKitFrame.origin.x,
@@ -303,16 +311,18 @@ final class CaptureOverlayView: NSView {
         context.setFillColor(NSColor(white: 0.08, alpha: 1.0).cgColor)
         context.fill(previewRect)
 
-        // Exact 17x17 pixel grid placement without stretching edge pixels
-        let gridCount = Self.loupeSampleGridCount
-        let radius = gridCount / 2
-        let srcMinX = max(0, px - radius)
-        let srcMaxX = min(imageWidth, px + radius + 1)
-        let srcMinY = max(0, py - radius)
-        let srcMaxY = min(imageHeight, py + radius + 1)
+        // Exact 17x11 square pixel grid (8x8 pt per cell) without stretching edge pixels
+        let gridColumns = Self.loupeGridColumns
+        let gridRows = Self.loupeGridRows
+        let radiusX = gridColumns / 2
+        let radiusY = gridRows / 2
+        let srcMinX = max(0, px - radiusX)
+        let srcMaxX = min(imageWidth, px + radiusX + 1)
+        let srcMinY = max(0, py - radiusY)
+        let srcMaxY = min(imageHeight, py + radiusY + 1)
 
-        let cellWidth = previewRect.width / CGFloat(gridCount)
-        let cellHeight = previewRect.height / CGFloat(gridCount)
+        let cellWidth = previewRect.width / CGFloat(gridColumns)
+        let cellHeight = previewRect.height / CGFloat(gridRows)
 
         if srcMaxX > srcMinX && srcMaxY > srcMinY {
             let cropRect = CGRect(
@@ -322,9 +332,9 @@ final class CaptureOverlayView: NSView {
                 height: srcMaxY - srcMinY
             )
             if let cropped = backingImage.cropping(to: cropRect) {
-                let colStart = srcMinX - (px - radius)
+                let colStart = srcMinX - (px - radiusX)
                 let colCount = srcMaxX - srcMinX
-                let rowStartFromTop = srcMinY - (py - radius)
+                let rowStartFromTop = srcMinY - (py - radiusY)
                 let rowEndFromTop = rowStartFromTop + (srcMaxY - srcMinY)
 
                 let destX = previewRect.minX + CGFloat(colStart) * cellWidth
@@ -347,8 +357,8 @@ final class CaptureOverlayView: NSView {
 
         // Crosshair centered on the sampled physical pixel cell
         let centerCell = CGRect(
-            x: previewRect.minX + CGFloat(radius) * cellWidth,
-            y: previewRect.minY + CGFloat(radius) * cellHeight,
+            x: previewRect.minX + CGFloat(radiusX) * cellWidth,
+            y: previewRect.minY + CGFloat(radiusY) * cellHeight,
             width: cellWidth,
             height: cellHeight
         )
@@ -441,9 +451,9 @@ final class CaptureOverlayView: NSView {
     override func mouseEntered(with event: NSEvent) {
         let point = localPoint(from: event)
         if !isActiveOverlay {
-            delegate?.overlayViewDidBecomeActive(self)
+            delegate?.overlayViewDidRequestHoverActivation(self)
         }
-        if state.phase == .hovering {
+        if isActiveOverlay && state.phase == .hovering {
             refreshHover(at: point)
         }
     }
@@ -451,9 +461,9 @@ final class CaptureOverlayView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let point = localPoint(from: event)
         if !isActiveOverlay {
-            delegate?.overlayViewDidBecomeActive(self)
+            delegate?.overlayViewDidRequestHoverActivation(self)
         }
-        if state.phase == .hovering {
+        if isActiveOverlay && state.phase == .hovering {
             refreshHover(at: point)
         }
     }
@@ -461,7 +471,7 @@ final class CaptureOverlayView: NSView {
     override func mouseDown(with event: NSEvent) {
         let point = localPoint(from: event)
         if !isActiveOverlay {
-            delegate?.overlayViewDidBecomeActive(self)
+            delegate?.overlayViewDidRequestPointerActivation(self)
         }
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(self)
@@ -504,7 +514,9 @@ final class CaptureOverlayView: NSView {
     // MARK: - Keyboard Events
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.type == .keyDown else {
+        guard isActiveOverlay,
+              window?.isKeyWindow == true,
+              event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
         }
         let modifiers = event.modifierFlags.intersection(Self.relevantModifiers)
@@ -537,8 +549,10 @@ final class CaptureOverlayView: NSView {
             return
 
         case 48 where modifiers.isEmpty: // Tab
-            state.cycleGranularity(accessibilityEnabled: accessibilityEnabled)
-            refreshHover(at: state.cursorLocalPoint)
+            if state.phase == .hovering {
+                state.cycleGranularity(accessibilityEnabled: accessibilityEnabled)
+                refreshHover(at: state.cursorLocalPoint)
+            }
             return
 
         case 36 where modifiers.isEmpty, 76 where modifiers.isEmpty: // Return / keypad Enter

@@ -26,6 +26,8 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     private weak var activeOverlayView: CaptureOverlayView?
     private var captureTask: Task<Void, Never>?
     private var sessionToken: UInt64 = 0
+    private var previousFrontmostApp: NSRunningApplication?
+    private var pendingExcludedWindowIDs: Set<CGWindowID> = []
 
     public init(captureService: DisplayCaptureService = DisplayCaptureService()) {
         self.captureService = captureService
@@ -36,18 +38,20 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     }
 
     public func startCaptureSession() {
-        let excludedIDs = Set(
-            overlayWindows.compactMap { window -> CGWindowID? in
-                let num = window.windowNumber
-                return num > 0 ? CGWindowID(num) : nil
+        for window in overlayWindows {
+            let num = window.windowNumber
+            if num > 0 {
+                pendingExcludedWindowIDs.insert(CGWindowID(num))
             }
-        )
+        }
 
         if isCapturing || captureTask != nil {
-            cancelCaptureSession()
+            cancelCaptureSession(restorePreviousApp: false, clearPendingExcludedIDs: false)
         }
 
         guard DisplayCaptureService.hasScreenRecordingPermission() else {
+            pendingExcludedWindowIDs.removeAll()
+            restorePreviousFrontmostAppIfNeeded()
             delegate?.captureCoordinatorDidRequireScreenRecordingPermission(self)
             return
         }
@@ -55,22 +59,29 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         sessionToken &+= 1
         let token = sessionToken
         let service = captureService
+        let excludedIDs = pendingExcludedWindowIDs
 
         captureTask = Task { @MainActor [weak self] in
             do {
                 let snapshot = try await service.captureAllDisplays(excludingOverlayWindowIDs: excludedIDs)
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
+                self.pendingExcludedWindowIDs.removeAll()
                 self.presentOverlays(from: snapshot)
             } catch is CancellationError {
                 // Cancelled or superseded capture session; no overlay should be presented.
             } catch CaptureError.screenRecordingDenied {
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
+                self.pendingExcludedWindowIDs.removeAll()
+                self.restorePreviousFrontmostAppIfNeeded()
                 self.delegate?.captureCoordinatorDidRequireScreenRecordingPermission(self)
             } catch {
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
+                self.pendingExcludedWindowIDs.removeAll()
+                self.restorePreviousFrontmostAppIfNeeded()
+                NSSound.beep()
             }
         }
     }
@@ -83,16 +94,34 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
               let (backing, globalFrame) = view.currentCroppedSelection() else {
             return false
         }
-        cancelCaptureSession()
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
         delegate?.captureCoordinator(self, didPinImage: backing, globalFrame: globalFrame)
         return true
     }
 
     public func cancelCaptureSession() {
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
+    }
+
+    // MARK: - Session Lifecycle Helpers
+
+    private func cancelCaptureSession(
+        restorePreviousApp: Bool,
+        clearPendingExcludedIDs: Bool
+    ) {
         sessionToken &+= 1
         captureTask?.cancel()
         captureTask = nil
+        if clearPendingExcludedIDs {
+            pendingExcludedWindowIDs.removeAll()
+        }
+        dismissOverlayWindows()
+        if restorePreviousApp {
+            restorePreviousFrontmostAppIfNeeded()
+        }
+    }
 
+    private func dismissOverlayWindows() {
         let windowsToClose = overlayWindows
         overlayWindows.removeAll()
         activeOverlayView = nil
@@ -104,19 +133,18 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         }
     }
 
+    private func restorePreviousFrontmostAppIfNeeded() {
+        guard let app = previousFrontmostApp else { return }
+        previousFrontmostApp = nil
+        if !app.isTerminated {
+            _ = app.activate()
+        }
+    }
+
     // MARK: - Overlay Presentation
 
     private func presentOverlays(from snapshot: CaptureSnapshot) {
-        if !overlayWindows.isEmpty {
-            let staleWindows = overlayWindows
-            overlayWindows.removeAll()
-            activeOverlayView = nil
-            for window in staleWindows {
-                window.overlayView.delegate = nil
-                window.orderOut(nil)
-                window.close()
-            }
-        }
+        dismissOverlayWindows()
 
         let windows = snapshot.frames.map { frame -> CaptureOverlayWindow in
             let window = CaptureOverlayWindow(
@@ -136,9 +164,13 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         }
 
         let mouseGlobal = NSEvent.mouseLocation
-        let targetWindow = windows.first {
-            $0.overlayView.frameData.geometry.appKitFrame.contains(mouseGlobal)
-        } ?? windows[0]
+        let targetWindow = selectTargetWindow(from: windows, forGlobalMouseLocation: mouseGlobal)
+
+        if previousFrontmostApp == nil,
+           let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousFrontmostApp = frontmost
+        }
 
         NSApp?.activate(ignoringOtherApps: true)
         targetWindow.makeKeyAndOrderFront(nil)
@@ -147,20 +179,44 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         targetWindow.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
     }
 
-    // MARK: - CaptureOverlayViewDelegate
+    private func selectTargetWindow(
+        from windows: [CaptureOverlayWindow],
+        forGlobalMouseLocation point: CGPoint
+    ) -> CaptureOverlayWindow {
+        if let containing = windows.first(where: {
+            $0.overlayView.frameData.geometry.appKitFrame.contains(point)
+        }) {
+            return containing
+        }
+        return windows.min { lhs, rhs in
+            Self.squaredDistance(from: point, to: lhs.overlayView.frameData.geometry.appKitFrame)
+                < Self.squaredDistance(from: point, to: rhs.overlayView.frameData.geometry.appKitFrame)
+        } ?? windows[0]
+    }
 
-    func overlayViewDidBecomeActive(_ view: CaptureOverlayView) {
-        if activeOverlayView === view {
-            if !view.isActiveOverlay {
-                view.setActive(true, initialGlobalMouseLocation: NSEvent.mouseLocation)
-            }
-            return
+    private static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx: CGFloat
+        if point.x < rect.minX {
+            dx = rect.minX - point.x
+        } else if point.x > rect.maxX {
+            dx = point.x - rect.maxX
+        } else {
+            dx = 0
         }
 
-        if let previous = activeOverlayView {
-            previous.setActive(false, initialGlobalMouseLocation: nil)
+        let dy: CGFloat
+        if point.y < rect.minY {
+            dy = rect.minY - point.y
+        } else if point.y > rect.maxY {
+            dy = point.y - rect.maxY
+        } else {
+            dy = 0
         }
 
+        return dx * dx + dy * dy
+    }
+
+    private func activateOverlayView(_ view: CaptureOverlayView) {
         activeOverlayView = view
         view.setActive(true, initialGlobalMouseLocation: nil)
 
@@ -170,27 +226,61 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         }
     }
 
+    // MARK: - CaptureOverlayViewDelegate
+
+    func overlayViewDidRequestHoverActivation(_ view: CaptureOverlayView) {
+        if activeOverlayView === view {
+            if !view.isActiveOverlay {
+                view.setActive(true, initialGlobalMouseLocation: NSEvent.mouseLocation)
+            }
+            return
+        }
+
+        if let previous = activeOverlayView {
+            guard previous.state.phase == .hovering else { return }
+            previous.setActive(false, initialGlobalMouseLocation: nil)
+        }
+
+        activateOverlayView(view)
+    }
+
+    func overlayViewDidRequestPointerActivation(_ view: CaptureOverlayView) {
+        if activeOverlayView === view {
+            if !view.isActiveOverlay {
+                view.setActive(true, initialGlobalMouseLocation: NSEvent.mouseLocation)
+            }
+            return
+        }
+
+        if let previous = activeOverlayView {
+            previous.resetToHovering()
+            previous.setActive(false, initialGlobalMouseLocation: nil)
+        }
+
+        activateOverlayView(view)
+    }
+
     func overlayView(_ view: CaptureOverlayView, didCompleteCopy backing: ImageBackingStore) {
-        cancelCaptureSession()
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
         delegate?.captureCoordinator(self, didCopyImage: backing)
     }
 
     func overlayView(_ view: CaptureOverlayView, didCompleteSave backing: ImageBackingStore) {
-        cancelCaptureSession()
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
         delegate?.captureCoordinator(self, didSaveImage: backing)
     }
 
     func overlayView(_ view: CaptureOverlayView, didCompletePin backing: ImageBackingStore, globalFrame: CGRect) {
-        cancelCaptureSession()
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
         delegate?.captureCoordinator(self, didPinImage: backing, globalFrame: globalFrame)
     }
 
     func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String) {
-        cancelCaptureSession()
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
         delegate?.captureCoordinator(self, didCopyHexColor: hex)
     }
 
     func overlayViewDidCancel(_ view: CaptureOverlayView) {
-        cancelCaptureSession()
+        cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
     }
 }

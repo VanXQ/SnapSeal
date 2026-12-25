@@ -30,7 +30,7 @@ final class CaptureOverlayWindow: NSWindow {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = true
         hasShadow = false
-        backgroundColor = .clear
+        backgroundColor = .black
         acceptsMouseMovedEvents = true
         contentView = overlayView
         setFrame(screenFrame, display: true)
@@ -38,4 +38,8 @@ final class CaptureOverlayWindow: NSWindow {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
