@@ -2,6 +2,7 @@ import AppKit
 import CanvasModel
 import CoreGraphics
 import Foundation
+import QuartzCore
 import RedactionCore
 
 public enum AnnotationCanvasMode: Sendable, Equatable {
@@ -31,7 +32,6 @@ public extension AnnotationCanvasViewDelegate {
 @MainActor
 public final class AnnotationCanvasView: NSView {
     private static let relevantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
-    private static let handleDiameterPt: CGFloat = 8.0
     private static let handleHitTolerancePt: CGFloat = 10.0
     private static let itemHitTolerancePt: CGFloat = 8.0
     private static let defaultTextLogicalFontSize: CGFloat = 18.0
@@ -59,8 +59,12 @@ public final class AnnotationCanvasView: NSView {
     private var textCapsuleBackground: Bool = false
     private var activeRedactionStyle: RedactionStyle
 
+    internal let redactionCache = RedactionRenderCache()
+    private let baseImageLayer = CALayer()
+    private let foregroundView: AnnotationForegroundView
     private var cachedCompositeImage: CGImage?
     private var cachedRenderedItems: [AnnotationItem]?
+    internal private(set) var baseCompositeRenderCount: Int = 0
     private var interaction: InteractionState = .idle
     private var activeTextSession: InlineTextSession?
 
@@ -121,13 +125,19 @@ public final class AnnotationCanvasView: NSView {
         self.activeTool = document.items.isEmpty ? .rectangle : .select
         self.activeStyle = AnnotationStyle(strokeColor: .accentRed, lineWidth: 4.0, filled: false)
         self.activeRedactionStyle = redactionConfigProvider().defaultStyle
+        self.foregroundView = AnnotationForegroundView(frame: CGRect(origin: .zero, size: frame.size))
         super.init(frame: frame)
 
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        configureLayerHierarchy()
+
         if let selectedID = document.selectedItemID,
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
         }
+
+        refreshDisplay()
 
         if autoStartRedactionScan && document.redactionCandidates.isEmpty {
             startBackgroundRedactionScan()
@@ -162,9 +172,32 @@ public final class AnnotationCanvasView: NSView {
 
     override public func layout() {
         super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        baseImageLayer.frame = bounds
+        CATransaction.commit()
+        foregroundView.frame = bounds
+        foregroundView.needsDisplay = true
         if activeTextSession != nil {
             updateActiveTextEditorGeometryAndStyle()
         }
+    }
+
+    private func configureLayerHierarchy() {
+        guard let hostLayer = layer else { return }
+        hostLayer.isOpaque = true
+
+        baseImageLayer.frame = bounds
+        baseImageLayer.isOpaque = true
+        baseImageLayer.contentsGravity = .resize
+        baseImageLayer.contentsScale = backingStore.scaleFactor
+        baseImageLayer.magnificationFilter = .trilinear
+        baseImageLayer.minificationFilter = .trilinear
+        baseImageLayer.zPosition = -1
+        hostLayer.addSublayer(baseImageLayer)
+
+        foregroundView.autoresizingMask = [.width, .height]
+        addSubview(foregroundView)
     }
 
     // MARK: - Public Toolbar & Host Controls
@@ -307,7 +340,7 @@ public final class AnnotationCanvasView: NSView {
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
         }
-        needsDisplay = true
+        refreshDisplay()
         notifyDocumentAndToolbarChanged()
     }
 
@@ -323,7 +356,7 @@ public final class AnnotationCanvasView: NSView {
            let selected = document.items.first(where: { $0.id == selectedID }) {
             syncStyleState(from: selected)
         }
-        needsDisplay = true
+        refreshDisplay()
         notifyDocumentAndToolbarChanged()
     }
 
@@ -357,7 +390,7 @@ public final class AnnotationCanvasView: NSView {
                     self.isHighlightingUncoveredCandidates = false
                 }
                 if self.isHighlightingUncoveredCandidates {
-                    self.needsDisplay = true
+                    self.refreshDisplay()
                 }
                 self.notifyDocumentAndToolbarChanged()
             } catch {
@@ -378,7 +411,7 @@ public final class AnnotationCanvasView: NSView {
         if uncovered.isEmpty {
             if isHighlightingUncoveredCandidates {
                 isHighlightingUncoveredCandidates = false
-                needsDisplay = true
+                refreshDisplay()
                 notifyToolbarStateChanged()
             }
             return
@@ -395,7 +428,7 @@ public final class AnnotationCanvasView: NSView {
             _ = applySmartRedaction(forceApply: true)
         } else {
             isHighlightingUncoveredCandidates.toggle()
-            needsDisplay = true
+            refreshDisplay()
             notifyToolbarStateChanged()
         }
     }
@@ -413,7 +446,7 @@ public final class AnnotationCanvasView: NSView {
         }
         if !forceApply, isHighlightingUncoveredCandidates {
             isHighlightingUncoveredCandidates = false
-            needsDisplay = true
+            refreshDisplay()
             notifyToolbarStateChanged()
         }
         return 0
@@ -438,7 +471,7 @@ public final class AnnotationCanvasView: NSView {
         if added > 0 {
             commitDocument(next)
         } else {
-            needsDisplay = true
+            refreshDisplay()
             notifyToolbarStateChanged()
         }
         dispatchExport(prompt.pendingAction)
@@ -449,7 +482,7 @@ public final class AnnotationCanvasView: NSView {
         commitActiveTextIfNeeded()
         highRiskGuardPrompt = nil
         isHighlightingUncoveredCandidates = false
-        needsDisplay = true
+        refreshDisplay()
         notifyToolbarStateChanged()
         dispatchExport(prompt.pendingAction)
     }
@@ -458,7 +491,7 @@ public final class AnnotationCanvasView: NSView {
         guard highRiskGuardPrompt != nil else { return }
         highRiskGuardPrompt = nil
         isHighlightingUncoveredCandidates = false
-        needsDisplay = true
+        refreshDisplay()
         notifyToolbarStateChanged()
     }
 
@@ -472,7 +505,7 @@ public final class AnnotationCanvasView: NSView {
                 pendingAction: action
             )
             isHighlightingUncoveredCandidates = true
-            needsDisplay = true
+            refreshDisplay()
             notifyToolbarStateChanged()
             return
         }
@@ -480,7 +513,7 @@ public final class AnnotationCanvasView: NSView {
         let hadPrompt = highRiskGuardPrompt != nil
         highRiskGuardPrompt = nil
         if hadPrompt {
-            needsDisplay = true
+            refreshDisplay()
             notifyToolbarStateChanged()
         }
         dispatchExport(action)
@@ -528,7 +561,7 @@ public final class AnnotationCanvasView: NSView {
             if next != document {
                 commitDocument(next)
             } else {
-                needsDisplay = true
+                refreshDisplay()
             }
         } else if !trimmed.isEmpty {
             let newItem = AnnotationItem(
@@ -545,7 +578,7 @@ public final class AnnotationCanvasView: NSView {
             next.selectedItemID = newItem.id
             commitDocument(next)
         } else {
-            needsDisplay = true
+            refreshDisplay()
         }
     }
 
@@ -553,13 +586,17 @@ public final class AnnotationCanvasView: NSView {
     public func cancelActiveTextIfNeeded() -> Bool {
         guard activeTextSession != nil else { return false }
         teardownTextSession(restoreFirstResponder: true)
-        needsDisplay = true
+        refreshDisplay()
         return true
     }
 
     public func compositedBackingStore() -> ImageBackingStore {
         commitActiveTextIfNeeded()
-        return CanvasCompositor.render(document: document, backingStore: backingStore)
+        return CanvasCompositor.render(
+            document: document,
+            backingStore: backingStore,
+            redactionCache: redactionCache
+        )
     }
 
     public func teardown() {
@@ -571,79 +608,156 @@ public final class AnnotationCanvasView: NSView {
         isHighlightingUncoveredCandidates = false
         teardownTextSession(restoreFirstResponder: false)
         interaction = .idle
+        redactionCache.clear()
         cachedCompositeImage = nil
         cachedRenderedItems = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        baseImageLayer.contents = nil
+        CATransaction.commit()
+        foregroundView.update(state: .empty)
         delegate = nil
     }
 
-    // MARK: - Drawing & Composite Cache
+    // MARK: - Layered 120Hz Rendering & Composite Cache
 
-    override public func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext,
-              bounds.width > 0,
-              bounds.height > 0 else {
-            return
+    /// Determines whether an actively created or dragged item can be rendered directly on
+    /// the lightweight transparent foreground overlay without re-compositing the base image.
+    internal nonisolated static func canUseFastForegroundOverlay(
+        activeItem: AnnotationItem,
+        inDocumentItems items: [AnnotationItem],
+        isNewDraft: Bool,
+        scaleFactor: CGFloat
+    ) -> Bool {
+        guard isFastOverlayEligiblePayload(activeItem.payload) else {
+            return false
         }
 
-        let renderItems = effectiveRenderItems()
-        let compositeImage = resolveCompositeImage(for: renderItems)
-
-        context.saveGState()
-        context.interpolationQuality = .high
-        context.draw(compositeImage, in: bounds)
-        context.restoreGState()
-
-        if isHighlightingUncoveredCandidates {
-            drawUncoveredCandidateHighlights(in: context)
+        // Pass 5 (loupe) magnifies Pass 4 items underneath it, so any loupe requires full compositing.
+        for item in items {
+            if case .loupe = item.payload {
+                return false
+            }
         }
 
-        if let selectedItem = activeSelectedItemForChrome(from: renderItems) {
-            drawSelectionChrome(for: selectedItem, in: context)
+        if isNewDraft {
+            return true
+        }
+
+        guard let activeIndex = items.firstIndex(where: { $0.id == activeItem.id }) else {
+            return false
+        }
+
+        let safeScale = max(1.0, scaleFactor.isFinite ? scaleFactor : 1.0)
+        let activeRect = expandedPass4PixelBounds(for: activeItem, scaleFactor: safeScale)
+
+        let upperSlice = items[(activeIndex + 1)...]
+        for upper in upperSlice where isFastOverlayEligiblePayload(upper.payload) {
+            let upperRect = expandedPass4PixelBounds(for: upper, scaleFactor: safeScale)
+            if activeRect.intersects(upperRect) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private nonisolated static func isFastOverlayEligiblePayload(_ payload: AnnotationPayload) -> Bool {
+        switch payload {
+        case .rectangle, .ellipse, .arrow, .stepBadge, .text:
+            return true
+        case .redaction, .highlighter, .spotlight, .loupe:
+            return false
         }
     }
 
-    private func drawUncoveredCandidateHighlights(in context: CGContext) {
-        let uncovered = document.uncoveredCandidates()
-        guard !uncovered.isEmpty else { return }
-
-        let viewport = currentViewport()
-        context.saveGState()
-        for candidate in uncovered {
-            let viewRect = viewport.pixelRectToViewRect(candidate.pixelRect).standardized
-            guard viewRect.width > 0.5, viewRect.height > 0.5 else { continue }
-            let tintColor: NSColor = candidate.severity == .high ? .systemRed : .systemOrange
-
-            context.setFillColor(tintColor.withAlphaComponent(0.12).cgColor)
-            context.fill(viewRect)
-
-            context.setStrokeColor(tintColor.withAlphaComponent(0.92).cgColor)
-            context.setLineWidth(1.75)
-            context.setLineDash(phase: 0, lengths: [5.0, 3.0])
-            context.stroke(viewRect)
-        }
-        context.restoreGState()
+    private nonisolated static func expandedPass4PixelBounds(
+        for item: AnnotationItem,
+        scaleFactor: CGFloat
+    ) -> CGRect {
+        let base = CanvasHitTesting.boundingPixelRect(of: item, scaleFactor: scaleFactor)
+        let strokePx = max(1.0, item.style.lineWidth.isFinite ? item.style.lineWidth : 4.0) * scaleFactor
+        let margin = max(strokePx * 3.5, 16.0 * scaleFactor)
+        return base.insetBy(dx: -margin, dy: -margin)
     }
 
-    private func effectiveRenderItems() -> [AnnotationItem] {
-        var items = document.items
-
+    private func refreshDisplay() {
+        var baseDocItems = document.items
         if let editingID = activeTextSession?.editingItemID {
-            items.removeAll { $0.id == editingID }
+            baseDocItems.removeAll { $0.id == editingID }
         }
+
+        let baseItems: [AnnotationItem]
+        let overlayItem: AnnotationItem?
+        let chromeItem: AnnotationItem?
 
         switch interaction {
         case .idle:
-            break
-        case .draggingItem(let itemID, _, _, let currentItem, _),
-             .draggingHandle(let itemID, _, _, let currentItem, _):
-            if let idx = items.firstIndex(where: { $0.id == itemID }) {
-                items[idx] = currentItem
-            }
+            baseItems = baseDocItems
+            overlayItem = nil
+            chromeItem = activeSelectedItemForChrome(from: baseDocItems)
+
         case .creatingDraft(_, _, let draftItem):
-            items.append(draftItem)
+            if Self.canUseFastForegroundOverlay(
+                activeItem: draftItem,
+                inDocumentItems: baseDocItems,
+                isNewDraft: true,
+                scaleFactor: document.baseScaleFactor
+            ) {
+                baseItems = baseDocItems
+                overlayItem = draftItem
+            } else {
+                baseItems = baseDocItems + [draftItem]
+                overlayItem = nil
+            }
+            chromeItem = nil
+
+        case .draggingItem(let itemID, _, _, let currentItem, let moved),
+             .draggingHandle(let itemID, _, _, let currentItem, let moved):
+            if !moved {
+                // Unmoved click: keep base layer intact with zero recomposite.
+                baseItems = baseDocItems
+                overlayItem = nil
+                chromeItem = activeSelectedItemForChrome(from: baseDocItems)
+            } else if Self.canUseFastForegroundOverlay(
+                activeItem: currentItem,
+                inDocumentItems: baseDocItems,
+                isNewDraft: false,
+                scaleFactor: document.baseScaleFactor
+            ) {
+                baseItems = baseDocItems.filter { $0.id != itemID }
+                overlayItem = currentItem
+                chromeItem = (document.selectedItemID == itemID)
+                    ? currentItem
+                    : activeSelectedItemForChrome(from: baseDocItems)
+            } else {
+                var replaced = baseDocItems
+                if let idx = replaced.firstIndex(where: { $0.id == itemID }) {
+                    replaced[idx] = currentItem
+                }
+                baseItems = replaced
+                overlayItem = nil
+                chromeItem = activeSelectedItemForChrome(from: replaced)
+            }
         }
 
-        return items
+        let compositeImage = resolveCompositeImage(for: baseItems)
+        if baseImageLayer.contents as AnyObject? !== compositeImage as AnyObject {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            baseImageLayer.contents = compositeImage
+            CATransaction.commit()
+        }
+
+        let highlightedCandidates = isHighlightingUncoveredCandidates ? document.uncoveredCandidates() : []
+        let foregroundState = ForegroundRenderState(
+            imagePixelSize: backingStore.pixelSize,
+            scaleFactor: max(1.0, document.baseScaleFactor),
+            overlayItem: overlayItem,
+            chromeItem: chromeItem,
+            uncoveredCandidates: highlightedCandidates
+        )
+        foregroundView.update(state: foregroundState)
     }
 
     private func resolveCompositeImage(for items: [AnnotationItem]) -> CGImage {
@@ -663,7 +777,12 @@ public final class AnnotationCanvasView: NSView {
             baseScaleFactor: document.baseScaleFactor,
             items: items
         )
-        let rendered = CanvasCompositor.render(document: transientDocument, backingStore: backingStore)
+        baseCompositeRenderCount += 1
+        let rendered = CanvasCompositor.render(
+            document: transientDocument,
+            backingStore: backingStore,
+            redactionCache: redactionCache
+        )
         cachedCompositeImage = rendered.cgImage
         cachedRenderedItems = items
         return rendered.cgImage
@@ -675,72 +794,6 @@ public final class AnnotationCanvasView: NSView {
             return nil
         }
         return renderItems.first { $0.id == selectedID }
-    }
-
-    private func drawSelectionChrome(for item: AnnotationItem, in context: CGContext) {
-        let viewport = currentViewport()
-        let pixelBounds = CanvasHitTesting.boundingPixelRect(
-            of: item,
-            scaleFactor: document.baseScaleFactor
-        )
-        let viewRect = viewport.pixelRectToViewRect(pixelBounds)
-        let expandedRect = viewRect.insetBy(dx: -2.0, dy: -2.0)
-
-        context.saveGState()
-
-        // Dashed white + blue bounding rectangle for high contrast on any background
-        if expandedRect.width > 0.5 || expandedRect.height > 0.5 {
-            context.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
-            context.setLineWidth(1.5)
-            context.setLineDash(phase: 0, lengths: [])
-            context.stroke(expandedRect)
-
-            context.setStrokeColor(NSColor.systemBlue.cgColor)
-            context.setLineWidth(1.25)
-            context.setLineDash(phase: 0, lengths: [4.0, 3.0])
-            context.stroke(expandedRect)
-        }
-
-        // Subtle guide lines for bendable arrow control handle
-        if case .arrow(let start, let control, let end) = item.payload {
-            let controlPixel = control ?? CGPoint(
-                x: (start.x + end.x) * 0.5,
-                y: (start.y + end.y) * 0.5
-            )
-            let startPt = viewport.pixelPointToViewPoint(start)
-            let controlPt = viewport.pixelPointToViewPoint(controlPixel)
-            let endPt = viewport.pixelPointToViewPoint(end)
-
-            context.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.55).cgColor)
-            context.setLineWidth(1.0)
-            context.setLineDash(phase: 0, lengths: [3.0, 3.0])
-            context.beginPath()
-            context.move(to: startPt)
-            context.addLine(to: controlPt)
-            context.addLine(to: endPt)
-            context.strokePath()
-        }
-
-        // 8pt white-filled blue-stroked circular handles
-        let handles = CanvasHitTesting.handles(for: item, scaleFactor: document.baseScaleFactor)
-        let radius = Self.handleDiameterPt * 0.5
-        context.setLineDash(phase: 0, lengths: [])
-        for (_, pixelPoint) in handles {
-            let center = viewport.pixelPointToViewPoint(pixelPoint)
-            let circleRect = CGRect(
-                x: center.x - radius,
-                y: center.y - radius,
-                width: Self.handleDiameterPt,
-                height: Self.handleDiameterPt
-            )
-            context.setFillColor(NSColor.white.cgColor)
-            context.fillEllipse(in: circleRect)
-            context.setStrokeColor(NSColor.systemBlue.cgColor)
-            context.setLineWidth(1.5)
-            context.strokeEllipse(in: circleRect)
-        }
-
-        context.restoreGState()
     }
 
     // MARK: - Pointer Interaction
@@ -886,7 +939,7 @@ public final class AnnotationCanvasView: NSView {
                 currentItem: updated,
                 moved: moved
             )
-            needsDisplay = true
+            refreshDisplay()
 
         case .draggingHandle(let itemID, let handle, let originalItem, _, let wasMoved):
             let updated = CanvasHitTesting.applyHandleDrag(
@@ -903,7 +956,7 @@ public final class AnnotationCanvasView: NSView {
                 currentItem: updated,
                 moved: moved
             )
-            needsDisplay = true
+            refreshDisplay()
 
         case .creatingDraft(let tool, let anchorPixel, var draft):
             updateDraft(
@@ -914,7 +967,7 @@ public final class AnnotationCanvasView: NSView {
                 shiftPressed: event.modifierFlags.contains(.shift)
             )
             interaction = .creatingDraft(tool: tool, anchorPixel: anchorPixel, draftItem: draft)
-            needsDisplay = true
+            refreshDisplay()
         }
     }
 
@@ -938,7 +991,7 @@ public final class AnnotationCanvasView: NSView {
         case .draggingItem(let itemID, _, let originalItem, let currentItem, let moved):
             guard moved, currentItem != originalItem,
                   let idx = document.items.firstIndex(where: { $0.id == itemID }) else {
-                needsDisplay = true
+                refreshDisplay()
                 return
             }
             var next = document
@@ -949,7 +1002,7 @@ public final class AnnotationCanvasView: NSView {
         case .draggingHandle(let itemID, _, let originalItem, let currentItem, let moved):
             guard moved, currentItem != originalItem,
                   let idx = document.items.firstIndex(where: { $0.id == itemID }) else {
-                needsDisplay = true
+                refreshDisplay()
                 return
             }
             var next = document
@@ -1157,7 +1210,7 @@ public final class AnnotationCanvasView: NSView {
         if let itemID, let selected = updated.items.first(where: { $0.id == itemID }) {
             syncStyleState(from: selected)
         }
-        needsDisplay = true
+        refreshDisplay()
         notifyDocumentAndToolbarChanged()
     }
 
@@ -1168,7 +1221,7 @@ public final class AnnotationCanvasView: NSView {
             undoStack.replaceCurrentWithoutHistory(deselected)
         }
         interaction = .creatingDraft(tool: tool, anchorPixel: anchorPixel, draftItem: draft)
-        needsDisplay = true
+        refreshDisplay()
     }
 
     private func updateDraft(
@@ -1262,7 +1315,7 @@ public final class AnnotationCanvasView: NSView {
                 return
             }
             guard rect.width >= 4.0, rect.height >= 4.0 else {
-                needsDisplay = true
+                refreshDisplay()
                 return
             }
             var next = document
@@ -1273,7 +1326,7 @@ public final class AnnotationCanvasView: NSView {
         case .arrow:
             guard case .arrow(let start, _, let end) = draft.payload,
                   hypot(end.x - start.x, end.y - start.y) >= 6.0 else {
-                needsDisplay = true
+                refreshDisplay()
                 return
             }
             var next = document
@@ -1292,7 +1345,7 @@ public final class AnnotationCanvasView: NSView {
 
         case .highlighter:
             guard case .highlighter(let points, _) = draft.payload, !points.isEmpty else {
-                needsDisplay = true
+                refreshDisplay()
                 return
             }
             var next = document
@@ -1307,7 +1360,7 @@ public final class AnnotationCanvasView: NSView {
             commitDocument(next)
 
         case .select, .text:
-            needsDisplay = true
+            refreshDisplay()
         }
     }
 
@@ -1381,11 +1434,11 @@ public final class AnnotationCanvasView: NSView {
             textView: textView
         )
 
-        addSubview(textView)
+        addSubview(textView, positioned: .above, relativeTo: foregroundView)
         updateActiveTextEditorGeometryAndStyle()
         window?.makeFirstResponder(textView)
         textView.setSelectedRange(NSRange(location: initialText.utf16.count, length: 0))
-        needsDisplay = true
+        refreshDisplay()
     }
 
     private func updateActiveTextEditorGeometryAndStyle() {
@@ -1481,7 +1534,7 @@ public final class AnnotationCanvasView: NSView {
         if isHighlightingUncoveredCandidates && document.uncoveredCandidates().isEmpty {
             isHighlightingUncoveredCandidates = false
         }
-        needsDisplay = true
+        refreshDisplay()
         notifyDocumentAndToolbarChanged()
     }
 
@@ -1558,6 +1611,183 @@ public final class AnnotationCanvasView: NSView {
         default:
             return false
         }
+    }
+}
+
+// MARK: - Lightweight Dynamic Foreground Overlay
+
+private struct ForegroundRenderState {
+    static let empty = ForegroundRenderState(
+        imagePixelSize: .zero,
+        scaleFactor: 1.0,
+        overlayItem: nil,
+        chromeItem: nil,
+        uncoveredCandidates: []
+    )
+
+    let imagePixelSize: CGSize
+    let scaleFactor: CGFloat
+    let overlayItem: AnnotationItem?
+    let chromeItem: AnnotationItem?
+    let uncoveredCandidates: [RedactionCandidate]
+}
+
+@MainActor
+private final class AnnotationForegroundView: NSView {
+    private static let handleDiameterPt: CGFloat = 8.0
+
+    private var state: ForegroundRenderState = .empty
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    func update(state: ForegroundRenderState) {
+        self.state = state
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext,
+              bounds.width > 0,
+              bounds.height > 0 else {
+            return
+        }
+
+        if let overlayItem = state.overlayItem,
+           state.imagePixelSize.width > 0,
+           state.imagePixelSize.height > 0 {
+            let scaleX = bounds.width / state.imagePixelSize.width
+            let scaleY = bounds.height / state.imagePixelSize.height
+            context.saveGState()
+            context.translateBy(x: bounds.minX, y: bounds.maxY)
+            context.scaleBy(x: scaleX, y: -scaleY)
+            CanvasCompositor.drawVectorPayload(overlayItem, scale: state.scaleFactor, in: context)
+            context.restoreGState()
+        }
+
+        let viewport = ViewportTransform(imagePixelSize: state.imagePixelSize, viewBounds: bounds)
+
+        if !state.uncoveredCandidates.isEmpty {
+            drawUncoveredCandidateHighlights(
+                candidates: state.uncoveredCandidates,
+                viewport: viewport,
+                in: context
+            )
+        }
+
+        if let chromeItem = state.chromeItem {
+            drawSelectionChrome(
+                for: chromeItem,
+                scaleFactor: state.scaleFactor,
+                viewport: viewport,
+                in: context
+            )
+        }
+    }
+
+    private func drawUncoveredCandidateHighlights(
+        candidates: [RedactionCandidate],
+        viewport: ViewportTransform,
+        in context: CGContext
+    ) {
+        context.saveGState()
+        for candidate in candidates {
+            let viewRect = viewport.pixelRectToViewRect(candidate.pixelRect).standardized
+            guard viewRect.width > 0.5, viewRect.height > 0.5 else { continue }
+            let tintColor: NSColor = candidate.severity == .high ? .systemRed : .systemOrange
+
+            context.setFillColor(tintColor.withAlphaComponent(0.12).cgColor)
+            context.fill(viewRect)
+
+            context.setStrokeColor(tintColor.withAlphaComponent(0.92).cgColor)
+            context.setLineWidth(1.75)
+            context.setLineDash(phase: 0, lengths: [5.0, 3.0])
+            context.stroke(viewRect)
+        }
+        context.restoreGState()
+    }
+
+    private func drawSelectionChrome(
+        for item: AnnotationItem,
+        scaleFactor: CGFloat,
+        viewport: ViewportTransform,
+        in context: CGContext
+    ) {
+        let pixelBounds = CanvasHitTesting.boundingPixelRect(
+            of: item,
+            scaleFactor: scaleFactor
+        )
+        let viewRect = viewport.pixelRectToViewRect(pixelBounds)
+        let expandedRect = viewRect.insetBy(dx: -2.0, dy: -2.0)
+
+        context.saveGState()
+
+        // Dashed white + blue bounding rectangle for high contrast on any background
+        if expandedRect.width > 0.5 || expandedRect.height > 0.5 {
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+            context.setLineWidth(1.5)
+            context.setLineDash(phase: 0, lengths: [])
+            context.stroke(expandedRect)
+
+            context.setStrokeColor(NSColor.systemBlue.cgColor)
+            context.setLineWidth(1.25)
+            context.setLineDash(phase: 0, lengths: [4.0, 3.0])
+            context.stroke(expandedRect)
+        }
+
+        // Subtle guide lines for bendable arrow control handle
+        if case .arrow(let start, let control, let end) = item.payload {
+            let controlPixel = control ?? CGPoint(
+                x: (start.x + end.x) * 0.5,
+                y: (start.y + end.y) * 0.5
+            )
+            let startPt = viewport.pixelPointToViewPoint(start)
+            let controlPt = viewport.pixelPointToViewPoint(controlPixel)
+            let endPt = viewport.pixelPointToViewPoint(end)
+
+            context.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.55).cgColor)
+            context.setLineWidth(1.0)
+            context.setLineDash(phase: 0, lengths: [3.0, 3.0])
+            context.beginPath()
+            context.move(to: startPt)
+            context.addLine(to: controlPt)
+            context.addLine(to: endPt)
+            context.strokePath()
+        }
+
+        // 8pt white-filled blue-stroked circular handles
+        let handles = CanvasHitTesting.handles(for: item, scaleFactor: scaleFactor)
+        let radius = Self.handleDiameterPt * 0.5
+        context.setLineDash(phase: 0, lengths: [])
+        for (_, pixelPoint) in handles {
+            let center = viewport.pixelPointToViewPoint(pixelPoint)
+            let circleRect = CGRect(
+                x: center.x - radius,
+                y: center.y - radius,
+                width: Self.handleDiameterPt,
+                height: Self.handleDiameterPt
+            )
+            context.setFillColor(NSColor.white.cgColor)
+            context.fillEllipse(in: circleRect)
+            context.setStrokeColor(NSColor.systemBlue.cgColor)
+            context.setLineWidth(1.5)
+            context.strokeEllipse(in: circleRect)
+        }
+
+        context.restoreGState()
     }
 }
 

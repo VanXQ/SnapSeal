@@ -25,7 +25,8 @@ public enum CanvasCompositor {
 
     public static func render(
         document: CanvasDocument,
-        backingStore: ImageBackingStore
+        backingStore: ImageBackingStore,
+        redactionCache: RedactionRenderCache? = nil
     ) -> ImageBackingStore {
         guard !document.items.isEmpty else {
             return backingStore
@@ -68,6 +69,7 @@ public enum CanvasCompositor {
                     style: style,
                     backingStore: backingStore,
                     scale: scale,
+                    redactionCache: redactionCache,
                     context: context
                 )
             }
@@ -91,53 +93,8 @@ public enum CanvasCompositor {
         // Pass 4: Vector shapes, arrows, step badges, and text in document.items Z-order
         for item in document.items {
             switch item.payload {
-            case .rectangle(let rect, let cornerRadius):
-                drawRectangle(
-                    rect: rect,
-                    cornerRadius: cornerRadius,
-                    style: item.style,
-                    scale: scale,
-                    context: context
-                )
-
-            case .ellipse(let rect):
-                drawEllipse(
-                    rect: rect,
-                    style: item.style,
-                    scale: scale,
-                    context: context
-                )
-
-            case .arrow(let start, let control, let end):
-                drawArrow(
-                    start: start,
-                    control: control,
-                    end: end,
-                    style: item.style,
-                    scale: scale,
-                    context: context
-                )
-
-            case .stepBadge(let center, let tail, let number):
-                drawStepBadge(
-                    center: center,
-                    tail: tail,
-                    number: number,
-                    style: item.style,
-                    scale: scale,
-                    context: context
-                )
-
-            case .text(let origin, let content, let fontSize, let capsuleBackground):
-                drawText(
-                    origin: origin,
-                    content: content,
-                    fontSize: fontSize,
-                    capsuleBackground: capsuleBackground,
-                    style: item.style,
-                    scale: scale,
-                    context: context
-                )
+            case .rectangle, .ellipse, .arrow, .stepBadge, .text:
+                drawVectorPayload(item, scale: scale, in: context)
 
             case .redaction, .highlighter, .spotlight, .loupe:
                 break
@@ -174,6 +131,75 @@ public enum CanvasCompositor {
         return ImageBackingStore(cgImage: outputImage, scaleFactor: backingStore.scaleFactor)
     }
 
+    // MARK: - Shared Vector Payload Rendering
+
+    internal static func drawVectorPayload(
+        _ item: AnnotationItem,
+        scale: CGFloat,
+        in context: CGContext
+    ) {
+        switch item.payload {
+        case .rectangle(let rect, let cornerRadius):
+            drawRectangle(
+                rect: rect,
+                cornerRadius: cornerRadius,
+                style: item.style,
+                scale: scale,
+                context: context
+            )
+
+        case .ellipse(let rect):
+            drawEllipse(
+                rect: rect,
+                style: item.style,
+                scale: scale,
+                context: context
+            )
+
+        case .arrow(let start, let control, let end):
+            drawArrow(
+                start: start,
+                control: control,
+                end: end,
+                style: item.style,
+                scale: scale,
+                context: context
+            )
+
+        case .stepBadge(let center, let tail, let number):
+            drawStepBadge(
+                center: center,
+                tail: tail,
+                number: number,
+                style: item.style,
+                scale: scale,
+                context: context
+            )
+
+        case .highlighter(let points, let width):
+            drawHighlighter(
+                points: points,
+                width: width,
+                style: item.style,
+                context: context
+            )
+
+        case .text(let origin, let content, let fontSize, let capsuleBackground):
+            drawText(
+                origin: origin,
+                content: content,
+                fontSize: fontSize,
+                capsuleBackground: capsuleBackground,
+                style: item.style,
+                scale: scale,
+                context: context
+            )
+
+        case .redaction, .spotlight, .loupe:
+            break
+        }
+    }
+
     // MARK: - Pass 1: Redactions
 
     private static func drawRedaction(
@@ -181,13 +207,38 @@ public enum CanvasCompositor {
         style: RedactionStyle,
         backingStore: ImageBackingStore,
         scale: CGFloat,
+        redactionCache: RedactionRenderCache?,
         context: CGContext
     ) {
         guard let r = sanitizedNonEmptyRect(rect) else { return }
 
         switch style {
         case .smartFill:
-            let fillColor = BackgroundColorSampler.medianBorderColor(in: backingStore, around: r)
+            let fillColor: RGBAColor
+            if let redactionCache {
+                let maxWFloat = CGFloat(backingStore.cgImage.width)
+                let maxHFloat = CGFloat(backingStore.cgImage.height)
+                let rectMinX = Int(min(max(0, floor(r.minX)), maxWFloat))
+                let rectMinY = Int(min(max(0, floor(r.minY)), maxHFloat))
+                let rectMaxX = Int(min(max(0, ceil(r.maxX)), maxWFloat))
+                let rectMaxY = Int(min(max(0, ceil(r.maxY)), maxHFloat))
+                let key = RedactionCacheKey(
+                    minX: rectMinX,
+                    minY: rectMinY,
+                    width: max(0, rectMaxX - rectMinX),
+                    height: max(0, rectMaxY - rectMinY),
+                    style: .smartFill
+                )
+                if let cached = redactionCache.smartFillColor(for: key) {
+                    fillColor = cached
+                } else {
+                    let computed = BackgroundColorSampler.medianBorderColor(in: backingStore, around: r)
+                    redactionCache.storeSmartFillColor(computed, for: key)
+                    fillColor = computed
+                }
+            } else {
+                fillColor = BackgroundColorSampler.medianBorderColor(in: backingStore, around: r)
+            }
             let cr = min(2.0 * scale, min(r.width, r.height) * 0.25)
             context.saveGState()
             let path = CGPath(roundedRect: r, cornerWidth: cr, cornerHeight: cr, transform: nil)
@@ -197,22 +248,38 @@ public enum CanvasCompositor {
             context.restoreGState()
 
         case .pixelate:
-            guard let clamped = PixelRect(cgRect: r).integralClamped(to: backingStore.pixelSize),
-                  let cropped = backingStore.cgImage.cropping(to: clamped.cgRect) else {
+            guard let clamped = PixelRect(cgRect: r).integralClamped(to: backingStore.pixelSize) else {
                 return
             }
-            let ciInput = CIImage(cgImage: cropped)
-            let extent = ciInput.extent
-            let pixelScale = min(18.0, max(6.0, clamped.height * 0.28))
+            let cacheKey = RedactionCacheKey(
+                minX: Int(clamped.x),
+                minY: Int(clamped.y),
+                width: Int(clamped.width),
+                height: Int(clamped.height),
+                style: .pixelate
+            )
+            let filteredImage: CGImage
+            if let cached = redactionCache?.filteredImage(for: cacheKey) {
+                filteredImage = cached
+            } else {
+                guard let cropped = backingStore.cgImage.cropping(to: clamped.cgRect) else {
+                    return
+                }
+                let ciInput = CIImage(cgImage: cropped)
+                let extent = ciInput.extent
+                let pixelScale = min(18.0, max(6.0, clamped.height * 0.28))
 
-            guard let filter = CIFilter(name: "CIPixellate") else { return }
-            filter.setValue(ciInput.clampedToExtent(), forKey: kCIInputImageKey)
-            filter.setValue(pixelScale, forKey: kCIInputScaleKey)
-            filter.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: kCIInputCenterKey)
+                guard let filter = CIFilter(name: "CIPixellate") else { return }
+                filter.setValue(ciInput.clampedToExtent(), forKey: kCIInputImageKey)
+                filter.setValue(pixelScale, forKey: kCIInputScaleKey)
+                filter.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: kCIInputCenterKey)
 
-            guard let output = filter.outputImage?.cropped(to: extent),
-                  let filteredImage = sharedCIContext.context.createCGImage(output, from: extent) else {
-                return
+                guard let output = filter.outputImage?.cropped(to: extent),
+                      let created = sharedCIContext.context.createCGImage(output, from: extent) else {
+                    return
+                }
+                redactionCache?.storeFilteredImage(created, for: cacheKey)
+                filteredImage = created
             }
 
             context.saveGState()
@@ -224,41 +291,55 @@ public enum CanvasCompositor {
             guard let clamped = PixelRect(cgRect: r).integralClamped(to: backingStore.pixelSize) else {
                 return
             }
-            let blurRadius = min(20.0, max(6.0, clamped.height * 0.32))
-            let pad = ceil(blurRadius * 3.0)
-            let imgW = backingStore.pixelSize.width
-            let imgH = backingStore.pixelSize.height
-
-            let expMinX = max(0, clamped.x - pad)
-            let expMinY = max(0, clamped.y - pad)
-            let expMaxX = min(imgW, clamped.x + clamped.width + pad)
-            let expMaxY = min(imgH, clamped.y + clamped.height + pad)
-            let expandedRect = CGRect(
-                x: expMinX,
-                y: expMinY,
-                width: expMaxX - expMinX,
-                height: expMaxY - expMinY
+            let cacheKey = RedactionCacheKey(
+                minX: Int(clamped.x),
+                minY: Int(clamped.y),
+                width: Int(clamped.width),
+                height: Int(clamped.height),
+                style: .blur
             )
-            guard expandedRect.width >= 1, expandedRect.height >= 1,
-                  let expandedCrop = backingStore.cgImage.cropping(to: expandedRect) else {
-                return
-            }
+            let blurredImage: CGImage
+            if let cached = redactionCache?.filteredImage(for: cacheKey) {
+                blurredImage = cached
+            } else {
+                let blurRadius = min(20.0, max(6.0, clamped.height * 0.32))
+                let pad = ceil(blurRadius * 3.0)
+                let imgW = backingStore.pixelSize.width
+                let imgH = backingStore.pixelSize.height
 
-            let ciInput = CIImage(cgImage: expandedCrop).clampedToExtent()
-            guard let filter = CIFilter(name: "CIGaussianBlur") else { return }
-            filter.setValue(ciInput, forKey: kCIInputImageKey)
-            filter.setValue(blurRadius, forKey: kCIInputRadiusKey)
+                let expMinX = max(0, clamped.x - pad)
+                let expMinY = max(0, clamped.y - pad)
+                let expMaxX = min(imgW, clamped.x + clamped.width + pad)
+                let expMaxY = min(imgH, clamped.y + clamped.height + pad)
+                let expandedRect = CGRect(
+                    x: expMinX,
+                    y: expMinY,
+                    width: expMaxX - expMinX,
+                    height: expMaxY - expMinY
+                )
+                guard expandedRect.width >= 1, expandedRect.height >= 1,
+                      let expandedCrop = backingStore.cgImage.cropping(to: expandedRect) else {
+                    return
+                }
 
-            // Convert top-left clamped rect into CIImage's bottom-left coordinate system.
-            let ciTargetRect = CGRect(
-                x: clamped.x - expMinX,
-                y: expMaxY - (clamped.y + clamped.height),
-                width: clamped.width,
-                height: clamped.height
-            )
-            guard let output = filter.outputImage?.cropped(to: ciTargetRect),
-                  let blurredImage = sharedCIContext.context.createCGImage(output, from: ciTargetRect) else {
-                return
+                let ciInput = CIImage(cgImage: expandedCrop).clampedToExtent()
+                guard let filter = CIFilter(name: "CIGaussianBlur") else { return }
+                filter.setValue(ciInput, forKey: kCIInputImageKey)
+                filter.setValue(blurRadius, forKey: kCIInputRadiusKey)
+
+                // Convert top-left clamped rect into CIImage's bottom-left coordinate system.
+                let ciTargetRect = CGRect(
+                    x: clamped.x - expMinX,
+                    y: expMaxY - (clamped.y + clamped.height),
+                    width: clamped.width,
+                    height: clamped.height
+                )
+                guard let output = filter.outputImage?.cropped(to: ciTargetRect),
+                      let created = sharedCIContext.context.createCGImage(output, from: ciTargetRect) else {
+                    return
+                }
+                redactionCache?.storeFilteredImage(created, for: cacheKey)
+                blurredImage = created
             }
 
             context.saveGState()

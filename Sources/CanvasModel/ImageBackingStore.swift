@@ -68,11 +68,68 @@ public final class ImageBackingStore: Sendable {
     }
 
     /// Crops using top-left Image Pixel Space coordinates.
+    /// When the cropped area is strictly less than 75% of the source image area,
+    /// materializes the sub-image into a compact, independent `CGImage` so small
+    /// crops do not retain the full-display backing buffer / `IOSurface`.
     public func cropped(to pixelRect: PixelRect) -> ImageBackingStore? {
         guard let clamped = pixelRect.integralClamped(to: pixelSize),
               let croppedImage = cgImage.cropping(to: clamped.cgRect) else {
             return nil
         }
-        return ImageBackingStore(cgImage: croppedImage, scaleFactor: scaleFactor)
+
+        let sourceArea = Double(cgImage.width) * Double(cgImage.height)
+        let croppedArea = Double(croppedImage.width) * Double(croppedImage.height)
+        let resolvedImage: CGImage
+        if sourceArea > 0, croppedArea < 0.75 * sourceArea {
+            resolvedImage = Self.materializeDetachedImage(croppedImage)
+        } else {
+            resolvedImage = croppedImage
+        }
+
+        return ImageBackingStore(cgImage: resolvedImage, scaleFactor: scaleFactor)
+    }
+
+    private static func materializeDetachedImage(_ cropped: CGImage) -> CGImage {
+        let width = cropped.width
+        let height = cropped.height
+        guard width > 0, height > 0 else { return cropped }
+
+        let fallbackColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let candidateColorSpaces: [CGColorSpace]
+        if let sourceSpace = cropped.colorSpace,
+           sourceSpace.model == .rgb,
+           sourceSpace.supportsOutput {
+            candidateColorSpaces = [sourceSpace, fallbackColorSpace]
+        } else {
+            candidateColorSpaces = [fallbackColorSpace]
+        }
+
+        let preferredBitmapInfos: [UInt32] = [
+            CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue,
+            CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ]
+
+        let drawRect = CGRect(x: 0, y: 0, width: width, height: height)
+        for colorSpace in candidateColorSpaces {
+            for bitmapInfo in preferredBitmapInfos {
+                if let context = CGContext(
+                    data: nil,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                ) {
+                    context.interpolationQuality = .none
+                    context.draw(cropped, in: drawRect)
+                    if let detached = context.makeImage() {
+                        return detached
+                    }
+                }
+            }
+        }
+
+        return cropped
     }
 }

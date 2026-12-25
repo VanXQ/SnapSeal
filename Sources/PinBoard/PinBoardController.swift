@@ -137,10 +137,13 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         return try await VisionOCRService.recognizeText(in: composited)
     }
 
+    public static let pasteboardPromiseController = PasteboardImagePromiseController()
+
     public static func copyTextToPasteboard(
         _ text: String,
         pasteboard: NSPasteboard = .general
     ) {
+        pasteboardPromiseController.cancelPending(for: pasteboard)
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
     }
@@ -149,6 +152,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         _ backing: ImageBackingStore,
         pasteboard: NSPasteboard = .general
     ) {
+        pasteboardPromiseController.cancelPending(for: pasteboard)
         guard let pngData = encodePNG(backing.cgImage, scaleFactor: backing.scaleFactor) else {
             return
         }
@@ -156,8 +160,21 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         pasteboard.setData(pngData, forType: .png)
     }
 
+    public static func copyImageToPasteboardDeferred(
+        _ backing: ImageBackingStore,
+        pasteboard: NSPasteboard = .general
+    ) {
+        pasteboardPromiseController.copyImageDeferred(backing, pasteboard: pasteboard)
+    }
+
+    public static func flushPendingPasteboardIfNeeded(
+        pasteboard: NSPasteboard = .general
+    ) {
+        pasteboardPromiseController.flushPendingIfNeeded(pasteboard: pasteboard)
+    }
+
     @discardableResult
-    public static func saveImageToDesktopPNG(
+    public nonisolated static func saveImageToDesktopPNG(
         _ backing: ImageBackingStore,
         directory: URL? = nil,
         date: Date = Date()
@@ -232,7 +249,23 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         return nil
     }
 
-    public static func encodePNG(_ cgImage: CGImage, scaleFactor: CGFloat = 1.0) -> Data? {
+    public static func saveImageToDesktopPNGAsync(
+        _ backing: ImageBackingStore,
+        directory: URL? = nil,
+        date: Date = Date(),
+        onComplete: (@MainActor @Sendable (URL?) -> Void)? = nil
+    ) {
+        Task.detached(priority: .userInitiated) {
+            let savedURL = saveImageToDesktopPNG(backing, directory: directory, date: date)
+            if let onComplete {
+                await MainActor.run {
+                    onComplete(savedURL)
+                }
+            }
+        }
+    }
+
+    public nonisolated static func encodePNG(_ cgImage: CGImage, scaleFactor: CGFloat = 1.0) -> Data? {
         let safeScale = (scaleFactor.isFinite && scaleFactor >= 1.0) ? scaleFactor : 1.0
         let dpi = 72.0 * Double(safeScale)
 
@@ -248,7 +281,38 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
         let properties: [CFString: Any] = [
             kCGImagePropertyDPIWidth: dpi,
-            kCGImagePropertyDPIHeight: dpi
+            kCGImagePropertyDPIHeight: dpi,
+            kCGImagePropertyPNGDictionary: [
+                kCGImagePropertyPNGCompressionFilter: IMAGEIO_PNG_FILTER_SUB
+            ]
+        ]
+        CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return mutableData as Data
+    }
+
+    public nonisolated static func encodeUncompressedTIFF(_ cgImage: CGImage, scaleFactor: CGFloat = 1.0) -> Data? {
+        let safeScale = (scaleFactor.isFinite && scaleFactor >= 1.0) ? scaleFactor : 1.0
+        let dpi = 72.0 * Double(safeScale)
+
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.tiff.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+
+        let properties: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFCompression: 1
+            ]
         ]
         CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
@@ -359,13 +423,16 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
     func pinPanelDidRequestCopy(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
-        Self.copyImageToPasteboard(Self.compositedBackingStore(for: item))
+        Self.copyImageToPasteboardDeferred(Self.compositedBackingStore(for: item))
     }
 
     func pinPanelDidRequestSave(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
-        if Self.saveImageToDesktopPNG(Self.compositedBackingStore(for: item)) == nil {
-            NSSound.beep()
+        let composited = Self.compositedBackingStore(for: item)
+        Self.saveImageToDesktopPNGAsync(composited) { savedURL in
+            if savedURL == nil {
+                NSSound.beep()
+            }
         }
     }
 
@@ -573,7 +640,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         return max(1.0, normalized)
     }
 
-    private static func formatTimestamp(_ date: Date) -> String {
+    private nonisolated static func formatTimestamp(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")

@@ -287,3 +287,131 @@ private func makeTestImage(
     #expect(extracted.cgImage.height == 90)
     #expect(extracted.scaleFactor == 3.0)
 }
+
+@MainActor
+@Test func encodeUncompressedTIFFProducesValidRetinaTIFF() throws {
+    let backing = makeTestImage(width: 260, height: 140, scale: 2.0)
+    let tiffData = try #require(PinBoardController.encodeUncompressedTIFF(backing.cgImage, scaleFactor: 2.0))
+    #expect(!tiffData.isEmpty)
+
+    let source = try #require(CGImageSourceCreateWithData(tiffData as CFData, nil))
+    let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    #expect(decoded.width == 260)
+    #expect(decoded.height == 140)
+
+    let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    let dpiWidth = try #require((properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue)
+    let dpiHeight = try #require((properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue)
+    #expect(abs(dpiWidth - 144.0) < 0.2)
+    #expect(abs(dpiHeight - 144.0) < 0.2)
+
+    let tiffDict = try #require(properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
+    let compression = try #require((tiffDict[kCGImagePropertyTIFFCompression] as? NSNumber)?.intValue)
+    #expect(compression == 1)
+}
+
+@MainActor
+@Test func deferredPasteboardDeliversRetinaPNGAndTIFFAndFlushesCleanly() throws {
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer {
+        PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+    }
+
+    let original = makeTestImage(width: 360, height: 200, scale: 2.0)
+    PinBoardController.copyImageToPasteboardDeferred(original, pasteboard: pasteboard)
+    #expect(PinBoardController.pasteboardPromiseController.hasPendingEntry(for: pasteboard) == true)
+
+    // Reading TIFF delivers valid Retina TIFF immediately via provider.
+    let tiffData = try #require(pasteboard.data(forType: .tiff))
+    let tiffSource = try #require(CGImageSourceCreateWithData(tiffData as CFData, nil))
+    let tiffImage = try #require(CGImageSourceCreateImageAtIndex(tiffSource, 0, nil))
+    #expect(tiffImage.width == 360)
+    #expect(tiffImage.height == 200)
+
+    // Reading PNG resolves the background-pre-encoded Retina PNG seamlessly.
+    let pngData = try #require(pasteboard.data(forType: .png))
+    let expectedSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    #expect(Array(pngData.prefix(8)) == expectedSignature)
+
+    let extracted = try #require(PinBoardController.extractImageBacking(from: pasteboard))
+    #expect(extracted.cgImage.width == 360)
+    #expect(extracted.cgImage.height == 200)
+    #expect(extracted.scaleFactor == 2.0)
+
+    // Register a second deferred copy and verify flushPendingPasteboardIfNeeded materializes concrete PNG.
+    let second = makeTestImage(width: 240, height: 120, scale: 3.0)
+    PinBoardController.copyImageToPasteboardDeferred(second, pasteboard: pasteboard)
+    #expect(PinBoardController.pasteboardPromiseController.hasPendingEntry(for: pasteboard) == true)
+
+    PinBoardController.flushPendingPasteboardIfNeeded(pasteboard: pasteboard)
+    #expect(PinBoardController.pasteboardPromiseController.hasPendingEntry(for: pasteboard) == false)
+
+    let flushedExtracted = try #require(PinBoardController.extractImageBacking(from: pasteboard))
+    #expect(flushedExtracted.cgImage.width == 240)
+    #expect(flushedExtracted.cgImage.height == 120)
+    #expect(flushedExtracted.scaleFactor == 3.0)
+}
+
+@MainActor
+@Test func flushPendingPasteboardSkipsWhenClipboardWasReplacedExternally() throws {
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer {
+        PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+    }
+
+    let original = makeTestImage(width: 160, height: 90, scale: 2.0)
+    PinBoardController.copyImageToPasteboardDeferred(original, pasteboard: pasteboard)
+
+    // Simulate another app overwriting the clipboard before termination.
+    pasteboard.clearContents()
+    pasteboard.setString("external-clipboard-value", forType: .string)
+
+    PinBoardController.flushPendingPasteboardIfNeeded(pasteboard: pasteboard)
+    #expect(PinBoardController.pasteboardPromiseController.hasPendingEntry(for: pasteboard) == false)
+    #expect(pasteboard.string(forType: .string) == "external-clipboard-value")
+}
+
+@MainActor
+@Test func saveImageToDesktopPNGAsyncSavesNonOverwritingPNGOffMainThread() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealAsyncSaveTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone.current
+    let fixedDate = try #require(calendar.date(from: DateComponents(
+        year: 2026,
+        month: 12,
+        day: 25,
+        hour: 15,
+        minute: 10,
+        second: 20
+    )))
+
+    let backing = makeTestImage(width: 220, height: 110, scale: 2.0)
+
+    let firstURL: URL? = await withCheckedContinuation { continuation in
+        PinBoardController.saveImageToDesktopPNGAsync(backing, directory: tempDir, date: fixedDate) { url in
+            continuation.resume(returning: url)
+        }
+    }
+    let secondURL: URL? = await withCheckedContinuation { continuation in
+        PinBoardController.saveImageToDesktopPNGAsync(backing, directory: tempDir, date: fixedDate) { url in
+            continuation.resume(returning: url)
+        }
+    }
+
+    let url1 = try #require(firstURL)
+    let url2 = try #require(secondURL)
+    #expect(url1.lastPathComponent == "SnapSeal_20261225_151020.png")
+    #expect(url2.lastPathComponent == "SnapSeal_20261225_151020-2.png")
+
+    let data = try Data(contentsOf: url1)
+    let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+    let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    #expect(decoded.width == 220)
+    #expect(decoded.height == 110)
+}

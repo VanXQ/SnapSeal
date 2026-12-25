@@ -41,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PinBoardController.flushPendingPasteboardIfNeeded()
         captureOCRToken &+= 1
         captureOCRTask?.cancel()
         captureOCRTask = nil
@@ -124,12 +125,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
     // MARK: - CaptureSessionCoordinatorDelegate
 
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didCopyImage backing: ImageBackingStore) {
-        PinBoardController.copyImageToPasteboard(backing)
+        PinBoardController.copyImageToPasteboardDeferred(backing)
     }
 
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didSaveImage backing: ImageBackingStore) {
-        if PinBoardController.saveImageToDesktopPNG(backing) == nil {
-            NSSound.beep()
+        PinBoardController.saveImageToDesktopPNGAsync(backing) { savedURL in
+            if savedURL == nil {
+                NSSound.beep()
+            }
         }
     }
 
