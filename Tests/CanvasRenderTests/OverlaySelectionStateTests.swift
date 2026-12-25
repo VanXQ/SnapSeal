@@ -254,3 +254,10 @@ import Testing
     #expect(state.hitTestHandle(at: CGPoint(x: CGFloat.nan, y: 100)) == nil)
     #expect(state.hitTestHandle(at: CGPoint(x: 100, y: 100), tolerance: -1) == nil)
 }
+
+@MainActor
+@Test func captureCoordinatorDefaultsToAutoCopyOnSelection() {
+    let coordinator = CaptureSessionCoordinator()
+    #expect(coordinator.autoCopyOnSelection == true)
+    #expect(coordinator.isCapturing == false)
+}

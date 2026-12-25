@@ -6,9 +6,11 @@ import Foundation
 protocol StatusBarControllerDelegate: AnyObject {
     func statusBarDidRequestCapture()
     func statusBarDidRequestPinClipboard()
+    func statusBarDidRequestToggleAutoCopyOnSelection()
     func statusBarDidRequestReopenLastClosedPin()
     func statusBarDidRequestRestoreAllClickThrough()
     func statusBarDidRequestOpenPermissionGuide()
+    func statusBarAutoCopyOnSelectionEnabled() -> Bool
     func statusBarCanReopenClosedPin() -> Bool
     func statusBarClickThroughCount() -> Int
 }
@@ -21,6 +23,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let menu: NSMenu
     private let captureItem: NSMenuItem
     private let pinClipboardItem: NSMenuItem
+    private let autoCopyItem: NSMenuItem
     private let reopenLastClosedItem: NSMenuItem
     private let restoreClickThroughItem: NSMenuItem
     private let permissionItem: NSMenuItem
@@ -39,6 +42,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         pinClipboardItem = NSMenuItem(
             title: "Pin Clipboard (⌥V)",
             action: #selector(pinClipboardClicked),
+            keyEquivalent: ""
+        )
+        autoCopyItem = NSMenuItem(
+            title: "Auto-Copy After Capture",
+            action: #selector(autoCopyToggled),
             keyEquivalent: ""
         )
         reopenLastClosedItem = NSMenuItem(
@@ -82,6 +90,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         captureItem.target = self
         pinClipboardItem.target = self
+        autoCopyItem.target = self
         reopenLastClosedItem.target = self
         restoreClickThroughItem.target = self
         permissionItem.target = self
@@ -89,6 +98,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         captureItem.isEnabled = true
         pinClipboardItem.isEnabled = true
+        autoCopyItem.isEnabled = true
         reopenLastClosedItem.isEnabled = false
         restoreClickThroughItem.isEnabled = false
         permissionItem.isEnabled = true
@@ -96,6 +106,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(captureItem)
         menu.addItem(pinClipboardItem)
+        menu.addItem(autoCopyItem)
         menu.addItem(.separator())
         menu.addItem(reopenLastClosedItem)
         menu.addItem(restoreClickThroughItem)
@@ -111,6 +122,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // MARK: - NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
+        let autoCopy = delegate?.statusBarAutoCopyOnSelectionEnabled() ?? true
+        autoCopyItem.state = autoCopy ? .on : .off
+
         let canReopen = delegate?.statusBarCanReopenClosedPin() ?? false
         reopenLastClosedItem.isEnabled = canReopen
 
@@ -140,6 +154,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc
     private func pinClipboardClicked() {
         delegate?.statusBarDidRequestPinClipboard()
+    }
+
+    @objc
+    private func autoCopyToggled() {
+        delegate?.statusBarDidRequestToggleAutoCopyOnSelection()
     }
 
     @objc

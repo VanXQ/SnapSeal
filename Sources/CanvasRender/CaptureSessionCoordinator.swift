@@ -3,6 +3,7 @@ import CanvasModel
 import CaptureCore
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 @MainActor
 public protocol CaptureSessionCoordinatorDelegate: AnyObject {
@@ -20,6 +21,7 @@ public protocol CaptureSessionCoordinatorDelegate: AnyObject {
 @MainActor
 public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     public weak var delegate: (any CaptureSessionCoordinatorDelegate)?
+    public var autoCopyOnSelection: Bool = true
 
     private let captureService: DisplayCaptureService
     private var overlayWindows: [CaptureOverlayWindow] = []
@@ -150,7 +152,8 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             let window = CaptureOverlayWindow(
                 frameData: frame,
                 snapEngine: snapshot.snapEngine,
-                accessibilityEnabled: snapshot.accessibilityEnabled
+                accessibilityEnabled: snapshot.accessibilityEnabled,
+                autoCopyOnSelection: autoCopyOnSelection
             )
             window.overlayView.delegate = self
             return window
@@ -158,10 +161,6 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         guard !windows.isEmpty else { return }
 
         overlayWindows = windows
-
-        for window in windows {
-            window.orderFrontRegardless()
-        }
 
         let mouseGlobal = NSEvent.mouseLocation
         let targetWindow = selectTargetWindow(from: windows, forGlobalMouseLocation: mouseGlobal)
@@ -172,11 +171,18 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             previousFrontmostApp = frontmost
         }
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        targetWindow.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
+        for window in windows {
+            window.displayIfNeeded()
+            window.orderFrontRegardless()
+        }
         NSApp?.activate(ignoringOtherApps: true)
         targetWindow.makeKeyAndOrderFront(nil)
         targetWindow.makeFirstResponder(targetWindow.overlayView)
         activeOverlayView = targetWindow.overlayView
-        targetWindow.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
+        CATransaction.commit()
     }
 
     private func selectTargetWindow(

@@ -7,6 +7,8 @@ import PinBoard
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDelegate, CaptureSessionCoordinatorDelegate {
+    private static let autoCopyDefaultsKey = "autoCopyOnSelection"
+
     private let captureCoordinator = CaptureSessionCoordinator()
     private let pinBoardController = PinBoardController()
     private var statusBarController: StatusBarController?
@@ -15,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
+        UserDefaults.standard.register(defaults: [Self.autoCopyDefaultsKey: true])
+        captureCoordinator.autoCopyOnSelection = UserDefaults.standard.bool(forKey: Self.autoCopyDefaultsKey)
         captureCoordinator.delegate = self
 
         let statusBar = StatusBarController()
@@ -54,6 +58,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDel
 
     func statusBarDidRequestPinClipboard() {
         _ = pinBoardController.pinFromPasteboard()
+    }
+
+    func statusBarDidRequestToggleAutoCopyOnSelection() {
+        let next = !captureCoordinator.autoCopyOnSelection
+        captureCoordinator.autoCopyOnSelection = next
+        UserDefaults.standard.set(next, forKey: Self.autoCopyDefaultsKey)
+    }
+
+    func statusBarAutoCopyOnSelectionEnabled() -> Bool {
+        captureCoordinator.autoCopyOnSelection
     }
 
     func statusBarDidRequestReopenLastClosedPin() {

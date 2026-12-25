@@ -9,13 +9,15 @@ final class CaptureOverlayWindow: NSWindow {
     init(
         frameData: CapturedDisplayFrame,
         snapEngine: WindowSnapEngine,
-        accessibilityEnabled: Bool
+        accessibilityEnabled: Bool,
+        autoCopyOnSelection: Bool = true
     ) {
         let screenFrame = frameData.geometry.appKitFrame
         self.overlayView = CaptureOverlayView(
             frameData: frameData,
             snapEngine: snapEngine,
-            accessibilityEnabled: accessibilityEnabled
+            accessibilityEnabled: accessibilityEnabled,
+            autoCopyOnSelection: autoCopyOnSelection
         )
 
         super.init(
@@ -26,6 +28,9 @@ final class CaptureOverlayWindow: NSWindow {
         )
 
         isReleasedWhenClosed = false
+        animationBehavior = .none
+        isMovable = false
+        hidesOnDeactivate = false
         level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = true

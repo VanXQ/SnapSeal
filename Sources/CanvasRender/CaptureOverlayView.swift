@@ -29,6 +29,7 @@ final class CaptureOverlayView: NSView {
     let frameData: CapturedDisplayFrame
     let snapEngine: WindowSnapEngine
     let accessibilityEnabled: Bool
+    let autoCopyOnSelection: Bool
     private(set) var state: OverlaySelectionState
     private(set) var currentSampledColor: SampledPixelColor?
     private(set) var isActiveOverlay: Bool = false
@@ -38,12 +39,14 @@ final class CaptureOverlayView: NSView {
     init(
         frameData: CapturedDisplayFrame,
         snapEngine: WindowSnapEngine,
-        accessibilityEnabled: Bool
+        accessibilityEnabled: Bool,
+        autoCopyOnSelection: Bool = true
     ) {
         let localBounds = CGRect(origin: .zero, size: frameData.geometry.appKitFrame.size)
         self.frameData = frameData
         self.snapEngine = snapEngine
         self.accessibilityEnabled = accessibilityEnabled
+        self.autoCopyOnSelection = autoCopyOnSelection
         self.state = OverlaySelectionState(displayBounds: localBounds)
         super.init(frame: localBounds)
         wantsLayer = true
@@ -502,9 +505,12 @@ final class CaptureOverlayView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         let point = localPoint(from: event)
+        let wasCreatingSelection = (state.phase == .draggingFreeform)
         state.endPointerUp(at: point)
         if state.phase == .hovering {
             refreshHover(at: point)
+        } else if autoCopyOnSelection && wasCreatingSelection && state.phase == .selected {
+            completeCopySelection()
         } else {
             sampleColor(at: state.cursorLocalPoint)
             needsDisplay = true

@@ -38,6 +38,7 @@ final class PinPanel: NSPanel {
         )
 
         isReleasedWhenClosed = false
+        animationBehavior = .none
         isFloatingPanel = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
