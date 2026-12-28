@@ -358,7 +358,7 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
         #expect(canvas.toolbarState.isHighlightingUncoveredCandidates == false)
         #expect(canvas.document.items.count == 1)
         #expect(canvas.toolbarState.uncoveredHighRiskCount == 0)
-        let composited = canvas.compositedBackingStore()
+        let composited = try canvas.compositedBackingStore()
         #expect(composited.cgImage !== store.cgImage)
         canvas.teardown()
     }

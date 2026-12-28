@@ -5,19 +5,29 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import QuartzCore
 import RedactionCore
 import UniformTypeIdentifiers
 
 /// Manages floating desktop pins, clipboard pinning/copying, Retina PNG export, and recently-closed reopen.
 @MainActor
 public final class PinBoardController: NSObject, PinPanelDelegate {
+    internal typealias ImageCompositor = @Sendable (CanvasDocument, ImageBackingStore) throws -> ImageBackingStore
+
     public var onShowHUDMessage: (@MainActor (String, String?) -> Void)?
+    public var onStateDidChange: (@MainActor () -> Void)?
+    public var ignoredFrontmostPIDs: Set<pid_t> = []
 
     private var store: PinBoardStore
+    private let closedPinArchiveStore: ClosedPinArchiveStore?
+    private let compositor: ImageCompositor
     private var panelsByID: [UUID: PinPanel] = [:]
     private var previousFrontmostAppBeforeEditing: NSRunningApplication?
     private var ocrTask: Task<Void, Never>?
     private var ocrToken: UInt64 = 0
+    private var inFlightArchiveCount: Int = 0
+    private var inFlightSaveCount: Int = 0
+    private var archiveDrainWaiters: [CheckedContinuation<Void, Never>] = []
 
     private var hasEditingPin: Bool {
         store.activePins.contains { $0.isEditing }
@@ -27,17 +37,76 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         store.activePins.count
     }
 
+    public var closedHistoryCount: Int {
+        closedPinArchiveStore?.count() ?? store.closedHistoryCount
+    }
+
     public var canReopenClosedPin: Bool {
-        store.closedHistoryCount > 0
+        closedHistoryCount > 0
     }
 
     public var clickThroughPinCount: Int {
         store.activePins.reduce(0) { $0 + ($1.isClickThrough ? 1 : 0) }
     }
 
-    public init(maxClosedHistory: Int = 10) {
-        self.store = PinBoardStore(maxClosedHistory: maxClosedHistory)
+    public var hasInFlightBackgroundWork: Bool {
+        inFlightArchiveCount > 0
+            || inFlightSaveCount > 0
+            || ocrTask != nil
+            || Self.pasteboardPromiseController.hasActivePreEncodeOrPending
+    }
+
+    public convenience init(
+        maxClosedHistory: Int = 10,
+        maxClosedHistoryBytes: Int = 32 * 1024 * 1024,
+        closedPinArchiveStore: ClosedPinArchiveStore? = nil
+    ) {
+        self.init(
+            maxClosedHistory: maxClosedHistory,
+            maxClosedHistoryBytes: maxClosedHistoryBytes,
+            closedPinArchiveStore: closedPinArchiveStore,
+            compositor: { document, backingStore in
+                try CanvasCompositor.render(document: document, backingStore: backingStore)
+            }
+        )
+    }
+
+    internal init(
+        maxClosedHistory: Int = 10,
+        maxClosedHistoryBytes: Int = 32 * 1024 * 1024,
+        closedPinArchiveStore: ClosedPinArchiveStore? = nil,
+        compositor: @escaping ImageCompositor
+    ) {
+        self.closedPinArchiveStore = closedPinArchiveStore
+        self.compositor = compositor
+        self.store = PinBoardStore(
+            maxClosedHistory: closedPinArchiveStore == nil ? maxClosedHistory : 0,
+            maxClosedHistoryBytes: maxClosedHistoryBytes
+        )
         super.init()
+    }
+
+    internal func pin(for id: UUID) -> PinItem? {
+        store.pin(for: id)
+    }
+
+    public var closedHistoryBytes: Int {
+        closedPinArchiveStore?.totalStoredBytes() ?? store.closedHistoryBytes
+    }
+
+    public func waitForInFlightArchives() async {
+        if let archiveStore = closedPinArchiveStore {
+            await archiveStore.waitForPendingWrites()
+        }
+        if inFlightArchiveCount > 0 {
+            await withCheckedContinuation { continuation in
+                if inFlightArchiveCount == 0 {
+                    continuation.resume()
+                } else {
+                    archiveDrainWaiters.append(continuation)
+                }
+            }
+        }
     }
 
     @discardableResult
@@ -58,6 +127,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             initialOrigin: initialOrigin
         )
         presentPanel(for: item)
+        onStateDidChange?()
         return item.id
     }
 
@@ -81,7 +151,21 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
     @discardableResult
     public func reopenLastClosed() -> Bool {
-        guard var reopened = store.reopenLastClosed() else {
+        let reopenedItem: PinItem?
+        if let archiveStore = closedPinArchiveStore {
+            var materialized: PinItem?
+            while let record = archiveStore.popLatest() {
+                if let item = record.materializePinItem() {
+                    materialized = store.addRestoredPin(item)
+                    break
+                }
+            }
+            reopenedItem = materialized
+        } else {
+            reopenedItem = store.reopenLastClosed()
+        }
+
+        guard var reopened = reopenedItem else {
             return false
         }
 
@@ -98,6 +182,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         }
 
         presentPanel(for: reopened)
+        onStateDidChange?()
         return true
     }
 
@@ -107,6 +192,9 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             if let item = store.pin(for: id) {
                 panelsByID[id]?.apply(item: item)
             }
+        }
+        if !restoredIDs.isEmpty {
+            onStateDidChange?()
         }
     }
 
@@ -122,19 +210,47 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             panel.pinDelegate = nil
             panel.invalidate()
             panel.orderOut(nil)
+            panel.contentView = nil
             panel.close()
+        }
+        if !panels.isEmpty {
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
         }
     }
 
     // MARK: - Pasteboard & Export Helpers
 
-    public nonisolated static func compositedBackingStore(for item: PinItem) -> ImageBackingStore {
-        CanvasCompositor.render(document: item.document, backingStore: item.backingStore)
+    public nonisolated static func compositedBackingStore(for item: PinItem) throws -> ImageBackingStore {
+        try CanvasCompositor.render(document: item.document, backingStore: item.backingStore)
+    }
+
+    internal nonisolated static func compositedBackingStore(
+        for item: PinItem,
+        compositor: ImageCompositor
+    ) throws -> ImageBackingStore {
+        try compositor(item.document, item.backingStore)
     }
 
     public nonisolated static func extractTextForPin(item: PinItem) async throws -> OCRResult {
-        let composited = compositedBackingStore(for: item)
-        return try await VisionOCRService.recognizeText(in: composited)
+        try await extractTextForPin(
+            item: item,
+            compositor: { document, backingStore in
+                try CanvasCompositor.render(document: document, backingStore: backingStore)
+            },
+            ocrRecognizer: { backing in
+                try await VisionOCRService.recognizeText(in: backing)
+            }
+        )
+    }
+
+    internal nonisolated static func extractTextForPin(
+        item: PinItem,
+        compositor: ImageCompositor,
+        ocrRecognizer: @Sendable (ImageBackingStore) async throws -> OCRResult
+    ) async throws -> OCRResult {
+        let composited = try compositedBackingStore(for: item, compositor: compositor)
+        return try await ocrRecognizer(composited)
     }
 
     public static let pasteboardPromiseController = PasteboardImagePromiseController()
@@ -389,6 +505,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         let wasEditing = hasEditingPin
         if let updated = store.toggleClickThrough(id: panel.pinID) {
             panel.apply(item: updated)
+            onStateDidChange?()
         }
         syncAppActivationForEditingTransition(wasEditing: wasEditing)
     }
@@ -396,6 +513,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     func pinPanelDidToggleEditing(_ panel: PinPanel) {
         guard let current = store.pin(for: panel.pinID) else { return }
         let wasEditing = hasEditingPin
+        let clickThroughBefore = clickThroughPinCount
         if !current.isEditing {
             let otherEditingIDs = store.activePins
                 .filter { $0.id != panel.pinID && $0.isEditing }
@@ -414,6 +532,9 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             if wasEditing && !hasEditingPin {
                 syncAppActivationForEditingTransition(wasEditing: true)
             }
+            if clickThroughPinCount != clickThroughBefore {
+                onStateDidChange?()
+            }
         }
     }
 
@@ -423,32 +544,96 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
     func pinPanelDidRequestCopy(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
-        Self.copyImageToPasteboardDeferred(Self.compositedBackingStore(for: item))
+        _ = copyCompositedPin(item)
     }
 
     func pinPanelDidRequestSave(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
-        let composited = Self.compositedBackingStore(for: item)
-        Self.saveImageToDesktopPNGAsync(composited) { savedURL in
-            if savedURL == nil {
-                NSSound.beep()
-            }
-        }
+        saveCompositedPin(item)
     }
 
     func pinPanelDidRequestOCR(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
+        runOCRForPin(item)
+    }
+
+    @discardableResult
+    internal func copyCompositedPin(
+        _ item: PinItem,
+        pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        do {
+            let composited = try compositor(item.document, item.backingStore)
+            Self.copyImageToPasteboardDeferred(composited, pasteboard: pasteboard)
+            return true
+        } catch {
+            reportCompositingFailure(error, action: "copy")
+            return false
+        }
+    }
+
+    internal func saveCompositedPin(
+        _ item: PinItem,
+        directory: URL? = nil,
+        date: Date = Date(),
+        onComplete: (@MainActor @Sendable (URL?) -> Void)? = nil
+    ) {
+        let composited: ImageBackingStore
+        do {
+            composited = try compositor(item.document, item.backingStore)
+        } catch {
+            reportCompositingFailure(error, action: "save")
+            onComplete?(nil)
+            return
+        }
+
+        inFlightSaveCount += 1
+        onStateDidChange?()
+        Self.saveImageToDesktopPNGAsync(composited, directory: directory, date: date) { [weak self] savedURL in
+            if savedURL == nil {
+                NSSound.beep()
+            }
+            if let self {
+                self.inFlightSaveCount = max(0, self.inFlightSaveCount - 1)
+                self.onStateDidChange?()
+            }
+            onComplete?(savedURL)
+        }
+    }
+
+    internal func runOCRForPin(
+        _ item: PinItem,
+        pasteboard: NSPasteboard = .general,
+        ocrRecognizer: (@Sendable (ImageBackingStore) async throws -> OCRResult)? = nil,
+        onComplete: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
         ocrTask?.cancel()
         ocrToken &+= 1
         let token = ocrToken
 
+        let composited: ImageBackingStore
+        do {
+            composited = try compositor(item.document, item.backingStore)
+        } catch {
+            ocrTask = nil
+            reportCompositingFailure(error, action: "OCR")
+            onStateDidChange?()
+            onComplete?(false)
+            return
+        }
+
+        let recognizer: @Sendable (ImageBackingStore) async throws -> OCRResult = ocrRecognizer ?? { backing in
+            try await VisionOCRService.recognizeText(in: backing)
+        }
+
         ocrTask = Task { @MainActor [weak self] in
             do {
-                let result = try await Self.extractTextForPin(item: item)
+                let result = try await recognizer(composited)
                 guard let self, !Task.isCancelled, self.ocrToken == token else { return }
                 self.ocrTask = nil
+                self.onStateDidChange?()
                 if !result.fullText.isEmpty {
-                    Self.copyTextToPasteboard(result.fullText)
+                    Self.copyTextToPasteboard(result.fullText, pasteboard: pasteboard)
                     self.onShowHUDMessage?(
                         "Copied OCR text (\(result.fullText.count) chars)",
                         "text.viewfinder"
@@ -456,27 +641,73 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
                 } else {
                     self.onShowHUDMessage?("No text detected", "text.viewfinder")
                 }
+                onComplete?(true)
             } catch is CancellationError {
                 // Superseded or cancelled OCR request.
+                onComplete?(false)
             } catch {
                 guard let self, !Task.isCancelled, self.ocrToken == token else { return }
                 self.ocrTask = nil
+                self.onStateDidChange?()
                 self.onShowHUDMessage?("OCR failed", "exclamationmark.triangle")
                 NSSound.beep()
+                onComplete?(false)
             }
         }
+        onStateDidChange?()
+    }
+
+    private func reportCompositingFailure(_ error: any Error, action: String) {
+        let detail = (error as? LocalizedError)?.errorDescription
+            ?? "Compositing failed; \(action) blocked."
+        onShowHUDMessage?(detail, "exclamationmark.triangle")
+        NSSound.beep()
     }
 
     func pinPanelDidRequestClose(_ panel: PinPanel) {
+        _ = closePin(id: panel.pinID)
+    }
+
+    @discardableResult
+    internal func closePin(id: UUID) -> PinItem? {
         let wasEditing = hasEditingPin
-        panel.commitActiveInlineTextIfNeeded()
-        panelsByID.removeValue(forKey: panel.pinID)
-        panel.pinDelegate = nil
-        panel.invalidate()
-        panel.orderOut(nil)
-        panel.close()
-        store.closePin(id: panel.pinID)
+        if let panel = panelsByID.removeValue(forKey: id) {
+            panel.commitActiveInlineTextIfNeeded()
+            panel.pinDelegate = nil
+            panel.invalidate()
+            panel.orderOut(nil)
+            panel.contentView = nil
+            panel.close()
+        }
+        let removed = store.closePin(id: id)
         syncAppActivationForEditingTransition(wasEditing: wasEditing)
+
+        if store.activePins.isEmpty {
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
+        }
+
+        if let removed, let archiveStore = closedPinArchiveStore {
+            inFlightArchiveCount += 1
+            archiveStore.pushAsync(item: removed) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.inFlightArchiveCount = max(0, self.inFlightArchiveCount - 1)
+                    if self.inFlightArchiveCount == 0 {
+                        let waiters = self.archiveDrainWaiters
+                        self.archiveDrainWaiters.removeAll()
+                        for waiter in waiters {
+                            waiter.resume()
+                        }
+                    }
+                    self.onStateDidChange?()
+                    malloc_zone_pressure_relief(nil, 0)
+                }
+            }
+        } else {
+            onStateDidChange?()
+        }
+        return removed
     }
 
     // MARK: - Private Helpers
@@ -486,7 +717,8 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         if !wasEditing && isNowEditing {
             if previousFrontmostAppBeforeEditing == nil,
                let frontmost = NSWorkspace.shared.frontmostApplication,
-               frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+               frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+               !ignoredFrontmostPIDs.contains(frontmost.processIdentifier) {
                 previousFrontmostAppBeforeEditing = frontmost
             }
             NSApp?.activate(ignoringOtherApps: true)
@@ -504,6 +736,8 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     private func presentPanel(for item: PinItem) {
+        let app: NSApplication? = NSApp
+        guard app != nil else { return }
         let panel = PinPanel(item: item)
         panel.pinDelegate = self
         panelsByID[item.id] = panel

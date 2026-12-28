@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
+import QuartzCore
 
 /// Lightweight non-activating auto-dismissing HUD pill toast for OCR, HEX color,
 /// and smart-redaction feedback. Safe to invoke in headless test environments.
@@ -11,8 +13,14 @@ public final class HUDToastController {
     public nonisolated static let defaultTopInset: CGFloat = 48.0
     public nonisolated static let defaultEdgeMargin: CGFloat = 12.0
 
+    public var onVisibilityChanged: (@MainActor () -> Void)?
+
     private var panel: HUDToastPanel?
     private var dismissTask: Task<Void, Never>?
+
+    public var isVisible: Bool {
+        panel?.isVisible == true
+    }
 
     private init() {}
 
@@ -47,6 +55,7 @@ public final class HUDToastController {
         toastPanel.updateCornerRadius(targetFrame.height * 0.5)
         toastPanel.invalidateShadow()
         toastPanel.orderFrontRegardless()
+        onVisibilityChanged?()
 
         let effectiveDuration = (duration.isFinite && duration > 0) ? duration : 1.5
         let nanoseconds = UInt64(min(effectiveDuration, 30.0) * 1_000_000_000)
@@ -66,8 +75,12 @@ public final class HUDToastController {
         dismissTask = nil
         if let existing = panel {
             existing.orderOut(nil)
+            existing.contentView = nil
             existing.close()
             panel = nil
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
+            onVisibilityChanged?()
         }
     }
 

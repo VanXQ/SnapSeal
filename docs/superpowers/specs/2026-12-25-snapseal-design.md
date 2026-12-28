@@ -1,7 +1,7 @@
 # SnapSeal — 原生 macOS 轻量截屏、贴图、矢量标注与本地智能脱敏设计规格
 
 - **日期**：2026-12-25
-- **项目路径**：`/Users/van_xq/Projects/SnapSeal`
+- **项目路径**：`~/Projects/SnapSeal`
 - **目标平台**：macOS 14.0+（本机验证环境：macOS 27.3.1 arm64，Apple Swift 6.4.4 CommandLineTools）
 - **构建方式**：纯 SwiftPM + AppKit 核心 + 局部 SwiftUI（零 Xcode 工程依赖、零第三方运行时、零联网权限）
 
@@ -174,7 +174,7 @@ public struct PinItem {
   "enableHighRiskCopyGuard": true,
   "allowlist": ["127.0.0.1", "localhost", "example.com"],
   "customRules": [
-    { "id": "home-nas", "label": "家庭设备", "pattern": "\\bhwnas\\.tail[a-z0-9]+\\.ts\\.net\\b", "severity": "medium", "isRegex": true },
+    { "id": "home-nas", "label": "家庭设备", "pattern": "\\bmy-nas\\.tail[a-z0-9]+\\.ts\\.net\\b", "severity": "medium", "isRegex": true },
     { "id": "real-name", "label": "自定义词", "pattern": "示例敏感词", "severity": "medium", "isRegex": false }
   ]
 }
@@ -217,7 +217,7 @@ public struct PinItem {
    - 序号气泡删除中间节点后自动重排不变式；
    - 无限 Undo/Redo 栈状态等价性（不复制底层位图）。
 2. **`RedactionCoreTests`（纯 Swift `swift test`）**：
-   - 25+ 类真实敏感样本覆盖（OpenAI/GitHub/AWS/JWT/Bearer/PEM/邮箱/手机号/18 位校验位身份证/IPv4/IPv6/`/Users/van_xq/`）；
+   - 25+ 类真实敏感样本覆盖（OpenAI/GitHub/AWS/JWT/Bearer/PEM/邮箱/手机号/18 位校验位身份证/IPv4/IPv6/`/Users/alice/`）；
    - 反例与白名单回归（版本号 `v1.2.3.4`、`127.0.0.1`、`example.com`、普通 11 位数字不误报）；
    - 子串范围提取精度（前缀 `Authorization: Bearer ` 不被吞掉）；
    - 损坏 JSON / 非法用户正则 Fail-open 容错测试；

@@ -19,12 +19,14 @@ protocol CaptureOverlayViewDelegate: AnyObject {
     )
     func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String)
     func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore)
+    func overlayView(_ view: CaptureOverlayView, didFailCompositing error: any Error, action: String)
     func overlayViewDidCancel(_ view: CaptureOverlayView)
 }
 
 @MainActor
 extension CaptureOverlayViewDelegate {
     func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore) {}
+    func overlayView(_ view: CaptureOverlayView, didFailCompositing error: any Error, action: String) {}
 }
 
 /// Zero-copy layered overlay view: hosts the frozen display CGImage directly on a static CALayer
@@ -252,6 +254,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         for selectionRect: CGRect,
         initialCandidates: [RedactionCandidate] = [],
         redactionConfigProvider: AnnotationCanvasView.RedactionConfigProvider? = nil,
+        compositor: AnnotationCanvasView.ImageCompositor? = nil,
         autoStartRedactionScan: Bool = true
     ) {
         exitAnnotationEditing()
@@ -270,6 +273,9 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
             baseScaleFactor: cropped.scaleFactor,
             redactionCandidates: initialCandidates
         )
+        let resolvedCompositor: AnnotationCanvasView.ImageCompositor = compositor ?? { doc, backing, cache in
+            try CanvasCompositor.render(document: doc, backingStore: backing, redactionCache: cache)
+        }
         let canvasView: AnnotationCanvasView
         if let redactionConfigProvider {
             canvasView = AnnotationCanvasView(
@@ -278,6 +284,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
                 document: document,
                 mode: .captureSelection,
                 redactionConfigProvider: redactionConfigProvider,
+                compositor: resolvedCompositor,
                 autoStartRedactionScan: autoStartRedactionScan
             )
         } else {
@@ -286,6 +293,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
                 backingStore: cropped,
                 document: document,
                 mode: .captureSelection,
+                compositor: resolvedCompositor,
                 autoStartRedactionScan: autoStartRedactionScan
             )
         }
@@ -698,8 +706,12 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     private func completeCopySelection() {
         if let canvasView = annotationCanvasView {
             canvasView.commitActiveTextIfNeeded()
-            let composited = canvasView.compositedBackingStore()
-            delegate?.overlayView(self, didCompleteCopy: composited)
+            do {
+                let composited = try canvasView.compositedBackingStore()
+                delegate?.overlayView(self, didCompleteCopy: composited)
+            } catch {
+                handleCompositingFailure(error, action: "copy")
+            }
             return
         }
         guard let (backing, _) = currentCroppedSelection() else { return }
@@ -709,8 +721,12 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     private func completeSaveSelection() {
         if let canvasView = annotationCanvasView {
             canvasView.commitActiveTextIfNeeded()
-            let composited = canvasView.compositedBackingStore()
-            delegate?.overlayView(self, didCompleteSave: composited)
+            do {
+                let composited = try canvasView.compositedBackingStore()
+                delegate?.overlayView(self, didCompleteSave: composited)
+            } catch {
+                handleCompositingFailure(error, action: "save")
+            }
             return
         }
         guard let (backing, _) = currentCroppedSelection() else { return }
@@ -720,6 +736,14 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     private func completePinSelection() {
         guard let (backing, document, globalFrame) = currentCroppedSelectionWithDocument() else { return }
         delegate?.overlayView(self, didCompletePin: backing, document: document, globalFrame: globalFrame)
+    }
+
+    private func handleCompositingFailure(_ error: any Error, action: String) {
+        delegate?.overlayView(self, didFailCompositing: error, action: action)
+        let detail = (error as? LocalizedError)?.errorDescription
+            ?? "Compositing failed; \(action) blocked."
+        HUDToastController.shared.show(message: detail, symbol: "exclamationmark.triangle", duration: 2.5)
+        NSSound.beep()
     }
 
     // MARK: - AnnotationCanvasViewDelegate
@@ -754,8 +778,12 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
 
     func annotationCanvasDidRequestOCR(_ view: AnnotationCanvasView) {
         guard annotationCanvasView === view else { return }
-        let composited = view.compositedBackingStore()
-        delegate?.overlayView(self, didRequestOCR: composited)
+        do {
+            let composited = try view.compositedBackingStore()
+            delegate?.overlayView(self, didRequestOCR: composited)
+        } catch {
+            handleCompositingFailure(error, action: "OCR")
+        }
     }
 
     // MARK: - FloatingToolbarPanelDelegate

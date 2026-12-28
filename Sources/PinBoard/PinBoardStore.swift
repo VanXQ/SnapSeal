@@ -2,18 +2,27 @@ import CanvasModel
 import CoreGraphics
 import Foundation
 
-/// Pure, testable state machine managing active desktop pins and a bounded LIFO reopen history.
+/// Pure, testable state machine managing active desktop pins and a bounded compressed LIFO reopen history.
 public struct PinBoardStore: Sendable {
     public private(set) var activePins: [PinItem] = []
-    private var closedHistory: [PinItem] = []
+    private var closedHistory: [ClosedPinRecord] = []
     public let maxClosedHistory: Int
+    public let maxClosedHistoryBytes: Int
 
     public var closedHistoryCount: Int {
         closedHistory.count
     }
 
-    public init(maxClosedHistory: Int = 10) {
+    public var closedHistoryBytes: Int {
+        closedHistory.reduce(0) { $0 + $1.pngData.count }
+    }
+
+    public init(
+        maxClosedHistory: Int = 10,
+        maxClosedHistoryBytes: Int = 32 * 1024 * 1024
+    ) {
         self.maxClosedHistory = max(0, maxClosedHistory)
+        self.maxClosedHistoryBytes = max(0, maxClosedHistoryBytes)
     }
 
     public func pin(for id: UUID) -> PinItem? {
@@ -49,6 +58,15 @@ public struct PinBoardStore: Sendable {
         )
         activePins.append(item)
         return item
+    }
+
+    @discardableResult
+    public mutating func addRestoredPin(_ item: PinItem) -> PinItem {
+        var restored = item
+        restored.isClickThrough = false
+        restored.isEditing = false
+        activePins.append(restored)
+        return restored
     }
 
     @discardableResult
@@ -221,24 +239,35 @@ public struct PinBoardStore: Sendable {
         removed.isClickThrough = false
         removed.isEditing = false
 
-        if maxClosedHistory > 0 {
-            closedHistory.append(removed)
-            if closedHistory.count > maxClosedHistory {
-                closedHistory.removeFirst(closedHistory.count - maxClosedHistory)
-            }
+        if maxClosedHistory > 0,
+           maxClosedHistoryBytes > 0,
+           let record = ClosedPinRecord.compress(from: removed),
+           record.pngData.count <= maxClosedHistoryBytes {
+            closedHistory.append(record)
+            enforceClosedHistoryBounds()
         }
         return removed
     }
 
     @discardableResult
     public mutating func reopenLastClosed() -> PinItem? {
-        guard var reopened = closedHistory.popLast() else {
-            return nil
+        while let record = closedHistory.popLast() {
+            if let materialized = record.materializePinItem() {
+                return addRestoredPin(materialized)
+            }
         }
-        reopened.isClickThrough = false
-        reopened.isEditing = false
-        activePins.append(reopened)
-        return reopened
+        return nil
+    }
+
+    private mutating func enforceClosedHistoryBounds() {
+        if closedHistory.count > maxClosedHistory {
+            closedHistory.removeFirst(closedHistory.count - maxClosedHistory)
+        }
+        var totalBytes = closedHistory.reduce(0) { $0 + $1.pngData.count }
+        while totalBytes > maxClosedHistoryBytes, !closedHistory.isEmpty {
+            let evicted = closedHistory.removeFirst()
+            totalBytes -= evicted.pngData.count
+        }
     }
 
     private mutating func expandCollapsedPin(at index: Int) {

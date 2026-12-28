@@ -235,7 +235,7 @@ Comprehensive 25+ positive cases + negative/allowlist + substring precision + ov
   13. Valid China 18-digit ID card (passing GB 11643-1999 MOD 11-2 checksum, e.g. `11010519491231002X` and `440308199901101512`)
   14. IPv4 `10.24.8.15` and `192.168.1.42`
   15. IPv6 `2001:0db8:85a3:0000:0000:8a2e:0370:7334` and `fe80::1ff:fe23:4567:890a`
-  16. macOS user home path `/Users/van_xq/Projects/SnapSeal` → **matches ONLY `van_xq`**, preserving `/Users/` and `/Projects/SnapSeal`
+  16. macOS user home path `/Users/alice/Projects/SnapSeal` → **matches ONLY `alice`**, preserving `/Users/` and `/Projects/SnapSeal`
 - **User custom rules**:
   17. Literal keyword (case-insensitive) e.g. `"AcmeSecretProject"` matches `"acmesecretproject"`
   18. Custom regex with capture group redacts capture group 1; custom regex without capture group redacts full match

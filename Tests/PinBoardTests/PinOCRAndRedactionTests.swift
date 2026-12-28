@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import Testing
+import VisionEngine
 @testable import CanvasModel
 @testable import CanvasRender
 @testable import PinBoard
@@ -162,6 +163,8 @@ private func makeSolidBacking(width: Int = 200, height: Int = 120) -> ImageBacki
 // MARK: - 3. End-to-end extractTextForPin never leaks redacted secrets
 
 @Test func extractTextForPinOmitsRedactedSecretsWhileKeepingContext() async throws {
+    VisionEngineBootstrap.registerInProcessBackend()
+
     let secret = "\("gho_")aBcDeFgH1234567890abcd"
     let backing = try renderSyntheticTextBacking(
         width: 1400,
@@ -252,4 +255,198 @@ private func makeSolidBacking(width: Int = 200, height: Int = 120) -> ImageBacki
     #expect(hotReloaded.config.defaultStyle == .blur)
     #expect(hotReloaded.config.enableHighRiskCopyGuard == false)
     #expect(hotReloaded.warnings.isEmpty)
+}
+
+// MARK: - 5. Fail-Closed Redaction Compositing Blocks Clipboard, Export File, and OCR (P0 #01)
+
+private func makeSyntheticColorBlockBacking(width: Int = 160, height: Int = 100) -> ImageBackingStore {
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            let offset = (y * width + x) * 4
+            if x >= 30 && x < 130 && y >= 25 && y < 75 {
+                // Distinct bright crimson secret patch
+                bytes[offset] = 0xE6
+                bytes[offset + 1] = 0x19
+                bytes[offset + 2] = 0x4B
+                bytes[offset + 3] = 0xFF
+            } else {
+                // Dark neutral surround
+                bytes[offset] = 0x1E
+                bytes[offset + 1] = 0x22
+                bytes[offset + 2] = 0x2A
+                bytes[offset + 3] = 0xFF
+            }
+        }
+    }
+    let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let image = bytes.withUnsafeMutableBytes { raw -> CGImage in
+        let ctx = CGContext(
+            data: raw.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: sRGB,
+            bitmapInfo: bitmapInfo
+        )!
+        return ctx.makeImage()!
+    }
+    return ImageBackingStore(cgImage: image, scaleFactor: 2.0)
+}
+
+@MainActor
+@Test func pinBoardBlocksClipboardExportFileAndOCRWithZeroLeakAcrossAllCompositorFailurePaths() async throws {
+    let backing = makeSyntheticColorBlockBacking(width: 160, height: 100)
+    let redactionRect = CGRect(x: 30, y: 25, width: 100, height: 50)
+
+    func makeRedactedPin(style: RedactionStyle) -> PinItem {
+        let item = AnnotationItem(
+            payload: .redaction(
+                rect: redactionRect,
+                style: style,
+                source: .auto(ruleID: "synthetic-color-block"),
+                severity: .high
+            ),
+            style: .defaultAnnotation
+        )
+        let doc = CanvasDocument(
+            baseImageSize: backing.pixelSize,
+            baseScaleFactor: backing.scaleFactor,
+            items: [item]
+        )
+        return PinItem(
+            backingStore: backing,
+            document: doc,
+            lastFrameOnScreen: CGRect(x: 0, y: 0, width: 80, height: 50)
+        )
+    }
+
+    var contextFail = CanvasCompositor.RenderHooks.live
+    contextFail.makeContext = { _, _ in nil }
+
+    var smartFillFail = CanvasCompositor.RenderHooks.live
+    smartFillFail.makeSmartFillColor = { _, _ in nil }
+
+    var mosaicFail = CanvasCompositor.RenderHooks.live
+    mosaicFail.makePixelatedImage = { _, _ in nil }
+
+    var blurFail = CanvasCompositor.RenderHooks.live
+    blurFail.makeBlurredImage = { _, _ in nil }
+
+    var outputFail = CanvasCompositor.RenderHooks.live
+    outputFail.makeOutputImage = { _ in nil }
+
+    let scenarios: [(
+        label: String,
+        style: RedactionStyle,
+        hooks: CanvasCompositor.RenderHooks,
+        expectedError: CanvasCompositorError
+    )] = [
+        ("context-failure", .smartFill, contextFail, .contextCreationFailed),
+        ("smartFill-filter-failure", .smartFill, smartFillFail, .redactionFilterFailed(style: .smartFill)),
+        ("mosaic-filter-failure", .pixelate, mosaicFail, .redactionFilterFailed(style: .pixelate)),
+        ("blur-filter-failure", .blur, blurFail, .redactionFilterFailed(style: .blur)),
+        ("output-image-failure", .pixelate, outputFail, .outputImageCreationFailed)
+    ]
+
+    for scenario in scenarios {
+        let pin = makeRedactedPin(style: scenario.style)
+        let hooks = scenario.hooks
+        let failingCompositor: PinBoardController.ImageCompositor = { document, backingStore in
+            try CanvasCompositor.render(
+                document: document,
+                backingStore: backingStore,
+                redactionCache: nil,
+                hooks: hooks
+            )
+        }
+
+        var hudMessages: [(String, String?)] = []
+        let controller = PinBoardController(compositor: failingCompositor)
+        controller.onShowHUDMessage = { message, symbol in
+            hudMessages.append((message, symbol))
+        }
+
+        // 1. Clipboard copy MUST be blocked with zero image leaked to pasteboard.
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer {
+            PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+            pasteboard.releaseGlobally()
+        }
+        let sentinelText = "sentinel-before-\(scenario.label)"
+        pasteboard.clearContents()
+        pasteboard.setString(sentinelText, forType: .string)
+
+        let copied = controller.copyCompositedPin(pin, pasteboard: pasteboard)
+        #expect(copied == false, "Expected copy blocked for \(scenario.label)")
+        #expect(pasteboard.data(forType: .png) == nil)
+        #expect(pasteboard.data(forType: .tiff) == nil)
+        #expect(pasteboard.string(forType: .string) == sentinelText)
+        #expect(PinBoardController.pasteboardPromiseController.hasPendingEntry(for: pasteboard) == false)
+        #expect(hudMessages.count == 1)
+        #expect(hudMessages.last?.1 == "exclamationmark.triangle")
+
+        // 2. File export MUST be blocked with zero files written to disk.
+        let exportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SnapSealFailClosedExport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: exportDir) }
+
+        let savedURL: URL? = await withCheckedContinuation { continuation in
+            controller.saveCompositedPin(pin, directory: exportDir) { url in
+                continuation.resume(returning: url)
+            }
+        }
+        #expect(savedURL == nil, "Expected file export blocked for \(scenario.label)")
+        let writtenFiles = try FileManager.default.contentsOfDirectory(
+            at: exportDir,
+            includingPropertiesForKeys: nil
+        )
+        #expect(writtenFiles.isEmpty, "Zero files may be written on compositing failure (\(scenario.label))")
+        #expect(hudMessages.count == 2)
+
+        // 3a. Direct static OCR helper MUST throw exact CanvasCompositorError and NEVER call OCR recognizer.
+        final class CounterBox: @unchecked Sendable {
+            var count = 0
+        }
+        let staticOCRCalls = CounterBox()
+        do {
+            _ = try await PinBoardController.extractTextForPin(
+                item: pin,
+                compositor: failingCompositor,
+                ocrRecognizer: { _ in
+                    staticOCRCalls.count += 1
+                    return OCRResult(fullText: "LEAKED_SECRET", lines: [])
+                }
+            )
+            Issue.record("Expected extractTextForPin to throw for \(scenario.label)")
+        } catch let error as CanvasCompositorError {
+            #expect(error == scenario.expectedError)
+        } catch {
+            Issue.record("Unexpected OCR error for \(scenario.label): \(error)")
+        }
+        #expect(staticOCRCalls.count == 0)
+
+        // 3b. Controller OCR pipeline MUST block before calling Vision OCR and leave pasteboard untouched.
+        let controllerOCRCalls = CounterBox()
+        let ocrSucceeded: Bool = await withCheckedContinuation { continuation in
+            controller.runOCRForPin(
+                pin,
+                pasteboard: pasteboard,
+                ocrRecognizer: { _ in
+                    controllerOCRCalls.count += 1
+                    return OCRResult(fullText: "LEAKED_SECRET", lines: [])
+                },
+                onComplete: { success in
+                    continuation.resume(returning: success)
+                }
+            )
+        }
+        #expect(ocrSucceeded == false, "Expected OCR blocked for \(scenario.label)")
+        #expect(controllerOCRCalls.count == 0)
+        #expect(pasteboard.string(forType: .string) == sentinelText)
+        #expect(hudMessages.count == 3)
+    }
 }

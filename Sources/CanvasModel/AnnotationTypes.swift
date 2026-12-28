@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-public struct RGBAColor: Sendable, Equatable, Hashable {
+public struct RGBAColor: Sendable, Equatable, Hashable, Codable {
     public var red: CGFloat {
         didSet { red = Self.clampUnit(red, fallback: 0) }
     }
@@ -20,6 +20,20 @@ public struct RGBAColor: Sendable, Equatable, Hashable {
         self.green = Self.clampUnit(green, fallback: 0)
         self.blue = Self.clampUnit(blue, fallback: 0)
         self.alpha = Self.clampUnit(alpha, fallback: 1)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case red, green, blue, alpha
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            red: try container.decode(CGFloat.self, forKey: .red),
+            green: try container.decode(CGFloat.self, forKey: .green),
+            blue: try container.decode(CGFloat.self, forKey: .blue),
+            alpha: try container.decode(CGFloat.self, forKey: .alpha)
+        )
     }
 
     private static func clampUnit(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
@@ -46,7 +60,7 @@ public struct RGBAColor: Sendable, Equatable, Hashable {
     }
 }
 
-public struct AnnotationStyle: Sendable, Equatable, Hashable {
+public struct AnnotationStyle: Sendable, Equatable, Hashable, Codable {
     public var strokeColor: RGBAColor
     /// Line width in logical points (scaled by `CanvasDocument.baseScaleFactor` when drawn in pixel space).
     public var lineWidth: CGFloat {
@@ -58,6 +72,19 @@ public struct AnnotationStyle: Sendable, Equatable, Hashable {
         self.strokeColor = strokeColor
         self.lineWidth = Self.clampLineWidth(lineWidth)
         self.filled = filled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case strokeColor, lineWidth, filled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            strokeColor: try container.decode(RGBAColor.self, forKey: .strokeColor),
+            lineWidth: try container.decode(CGFloat.self, forKey: .lineWidth),
+            filled: try container.decode(Bool.self, forKey: .filled)
+        )
     }
 
     private static func clampLineWidth(_ value: CGFloat) -> CGFloat {
@@ -80,7 +107,7 @@ public enum RedactionSeverity: String, Sendable, Equatable, Hashable, Codable {
     case user
 }
 
-public enum RedactionSource: Sendable, Equatable, Hashable {
+public enum RedactionSource: Sendable, Equatable, Hashable, Codable {
     case manual
     case auto(ruleID: String)
 }
@@ -114,7 +141,7 @@ public enum AnnotationTool: Int, CaseIterable, Sendable, Equatable, Hashable {
 }
 
 /// All coordinates and radii are stored in top-left Image Pixel Space (physical pixels of the captured image).
-public enum AnnotationPayload: Sendable, Equatable {
+public enum AnnotationPayload: Sendable, Equatable, Codable {
     case rectangle(rect: CGRect, cornerRadius: CGFloat)
     case ellipse(rect: CGRect)
     /// Quadratic Bezier when `control != nil`; straight arrow when `control == nil`.
@@ -127,7 +154,7 @@ public enum AnnotationPayload: Sendable, Equatable {
     case redaction(rect: CGRect, style: RedactionStyle, source: RedactionSource, severity: RedactionSeverity?)
 }
 
-public struct AnnotationItem: Sendable, Equatable, Identifiable {
+public struct AnnotationItem: Sendable, Equatable, Identifiable, Codable {
     public let id: UUID
     public var payload: AnnotationPayload
     public var style: AnnotationStyle

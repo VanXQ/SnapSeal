@@ -38,6 +38,7 @@ public final class AnnotationCanvasView: NSView {
 
     public typealias RedactionScanner = @Sendable (ImageBackingStore, RedactionConfig) async throws -> [RedactionCandidate]
     public typealias RedactionConfigProvider = @MainActor () -> RedactionConfig
+    internal typealias ImageCompositor = @Sendable (CanvasDocument, ImageBackingStore, RedactionRenderCache?) throws -> ImageBackingStore
 
     public let backingStore: ImageBackingStore
     public let mode: AnnotationCanvasMode
@@ -45,6 +46,7 @@ public final class AnnotationCanvasView: NSView {
 
     private let redactionConfigProvider: RedactionConfigProvider
     private let redactionScanner: RedactionScanner
+    private let compositor: ImageCompositor
     private var redactionScanTask: Task<Void, Never>?
     private var redactionScanToken: UInt64 = 0
     private var isTornDown: Bool = false
@@ -106,7 +108,7 @@ public final class AnnotationCanvasView: NSView {
         )
     }
 
-    public init(
+    public convenience init(
         frame: CGRect,
         backingStore: ImageBackingStore,
         document: CanvasDocument,
@@ -117,10 +119,37 @@ public final class AnnotationCanvasView: NSView {
         },
         autoStartRedactionScan: Bool = true
     ) {
+        self.init(
+            frame: frame,
+            backingStore: backingStore,
+            document: document,
+            mode: mode,
+            redactionConfigProvider: redactionConfigProvider,
+            redactionScanner: redactionScanner,
+            compositor: { doc, backing, cache in
+                try CanvasCompositor.render(document: doc, backingStore: backing, redactionCache: cache)
+            },
+            autoStartRedactionScan: autoStartRedactionScan
+        )
+    }
+
+    internal init(
+        frame: CGRect,
+        backingStore: ImageBackingStore,
+        document: CanvasDocument,
+        mode: AnnotationCanvasMode,
+        redactionConfigProvider: @escaping RedactionConfigProvider = { RedactionConfigStore.shared.currentResult().config },
+        redactionScanner: @escaping RedactionScanner = { backing, config in
+            try await VisionOCRService.scanRedactionCandidates(in: backing, config: config)
+        },
+        compositor: @escaping ImageCompositor,
+        autoStartRedactionScan: Bool = true
+    ) {
         self.backingStore = backingStore
         self.mode = mode
         self.redactionConfigProvider = redactionConfigProvider
         self.redactionScanner = redactionScanner
+        self.compositor = compositor
         self.undoStack = CanvasUndoStack(initial: document)
         self.activeTool = document.items.isEmpty ? .rectangle : .select
         self.activeStyle = AnnotationStyle(strokeColor: .accentRed, lineWidth: 4.0, filled: false)
@@ -599,13 +628,9 @@ public final class AnnotationCanvasView: NSView {
         return true
     }
 
-    public func compositedBackingStore() -> ImageBackingStore {
+    public func compositedBackingStore() throws -> ImageBackingStore {
         commitActiveTextIfNeeded()
-        return CanvasCompositor.render(
-            document: document,
-            backingStore: backingStore,
-            redactionCache: redactionCache
-        )
+        return try compositor(document, backingStore, redactionCache)
     }
 
     public func teardown() {
@@ -751,10 +776,13 @@ public final class AnnotationCanvasView: NSView {
         }
 
         let compositeImage = resolveCompositeImage(for: baseItems)
-        if baseImageLayer.contents as AnyObject? !== compositeImage as AnyObject {
+        if baseImageLayer.contents as AnyObject? !== compositeImage as AnyObject? {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             baseImageLayer.contents = compositeImage
+            baseImageLayer.backgroundColor = compositeImage == nil
+                ? NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor
+                : nil
             CATransaction.commit()
         }
 
@@ -769,7 +797,7 @@ public final class AnnotationCanvasView: NSView {
         foregroundView.update(state: foregroundState)
     }
 
-    private func resolveCompositeImage(for items: [AnnotationItem]) -> CGImage {
+    private func resolveCompositeImage(for items: [AnnotationItem]) -> CGImage? {
         if items.isEmpty {
             cachedCompositeImage = nil
             cachedRenderedItems = []
@@ -787,14 +815,17 @@ public final class AnnotationCanvasView: NSView {
             items: items
         )
         baseCompositeRenderCount += 1
-        let rendered = CanvasCompositor.render(
-            document: transientDocument,
-            backingStore: backingStore,
-            redactionCache: redactionCache
-        )
-        cachedCompositeImage = rendered.cgImage
-        cachedRenderedItems = items
-        return rendered.cgImage
+        do {
+            let rendered = try compositor(transientDocument, backingStore, redactionCache)
+            cachedCompositeImage = rendered.cgImage
+            cachedRenderedItems = items
+            return rendered.cgImage
+        } catch {
+            // Fail closed: never expose raw unredacted backing pixels on compositing failure.
+            cachedCompositeImage = nil
+            cachedRenderedItems = nil
+            return nil
+        }
     }
 
     private func activeSelectedItemForChrome(from renderItems: [AnnotationItem]) -> AnnotationItem? {

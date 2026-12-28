@@ -317,7 +317,7 @@ private func makeKeyEvent(
 }
 
 @MainActor
-@Test func canvasDeleteSelectedItemRenumbersStepBadgesAndUndoRestores() {
+@Test func canvasDeleteSelectedItemRenumbersStepBadgesAndUndoRestores() throws {
     let store = makeSolidBackingStore(width: 240, height: 180, scaleFactor: 2.0)
     var doc = CanvasDocument(baseImageSize: store.pixelSize, baseScaleFactor: 2.0)
     doc.appendStepBadge(center: CGPoint(x: 40, y: 40), style: .defaultAnnotation)
@@ -341,7 +341,7 @@ private func makeKeyEvent(
     #expect(canvas.document.stepBadgeNumbers() == [1, 2, 3])
     #expect(canvas.document.selectedItemID == middleBadge.id)
 
-    let composited = canvas.compositedBackingStore()
+    let composited = try canvas.compositedBackingStore()
     #expect(composited.pixelSize == store.pixelSize)
     #expect(composited !== store)
     canvas.teardown()

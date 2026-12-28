@@ -245,3 +245,133 @@ import Testing
     #expect(AnnotationStyle.defaultAnnotation == AnnotationStyle(strokeColor: .accentRed, lineWidth: 3.0, filled: false))
     #expect(AnnotationStyle.defaultHighlighter == AnnotationStyle(strokeColor: .accentYellow, lineWidth: 16.0, filled: false))
 }
+
+@Test func canvasDocumentCodableRoundTripPreservesAllNinePayloadsAndCandidates() throws {
+    let accentStyle = AnnotationStyle(strokeColor: .accentBlue, lineWidth: 4.5, filled: false)
+    let filledStyle = AnnotationStyle(strokeColor: .accentGreen, lineWidth: 2.0, filled: true)
+
+    let items: [AnnotationItem] = [
+        AnnotationItem(
+            payload: .rectangle(rect: CGRect(x: 10, y: 20, width: 120, height: 64), cornerRadius: 8),
+            style: filledStyle
+        ),
+        AnnotationItem(
+            payload: .ellipse(rect: CGRect(x: 35, y: 45, width: 90, height: 70)),
+            style: accentStyle
+        ),
+        AnnotationItem(
+            payload: .arrow(start: CGPoint(x: 12, y: 18), control: nil, end: CGPoint(x: 140, y: 80)),
+            style: accentStyle
+        ),
+        AnnotationItem(
+            payload: .arrow(start: CGPoint(x: 20, y: 30), control: CGPoint(x: 75, y: 5), end: CGPoint(x: 160, y: 95)),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .stepBadge(center: CGPoint(x: 50, y: 55), tail: CGPoint(x: 92, y: 88), number: 1),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .stepBadge(center: CGPoint(x: 110, y: 120), tail: nil, number: 2),
+            style: accentStyle
+        ),
+        AnnotationItem(
+            payload: .highlighter(
+                points: [CGPoint(x: 10, y: 10), CGPoint(x: 60, y: 14), CGPoint(x: 120, y: 12)],
+                width: 20
+            ),
+            style: .defaultHighlighter
+        ),
+        AnnotationItem(
+            payload: .text(origin: CGPoint(x: 24, y: 36), content: "Callout label", fontSize: 22, capsuleBackground: true),
+            style: accentStyle
+        ),
+        AnnotationItem(
+            payload: .text(origin: CGPoint(x: 30, y: 80), content: "Plain note", fontSize: 16, capsuleBackground: false),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .spotlight(rect: CGRect(x: 60, y: 60, width: 240, height: 150), dimOpacity: 0.62),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .loupe(
+                sourceCenter: CGPoint(x: 120, y: 130),
+                displayCenter: CGPoint(x: 310, y: 140),
+                radius: 72,
+                magnification: 2.5
+            ),
+            style: accentStyle
+        ),
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 40, y: 110, width: 180, height: 28),
+                style: .smartFill,
+                source: .manual,
+                severity: nil
+            ),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 40, y: 150, width: 200, height: 28),
+                style: .pixelate,
+                source: .auto(ruleID: "email-address"),
+                severity: .medium
+            ),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 40, y: 190, width: 220, height: 28),
+                style: .blur,
+                source: .auto(ruleID: "custom-rule"),
+                severity: .high
+            ),
+            style: .defaultAnnotation
+        )
+    ]
+
+    let candidates: [RedactionCandidate] = [
+        RedactionCandidate(
+            ruleID: "email-address",
+            label: "Email",
+            matchedText: "alice@example.com",
+            pixelRect: CGRect(x: 40, y: 150, width: 200, height: 28),
+            severity: .medium
+        ),
+        RedactionCandidate(
+            ruleID: "custom-rule",
+            label: "Custom",
+            matchedText: "redacted-placeholder-value",
+            pixelRect: CGRect(x: 40, y: 190, width: 220, height: 28),
+            severity: .high
+        )
+    ]
+
+    let original = CanvasDocument(
+        baseImageSize: CGSize(width: 1200, height: 800),
+        baseScaleFactor: 2.0,
+        items: items,
+        selectedItemID: items[4].id,
+        redactionCandidates: candidates
+    )
+
+    let data = try JSONEncoder().encode(original)
+    let decoded = try JSONDecoder().decode(CanvasDocument.self, from: data)
+
+    #expect(decoded == original)
+    #expect(decoded.items.count == 14)
+    #expect(decoded.selectedItemID == items[4].id)
+    #expect(decoded.redactionCandidates == candidates)
+
+    // Verify decoding clamps out-of-range style/color/scale values safely.
+    let rawColorJSON = Data(#"{"red":2.5,"green":-1.0,"blue":0.5,"alpha":3.0}"#.utf8)
+    let decodedColor = try JSONDecoder().decode(RGBAColor.self, from: rawColorJSON)
+    #expect(decodedColor == RGBAColor(red: 1.0, green: 0.0, blue: 0.5, alpha: 1.0))
+
+    let rawStyleJSON = Data(#"{"strokeColor":{"red":0.2,"green":0.3,"blue":0.4,"alpha":1.0},"lineWidth":99.0,"filled":true}"#.utf8)
+    let decodedStyle = try JSONDecoder().decode(AnnotationStyle.self, from: rawStyleJSON)
+    #expect(decodedStyle.lineWidth == 24.0)
+    #expect(decodedStyle.filled == true)
+}

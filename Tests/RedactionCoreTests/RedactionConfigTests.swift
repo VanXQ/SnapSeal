@@ -44,7 +44,7 @@ private func makeTempConfigURL(fileName: String = "redact-rules.json") throws ->
         {
           "id": "home-nas",
           "label": "家庭设备",
-          "pattern": "\\\\bhwnas\\\\.tail[a-z0-9]+\\\\.ts\\\\.net\\\\b",
+          "pattern": "\\\\bmy-nas\\\\.tail[a-z0-9]+\\\\.ts\\\\.net\\\\b",
           "severity": "medium",
           "isRegex": true
         },
@@ -83,7 +83,7 @@ private func makeTempConfigURL(fileName: String = "redact-rules.json") throws ->
         CustomRedactionRule(
             id: "home-nas",
             label: "家庭设备",
-            pattern: #"\bhwnas\.tail[a-z0-9]+\.ts\.net\b"#,
+            pattern: #"\bmy-nas\.tail[a-z0-9]+\.ts\.net\b"#,
             severity: .medium,
             isRegex: true
         ),

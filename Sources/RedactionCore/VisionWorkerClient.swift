@@ -166,6 +166,7 @@ internal final class VisionWorkerClient: Sendable {
             state.activeHandle = nil
             if let existing {
                 if state.inFlightGeneration == existing.generation {
+                    state.cancelledGeneration = existing.generation
                     existing.terminate(forceKill: true)
                     return nil
                 }
@@ -301,6 +302,8 @@ internal final class VisionWorkerClient: Sendable {
             return .failure(CancellationError())
         }
 
+        let startEpoch = stateLock.withLock { $0.configEpoch }
+
         // Allow at most 1 transparent respawn if a reused worker exited right at its idle timeout.
         for attempt in 0..<2 {
             if cancelFlag.withLock({ $0 }) {
@@ -310,7 +313,7 @@ internal final class VisionWorkerClient: Sendable {
             let handle: WorkerProcessHandle
             let wasReused: Bool
             do {
-                (handle, wasReused) = try acquireOrSpawnHandle()
+                (handle, wasReused) = try acquireOrSpawnHandle(expectedEpoch: startEpoch)
             } catch {
                 return .failure(error)
             }
@@ -325,24 +328,27 @@ internal final class VisionWorkerClient: Sendable {
             do {
                 try VisionWorkerCodec.writeRequestFrame(to: handle.stdinFD, header: header, payload: payload)
                 let response = try VisionWorkerCodec.readResponseFrame(from: handle.stdoutFD)
-                let wasCancelled = finishInFlight(handle: handle, keepAlive: !cancelFlag.withLock({ $0 }))
-                if wasCancelled || cancelFlag.withLock({ $0 }) {
+                let outcome = finishInFlight(handle: handle, keepAlive: !cancelFlag.withLock({ $0 }))
+                if outcome.wasCancelled || cancelFlag.withLock({ $0 }) {
                     clearInFlight(generation: handle.generation)
                     disposeHandle(handle, forceKill: true)
                     return .failure(CancellationError())
                 }
+                if outcome.shouldClosePipes {
+                    handle.closePipes()
+                }
                 return .success(response)
             } catch {
-                let wasCancelled = finishInFlight(handle: handle, keepAlive: false)
+                let outcome = finishInFlight(handle: handle, keepAlive: false)
                 disposeHandle(handle, forceKill: true)
 
-                if wasCancelled || cancelFlag.withLock({ $0 }) {
+                if outcome.wasCancelled || cancelFlag.withLock({ $0 }) {
                     return .failure(CancellationError())
                 }
 
-                // If we reused an existing worker that exited due to idle timeout or crash mid-write,
-                // respawn cleanly once and retry.
-                if wasReused && attempt == 0 {
+                // Never retry/respawn if configuration changed or shutdown() was invoked mid-RPC.
+                let epochUnchanged = stateLock.withLock { $0.configEpoch == startEpoch && $0.executableURL != nil }
+                if wasReused && attempt == 0 && epochUnchanged {
                     continue
                 }
                 return .failure(error)
@@ -352,7 +358,7 @@ internal final class VisionWorkerClient: Sendable {
         return .failure(VisionWorkerError.workerFailed("Exhausted worker retry attempts."))
     }
 
-    private func acquireOrSpawnHandle() throws -> (WorkerProcessHandle, wasReused: Bool) {
+    private func acquireOrSpawnHandle(expectedEpoch: UInt64) throws -> (WorkerProcessHandle, wasReused: Bool) {
         let lookup: (
             existing: WorkerProcessHandle?,
             stale: WorkerProcessHandle?,
@@ -361,6 +367,9 @@ internal final class VisionWorkerClient: Sendable {
             configEpoch: UInt64,
             nextGen: UInt64
         ) = stateLock.withLock { state in
+            guard state.configEpoch == expectedEpoch else {
+                return (nil, nil, nil, state.idleTimeoutSeconds, state.configEpoch, state.nextGeneration)
+            }
             if let existing = state.activeHandle, existing.isRunning {
                 state.inFlightGeneration = existing.generation
                 state.cancelledGeneration = nil
@@ -393,7 +402,6 @@ internal final class VisionWorkerClient: Sendable {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = [
-            "--vision-worker",
             "--idle-timeout",
             "\(max(1, Int(lookup.timeout.rounded())))"
         ]
@@ -457,7 +465,10 @@ internal final class VisionWorkerClient: Sendable {
         return (handle, wasReused: false)
     }
 
-    private func finishInFlight(handle: WorkerProcessHandle, keepAlive: Bool) -> Bool {
+    private func finishInFlight(
+        handle: WorkerProcessHandle,
+        keepAlive: Bool
+    ) -> (wasCancelled: Bool, shouldClosePipes: Bool) {
         stateLock.withLock { state in
             let wasCancelled = (state.cancelledGeneration == handle.generation)
             if state.inFlightGeneration == handle.generation {
@@ -466,12 +477,14 @@ internal final class VisionWorkerClient: Sendable {
             if state.cancelledGeneration == handle.generation {
                 state.cancelledGeneration = nil
             }
-            if !keepAlive || wasCancelled {
+            var shouldClosePipes = false
+            if !keepAlive || wasCancelled || !handle.isRunning {
                 if state.activeHandle?.generation == handle.generation {
                     state.activeHandle = nil
+                    shouldClosePipes = !handle.isRunning
                 }
             }
-            return wasCancelled
+            return (wasCancelled, shouldClosePipes)
         }
     }
 

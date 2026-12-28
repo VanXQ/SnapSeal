@@ -79,7 +79,7 @@ private func makeMouseEvent(
 
 // MARK: - 1. RedactionRenderCache Bit-Exact Parity & Hit Accounting
 
-@Test func redactionRenderCacheHitsAndMatchesUncachedBitForBitAcrossAllStyles() {
+@Test func redactionRenderCacheHitsAndMatchesUncachedBitForBitAcrossAllStyles() throws {
     let base = makeDetailedBackingStore(width: 220, height: 160, scaleFactor: 2.0)
     let items: [AnnotationItem] = [
         AnnotationItem(
@@ -114,20 +114,20 @@ private func makeMouseEvent(
     let cache = RedactionRenderCache()
 
     // First cached render populates all 3 entries (3 misses, 0 hits).
-    let uncached = CanvasCompositor.render(document: doc, backingStore: base, redactionCache: nil)
-    let firstCached = CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
+    let uncached = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: nil)
+    let firstCached = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
     #expect(cache.cacheMissCount == 3)
     #expect(cache.cacheHitCount == 0)
     #expect(extractSRGBPixels(from: firstCached) == extractSRGBPixels(from: uncached))
 
     // Second render hits all 3 cached redactions (still 3 misses, now 3 hits) with bit-identical pixels.
-    let secondCached = CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
+    let secondCached = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
     #expect(cache.cacheMissCount == 3)
     #expect(cache.cacheHitCount == 3)
     #expect(extractSRGBPixels(from: secondCached) == extractSRGBPixels(from: uncached))
 }
 
-@Test func redactionRenderCacheEnforcesEvictionCapWhileDragging() {
+@Test func redactionRenderCacheEnforcesEvictionCapWhileDragging() throws {
     let base = makeDetailedBackingStore(width: 240, height: 120, scaleFactor: 1.0)
     let cache = RedactionRenderCache(maxEntries: 8)
 
@@ -155,7 +155,7 @@ private func makeMouseEvent(
             baseScaleFactor: 1.0,
             items: [smartFill, blur]
         )
-        _ = CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
+        _ = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
     }
 
     #expect(cache.cachedSmartFillCount <= 8)

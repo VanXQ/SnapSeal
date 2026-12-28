@@ -1,33 +1,90 @@
+import Accelerate
 import CanvasModel
 import CoreGraphics
-import CoreImage
 import CoreText
 import Foundation
 
-/// Thread-safe box around CoreImage's immutable, thread-safe `CIContext`.
-private final class SendableCIContext: @unchecked Sendable {
-    let context: CIContext
+/// Explicit errors thrown by `CanvasCompositor` so failed compositing or redaction passes
+/// never silently fall back to returning an unredacted base image.
+public enum CanvasCompositorError: Error, LocalizedError, Sendable, Equatable {
+    case invalidImageDimensions(width: Int, height: Int)
+    case contextCreationFailed
+    case redactionFilterFailed(style: RedactionStyle)
+    case outputImageCreationFailed
 
-    init() {
-        var options: [CIContextOption: Any] = [.cacheIntermediates: false]
-        if let sRGB = CGColorSpace(name: CGColorSpace.sRGB) {
-            options[.workingColorSpace] = sRGB
+    public var errorDescription: String? {
+        switch self {
+        case .invalidImageDimensions(let width, let height):
+            return "Cannot composite image with invalid dimensions (\(width)x\(height))."
+        case .contextCreationFailed:
+            return "Failed to create offscreen graphics context; export blocked to prevent unredacted output."
+        case .redactionFilterFailed(let style):
+            return "Redaction filter (\(style.rawValue)) failed; export blocked to prevent leaking unredacted pixels."
+        case .outputImageCreationFailed:
+            return "Failed to generate composited output image; export blocked to prevent unredacted output."
         }
-        self.context = CIContext(options: options)
     }
 }
 
 /// Offscreen physical-pixel compositor rendering all 9 SnapSeal annotation tools
 /// onto an `ImageBackingStore` in deterministic visual Z-order.
 public enum CanvasCompositor {
-    private static let sharedCIContext = SendableCIContext()
+    internal struct RenderHooks: Sendable {
+        var makeContext: @Sendable (_ width: Int, _ height: Int) -> CGContext?
+        var makeSmartFillColor: @Sendable (_ backingStore: ImageBackingStore, _ rect: CGRect) -> RGBAColor?
+        var makePixelatedImage: @Sendable (_ backingStore: ImageBackingStore, _ clamped: PixelRect) -> CGImage?
+        var makeBlurredImage: @Sendable (_ backingStore: ImageBackingStore, _ clamped: PixelRect) -> CGImage?
+        var makeOutputImage: @Sendable (_ context: CGContext) -> CGImage?
+
+        static let live = RenderHooks(
+            makeContext: { width, height in
+                CGContext(
+                    data: nil,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: CanvasCompositor.sRGBColorSpace,
+                    bitmapInfo: CanvasCompositor.rgbaBitmapInfo
+                )
+            },
+            makeSmartFillColor: { backingStore, rect in
+                BackgroundColorSampler.sampleMedianBorderColor(in: backingStore, around: rect)
+            },
+            makePixelatedImage: { backingStore, clamped in
+                CanvasCompositor.makePixelatedImage(from: backingStore, clamped: clamped)
+            },
+            makeBlurredImage: { backingStore, clamped in
+                CanvasCompositor.makeBlurredImage(from: backingStore, clamped: clamped)
+            },
+            makeOutputImage: { context in
+                context.makeImage()
+            }
+        )
+    }
+
     private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let rgbaBitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
     public static func render(
         document: CanvasDocument,
         backingStore: ImageBackingStore,
         redactionCache: RedactionRenderCache? = nil
-    ) -> ImageBackingStore {
+    ) throws -> ImageBackingStore {
+        try render(
+            document: document,
+            backingStore: backingStore,
+            redactionCache: redactionCache,
+            hooks: .live
+        )
+    }
+
+    internal static func render(
+        document: CanvasDocument,
+        backingStore: ImageBackingStore,
+        redactionCache: RedactionRenderCache? = nil,
+        hooks: RenderHooks
+    ) throws -> ImageBackingStore {
         guard !document.items.isEmpty else {
             return backingStore
         }
@@ -35,20 +92,11 @@ public enum CanvasCompositor {
         let width = backingStore.cgImage.width
         let height = backingStore.cgImage.height
         guard width > 0, height > 0 else {
-            return backingStore
+            throw CanvasCompositorError.invalidImageDimensions(width: width, height: height)
         }
 
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: sRGBColorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return backingStore
+        guard let context = hooks.makeContext(width, height) else {
+            throw CanvasCompositorError.contextCreationFailed
         }
 
         let imageBounds = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
@@ -61,15 +109,17 @@ public enum CanvasCompositor {
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
 
-        // Pass 1: Redactions (smartFill, pixelate, blur)
+        // Pass 1: Redactions (smartFill, pixelate, blur) — fail closed on any filter failure.
         for item in document.items {
             if case .redaction(let rect, let style, _, _) = item.payload {
-                drawRedaction(
+                try drawRedaction(
                     rect: rect,
                     style: style,
                     backingStore: backingStore,
+                    imageBounds: imageBounds,
                     scale: scale,
                     redactionCache: redactionCache,
+                    hooks: hooks,
                     context: context
                 )
             }
@@ -109,7 +159,10 @@ public enum CanvasCompositor {
             return nil
         }
 
-        if !loupeItems.isEmpty, let snapshot = context.makeImage() {
+        if !loupeItems.isEmpty {
+            guard let snapshot = hooks.makeOutputImage(context) else {
+                throw CanvasCompositorError.outputImageCreationFailed
+            }
             for (sourceCenter, displayCenter, radius, magnification, style) in loupeItems {
                 drawLoupe(
                     sourceCenter: sourceCenter,
@@ -125,8 +178,8 @@ public enum CanvasCompositor {
             }
         }
 
-        guard let outputImage = context.makeImage() else {
-            return backingStore
+        guard let outputImage = hooks.makeOutputImage(context) else {
+            throw CanvasCompositorError.outputImageCreationFailed
         }
         return ImageBackingStore(cgImage: outputImage, scaleFactor: backingStore.scaleFactor)
     }
@@ -206,11 +259,14 @@ public enum CanvasCompositor {
         rect: CGRect,
         style: RedactionStyle,
         backingStore: ImageBackingStore,
+        imageBounds: CGRect,
         scale: CGFloat,
         redactionCache: RedactionRenderCache?,
+        hooks: RenderHooks,
         context: CGContext
-    ) {
+    ) throws {
         guard let r = sanitizedNonEmptyRect(rect) else { return }
+        guard r.intersects(imageBounds) else { return }
 
         switch style {
         case .smartFill:
@@ -229,15 +285,22 @@ public enum CanvasCompositor {
                     height: max(0, rectMaxY - rectMinY),
                     style: .smartFill
                 )
-                if let cached = redactionCache.smartFillColor(for: key) {
+                if let cached = redactionCache.smartFillColor(for: key), cached.alpha >= 0.99 {
                     fillColor = cached
                 } else {
-                    let computed = BackgroundColorSampler.medianBorderColor(in: backingStore, around: r)
+                    guard let computed = hooks.makeSmartFillColor(backingStore, r),
+                          computed.alpha >= 0.99 else {
+                        throw CanvasCompositorError.redactionFilterFailed(style: .smartFill)
+                    }
                     redactionCache.storeSmartFillColor(computed, for: key)
                     fillColor = computed
                 }
             } else {
-                fillColor = BackgroundColorSampler.medianBorderColor(in: backingStore, around: r)
+                guard let computed = hooks.makeSmartFillColor(backingStore, r),
+                      computed.alpha >= 0.99 else {
+                    throw CanvasCompositorError.redactionFilterFailed(style: .smartFill)
+                }
+                fillColor = computed
             }
             let cr = min(2.0 * scale, min(r.width, r.height) * 0.25)
             context.saveGState()
@@ -249,7 +312,7 @@ public enum CanvasCompositor {
 
         case .pixelate:
             guard let clamped = PixelRect(cgRect: r).integralClamped(to: backingStore.pixelSize) else {
-                return
+                throw CanvasCompositorError.redactionFilterFailed(style: .pixelate)
             }
             let cacheKey = RedactionCacheKey(
                 minX: Int(clamped.x),
@@ -262,21 +325,8 @@ public enum CanvasCompositor {
             if let cached = redactionCache?.filteredImage(for: cacheKey) {
                 filteredImage = cached
             } else {
-                guard let cropped = backingStore.cgImage.cropping(to: clamped.cgRect) else {
-                    return
-                }
-                let ciInput = CIImage(cgImage: cropped)
-                let extent = ciInput.extent
-                let pixelScale = min(18.0, max(6.0, clamped.height * 0.28))
-
-                guard let filter = CIFilter(name: "CIPixellate") else { return }
-                filter.setValue(ciInput.clampedToExtent(), forKey: kCIInputImageKey)
-                filter.setValue(pixelScale, forKey: kCIInputScaleKey)
-                filter.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: kCIInputCenterKey)
-
-                guard let output = filter.outputImage?.cropped(to: extent),
-                      let created = sharedCIContext.context.createCGImage(output, from: extent) else {
-                    return
+                guard let created = hooks.makePixelatedImage(backingStore, clamped) else {
+                    throw CanvasCompositorError.redactionFilterFailed(style: .pixelate)
                 }
                 redactionCache?.storeFilteredImage(created, for: cacheKey)
                 filteredImage = created
@@ -289,7 +339,7 @@ public enum CanvasCompositor {
 
         case .blur:
             guard let clamped = PixelRect(cgRect: r).integralClamped(to: backingStore.pixelSize) else {
-                return
+                throw CanvasCompositorError.redactionFilterFailed(style: .blur)
             }
             let cacheKey = RedactionCacheKey(
                 minX: Int(clamped.x),
@@ -302,41 +352,8 @@ public enum CanvasCompositor {
             if let cached = redactionCache?.filteredImage(for: cacheKey) {
                 blurredImage = cached
             } else {
-                let blurRadius = min(20.0, max(6.0, clamped.height * 0.32))
-                let pad = ceil(blurRadius * 3.0)
-                let imgW = backingStore.pixelSize.width
-                let imgH = backingStore.pixelSize.height
-
-                let expMinX = max(0, clamped.x - pad)
-                let expMinY = max(0, clamped.y - pad)
-                let expMaxX = min(imgW, clamped.x + clamped.width + pad)
-                let expMaxY = min(imgH, clamped.y + clamped.height + pad)
-                let expandedRect = CGRect(
-                    x: expMinX,
-                    y: expMinY,
-                    width: expMaxX - expMinX,
-                    height: expMaxY - expMinY
-                )
-                guard expandedRect.width >= 1, expandedRect.height >= 1,
-                      let expandedCrop = backingStore.cgImage.cropping(to: expandedRect) else {
-                    return
-                }
-
-                let ciInput = CIImage(cgImage: expandedCrop).clampedToExtent()
-                guard let filter = CIFilter(name: "CIGaussianBlur") else { return }
-                filter.setValue(ciInput, forKey: kCIInputImageKey)
-                filter.setValue(blurRadius, forKey: kCIInputRadiusKey)
-
-                // Convert top-left clamped rect into CIImage's bottom-left coordinate system.
-                let ciTargetRect = CGRect(
-                    x: clamped.x - expMinX,
-                    y: expMaxY - (clamped.y + clamped.height),
-                    width: clamped.width,
-                    height: clamped.height
-                )
-                guard let output = filter.outputImage?.cropped(to: ciTargetRect),
-                      let created = sharedCIContext.context.createCGImage(output, from: ciTargetRect) else {
-                    return
+                guard let created = hooks.makeBlurredImage(backingStore, clamped) else {
+                    throw CanvasCompositorError.redactionFilterFailed(style: .blur)
                 }
                 redactionCache?.storeFilteredImage(created, for: cacheKey)
                 blurredImage = created
@@ -347,6 +364,240 @@ public enum CanvasCompositor {
             drawImageUpright(blurredImage, in: clamped.cgRect, context: context)
             context.restoreGState()
         }
+    }
+
+    private static func extractRGBA8888Buffer(from image: CGImage) -> (bytes: [UInt8], width: Int, height: Int)? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+
+        let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow, rowBytes > 0 else { return nil }
+        let (totalBytes, totalOverflow) = rowBytes.multipliedReportingOverflow(by: height)
+        guard !totalOverflow, totalBytes > 0 else { return nil }
+
+        var bytes = [UInt8](repeating: 0, count: totalBytes)
+        let drawn: Bool = bytes.withUnsafeMutableBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress,
+                  let context = CGContext(
+                      data: baseAddress,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: rowBytes,
+                      space: sRGBColorSpace,
+                      bitmapInfo: rgbaBitmapInfo
+                  ) else {
+                return false
+            }
+            context.interpolationQuality = .none
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return nil }
+        return (bytes, width, height)
+    }
+
+    private static func makeRGBA8888CGImage(from bytes: [UInt8], width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0 else { return nil }
+        let rowBytes = width * 4
+        guard bytes.count >= rowBytes * height,
+              let provider = CGDataProvider(data: Data(bytes) as CFData) else {
+            return nil
+        }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: rowBytes,
+            space: sRGBColorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: rgbaBitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+    }
+
+    private static func makePixelatedImage(
+        from backingStore: ImageBackingStore,
+        clamped: PixelRect
+    ) -> CGImage? {
+        guard let cropped = backingStore.cgImage.cropping(to: clamped.cgRect),
+              var buffer = extractRGBA8888Buffer(from: cropped) else {
+            return nil
+        }
+
+        let w = buffer.width
+        let h = buffer.height
+        let rowStride = w * 4
+        let blockSize = max(6, min(18, Int((CGFloat(h) * 0.28).rounded())))
+
+        var by = 0
+        while by < h {
+            let yEnd = min(by + blockSize, h)
+            var bx = 0
+            while bx < w {
+                let xEnd = min(bx + blockSize, w)
+                let count = (yEnd - by) * (xEnd - bx)
+                var sumR = 0
+                var sumG = 0
+                var sumB = 0
+                var sumA = 0
+
+                for y in by..<yEnd {
+                    let rowStart = y * rowStride
+                    for x in bx..<xEnd {
+                        let i = rowStart + x * 4
+                        sumR += Int(buffer.bytes[i])
+                        sumG += Int(buffer.bytes[i + 1])
+                        sumB += Int(buffer.bytes[i + 2])
+                        sumA += Int(buffer.bytes[i + 3])
+                    }
+                }
+
+                let half = count / 2
+                let meanR = UInt8((sumR + half) / count)
+                let meanG = UInt8((sumG + half) / count)
+                let meanB = UInt8((sumB + half) / count)
+                let meanA = UInt8((sumA + half) / count)
+
+                for y in by..<yEnd {
+                    let rowStart = y * rowStride
+                    for x in bx..<xEnd {
+                        let i = rowStart + x * 4
+                        buffer.bytes[i] = meanR
+                        buffer.bytes[i + 1] = meanG
+                        buffer.bytes[i + 2] = meanB
+                        buffer.bytes[i + 3] = meanA
+                    }
+                }
+
+                bx = xEnd
+            }
+            by = yEnd
+        }
+
+        return makeRGBA8888CGImage(from: buffer.bytes, width: w, height: h)
+    }
+
+    private static func makeBlurredImage(
+        from backingStore: ImageBackingStore,
+        clamped: PixelRect
+    ) -> CGImage? {
+        let targetW = Int(clamped.width)
+        let targetH = Int(clamped.height)
+        let clampedX = Int(clamped.x)
+        let clampedY = Int(clamped.y)
+        guard targetW > 0, targetH > 0 else { return nil }
+
+        let blurRadius = min(20.0, max(6.0, clamped.height * 0.32))
+        let pad = Int(ceil(blurRadius * 3.0))
+        let imgW = backingStore.cgImage.width
+        let imgH = backingStore.cgImage.height
+
+        let expMinX = max(0, clampedX - pad)
+        let expMinY = max(0, clampedY - pad)
+        let expMaxX = min(imgW, clampedX + targetW + pad)
+        let expMaxY = min(imgH, clampedY + targetH + pad)
+        let expW = expMaxX - expMinX
+        let expH = expMaxY - expMinY
+        guard expW >= 1, expH >= 1 else { return nil }
+
+        let expandedRect = CGRect(x: expMinX, y: expMinY, width: expW, height: expH)
+        guard let expandedCrop = backingStore.cgImage.cropping(to: expandedRect),
+              var bufA = extractRGBA8888Buffer(from: expandedCrop),
+              bufA.width == expW, bufA.height == expH else {
+            return nil
+        }
+
+        let rowBytes = expW * 4
+        var bufB = [UInt8](repeating: 0, count: bufA.bytes.count)
+        let kernelSize = UInt32(max(3, Int((blurRadius * 2.828).rounded()) | 1))
+        let flags = vImage_Flags(kvImageEdgeExtend)
+
+        let convolveOK: Bool = bufA.bytes.withUnsafeMutableBytes { rawA in
+            bufB.withUnsafeMutableBytes { rawB in
+                guard let ptrA = rawA.baseAddress, let ptrB = rawB.baseAddress else {
+                    return false
+                }
+                var imgA = vImage_Buffer(
+                    data: ptrA,
+                    height: vImagePixelCount(expH),
+                    width: vImagePixelCount(expW),
+                    rowBytes: rowBytes
+                )
+                var imgB = vImage_Buffer(
+                    data: ptrB,
+                    height: vImagePixelCount(expH),
+                    width: vImagePixelCount(expW),
+                    rowBytes: rowBytes
+                )
+
+                let tempSize = vImageTentConvolve_ARGB8888(
+                    &imgA,
+                    &imgB,
+                    nil,
+                    0,
+                    0,
+                    kernelSize,
+                    kernelSize,
+                    nil,
+                    flags | vImage_Flags(kvImageGetTempBufferSize)
+                )
+                guard tempSize >= 0 else { return false }
+
+                func runThreePasses(tempPtr: UnsafeMutableRawPointer?) -> Bool {
+                    guard vImageTentConvolve_ARGB8888(
+                        &imgA, &imgB, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                    ) == kvImageNoError else { return false }
+                    guard vImageTentConvolve_ARGB8888(
+                        &imgB, &imgA, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                    ) == kvImageNoError else { return false }
+                    guard vImageTentConvolve_ARGB8888(
+                        &imgA, &imgB, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                    ) == kvImageNoError else { return false }
+                    return true
+                }
+
+                if tempSize > 0 {
+                    var temp = [UInt8](repeating: 0, count: tempSize)
+                    return temp.withUnsafeMutableBytes { rawTemp in
+                        runThreePasses(tempPtr: rawTemp.baseAddress)
+                    }
+                } else {
+                    return runThreePasses(tempPtr: nil)
+                }
+            }
+        }
+
+        guard convolveOK else { return nil }
+
+        let offsetX = clampedX - expMinX
+        let offsetY = clampedY - expMinY
+        guard offsetX >= 0, offsetY >= 0, offsetX + targetW <= expW, offsetY + targetH <= expH else {
+            return nil
+        }
+
+        if offsetX == 0, offsetY == 0, targetW == expW, targetH == expH {
+            return makeRGBA8888CGImage(from: bufB, width: targetW, height: targetH)
+        }
+
+        let targetRowBytes = targetW * 4
+        var outBytes = [UInt8](repeating: 0, count: targetRowBytes * targetH)
+        let srcByteOffsetX = offsetX * 4
+        outBytes.withUnsafeMutableBytes { dstRaw in
+            bufB.withUnsafeBytes { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                for y in 0..<targetH {
+                    let srcPtr = srcBase.advanced(by: (offsetY + y) * rowBytes + srcByteOffsetX)
+                    let dstPtr = dstBase.advanced(by: y * targetRowBytes)
+                    dstPtr.copyMemory(from: srcPtr, byteCount: targetRowBytes)
+                }
+            }
+        }
+        return makeRGBA8888CGImage(from: outBytes, width: targetW, height: targetH)
     }
 
     // MARK: - Pass 2: Highlighters

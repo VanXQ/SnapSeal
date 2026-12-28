@@ -12,18 +12,27 @@ public enum BackgroundColorSampler {
         around pixelRect: CGRect,
         ringThickness: Int = 3
     ) -> RGBAColor {
+        sampleMedianBorderColor(in: backingStore, around: pixelRect, ringThickness: ringThickness)
+            ?? fallbackColor
+    }
+
+    internal static func sampleMedianBorderColor(
+        in backingStore: ImageBackingStore,
+        around pixelRect: CGRect,
+        ringThickness: Int = 3
+    ) -> RGBAColor? {
         let imgW = backingStore.cgImage.width
         let imgH = backingStore.cgImage.height
         guard imgW > 0, imgH > 0,
               !pixelRect.isNull, !pixelRect.isInfinite,
               pixelRect.origin.x.isFinite, pixelRect.origin.y.isFinite,
               pixelRect.size.width.isFinite, pixelRect.size.height.isFinite else {
-            return fallbackColor
+            return nil
         }
 
         let r = pixelRect.standardized
         guard r.width > 0, r.height > 0 else {
-            return fallbackColor
+            return nil
         }
 
         let ring = min(4, max(2, ringThickness))
@@ -36,7 +45,7 @@ public enum BackgroundColorSampler {
         let rectMaxX = Int(min(max(0, ceil(r.maxX)), maxWFloat))
         let rectMaxY = Int(min(max(0, ceil(r.maxY)), maxHFloat))
         guard rectMaxX > rectMinX, rectMaxY > rectMinY else {
-            return fallbackColor
+            return nil
         }
 
         let cropMinX = max(0, rectMinX - ring)
@@ -46,12 +55,12 @@ public enum BackgroundColorSampler {
         let cropW = cropMaxX - cropMinX
         let cropH = cropMaxY - cropMinY
         guard cropW > 0, cropH > 0 else {
-            return fallbackColor
+            return nil
         }
 
         let cropRect = CGRect(x: cropMinX, y: cropMinY, width: cropW, height: cropH)
         guard let croppedImage = backingStore.cgImage.cropping(to: cropRect) else {
-            return fallbackColor
+            return nil
         }
 
         var bytes = [UInt8](repeating: 0, count: cropW * cropH * 4)
@@ -69,7 +78,7 @@ public enum BackgroundColorSampler {
                       space: colorSpace,
                       bitmapInfo: bitmapInfo
                   ) else {
-                return fallbackColor
+                return nil
             }
 
             context.interpolationQuality = .none
@@ -119,7 +128,7 @@ public enum BackgroundColorSampler {
             }
 
             guard sampleCount > 0 else {
-                return fallbackColor
+                return nil
             }
 
             let medR = histogramMedian(histR, count: sampleCount)

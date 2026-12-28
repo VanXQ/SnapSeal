@@ -1,6 +1,8 @@
 import AppKit
 import CanvasModel
+import Darwin
 import Foundation
+import ImageIO
 
 /// Thread-safe state box coordinating background PNG pre-encoding with synchronous
 /// AppKit pasteboard data-provider callbacks (`NSPasteboardItemDataProvider`).
@@ -14,10 +16,12 @@ internal final class DeferredImageEncodingBox: @unchecked Sendable {
 
     private let condition = NSCondition()
     private var backing: ImageBackingStore?
+    private var scaleFactor: CGFloat
     private var state: EncodingState = .pending
 
     init(backing: ImageBackingStore) {
         self.backing = backing
+        self.scaleFactor = backing.scaleFactor
     }
 
     /// Runs on a `.userInitiated` background task immediately after registering the promise.
@@ -41,6 +45,8 @@ internal final class DeferredImageEncodingBox: @unchecked Sendable {
             if case .inProgress = state {
                 state = .finished(encoded)
             }
+            // Immediately drop uncompressed 32-bit RGBA backing once PNG is encoded.
+            backing = nil
             condition.broadcast()
         }
     }
@@ -89,24 +95,55 @@ internal final class DeferredImageEncodingBox: @unchecked Sendable {
             if case .inProgress = state {
                 state = .finished(encoded)
             }
+            // Immediately drop uncompressed 32-bit RGBA backing once PNG is encoded.
+            backing = nil
             condition.broadcast()
         }
         return encoded
     }
 
     /// Encodes fast uncompressed TIFF (~2-6 ms) on demand when a pasting app requests `.tiff`.
+    /// Uses the uncompressed backing fast path if still live, or decodes the cached PNG on demand after release.
     func encodeTIFFDataSynchronously() -> Data? {
-        let backingToEncode: ImageBackingStore? = withConditionLock {
+        enum TIFFSource {
+            case backing(ImageBackingStore)
+            case pngData(Data, CGFloat)
+            case none
+        }
+
+        let source: TIFFSource = withConditionLock {
             if case .cancelled = state {
+                return .none
+            }
+            if let currentBacking = backing {
+                return .backing(currentBacking)
+            }
+            if case .inProgress = state {
+                while case .inProgress = state {
+                    condition.wait()
+                }
+            }
+            if case .finished(let pngData) = state, let pngData {
+                return .pngData(pngData, scaleFactor)
+            }
+            return .none
+        }
+
+        switch source {
+        case .backing(let backingToEncode):
+            return PinBoardController.encodeUncompressedTIFF(
+                backingToEncode.cgImage,
+                scaleFactor: backingToEncode.scaleFactor
+            )
+        case .pngData(let pngData, let scale):
+            guard let imageSource = CGImageSourceCreateWithData(pngData as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
                 return nil
             }
-            return backing
+            return PinBoardController.encodeUncompressedTIFF(cgImage, scaleFactor: scale)
+        case .none:
+            return nil
         }
-        guard let backingToEncode else { return nil }
-        return PinBoardController.encodeUncompressedTIFF(
-            backingToEncode.cgImage,
-            scaleFactor: backingToEncode.scaleFactor
-        )
     }
 
     /// Immediately cancels encoding, releases the backing image & cached PNG data, and wakes waiters.
@@ -168,20 +205,31 @@ private final class PasteboardImagePromiseProvider: NSObject, NSPasteboardItemDa
 }
 
 /// Manages deferred `NSPasteboardItemDataProvider` image promises per pasteboard name,
-/// pre-encoding Retina PNG on a background task while keeping copy latency `< 1 ms` on main thread.
+/// pre-encoding Retina PNG on a background task while keeping copy latency `< 1 ms` on main thread,
+/// then auto-committing concrete PNG bytes so zero idle RAM is retained in-process.
 @MainActor
 public final class PasteboardImagePromiseController {
     private struct ActiveEntry {
         let token: UUID
         let changeCount: Int
+        let pasteboard: NSPasteboard
         let provider: PasteboardImagePromiseProvider
         let box: DeferredImageEncodingBox
         let preEncodeTask: Task<Void, Never>
     }
 
+    public let autoCommitDelaySeconds: TimeInterval
+    public var onPendingStateChanged: (@MainActor () -> Void)?
+
     private var entriesByPasteboardName: [NSPasteboard.Name: ActiveEntry] = [:]
 
-    public init() {}
+    public var hasActivePreEncodeOrPending: Bool {
+        !entriesByPasteboardName.isEmpty
+    }
+
+    public init(autoCommitDelaySeconds: TimeInterval = 0.5) {
+        self.autoCommitDelaySeconds = autoCommitDelaySeconds
+    }
 
     public func copyImageDeferred(
         _ backing: ImageBackingStore,
@@ -214,17 +262,31 @@ public final class PasteboardImagePromiseController {
         }
 
         let changeCount = pasteboard.changeCount
-        let preEncodeTask = Task.detached(priority: .userInitiated) {
+        let delaySeconds = autoCommitDelaySeconds
+        let preEncodeTask = Task.detached(priority: .userInitiated) { [weak self] in
             box.runBackgroundPreEncode()
+            guard !Task.isCancelled else { return }
+            if delaySeconds.isFinite && delaySeconds >= 0 {
+                if delaySeconds > 0 {
+                    let nanos = UInt64(min(delaySeconds, 86_400) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: nanos)
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self?.autoCommitIfMatching(forName: pasteboardName, token: token)
+                }
+            }
         }
 
         entriesByPasteboardName[pasteboardName] = ActiveEntry(
             token: token,
             changeCount: changeCount,
+            pasteboard: pasteboard,
             provider: provider,
             box: box,
             preEncodeTask: preEncodeTask
         )
+        onPendingStateChanged?()
     }
 
     public func flushPendingIfNeeded(pasteboard: NSPasteboard = .general) {
@@ -248,6 +310,28 @@ public final class PasteboardImagePromiseController {
             pasteboard.clearContents()
             pasteboard.setData(pngData, forType: .png)
         }
+        malloc_zone_pressure_relief(nil, 0)
+        onPendingStateChanged?()
+    }
+
+    public func flushAllPending() {
+        let activePasteboards = entriesByPasteboardName.values.map(\.pasteboard)
+        for pasteboard in activePasteboards {
+            flushPendingIfNeeded(pasteboard: pasteboard)
+        }
+    }
+
+    public func waitForInFlightPreEncodes() async {
+        while !entriesByPasteboardName.isEmpty {
+            let tasks = entriesByPasteboardName.values.map(\.preEncodeTask)
+            for task in tasks {
+                await task.value
+            }
+            if !entriesByPasteboardName.isEmpty {
+                flushAllPending()
+                break
+            }
+        }
     }
 
     public func cancelPending(for pasteboard: NSPasteboard = .general) {
@@ -258,12 +342,38 @@ public final class PasteboardImagePromiseController {
         entriesByPasteboardName[pasteboard.name] != nil
     }
 
+    private func autoCommitIfMatching(forName name: NSPasteboard.Name, token: UUID) {
+        guard let entry = entriesByPasteboardName[name], entry.token == token else {
+            return
+        }
+        entriesByPasteboardName.removeValue(forKey: name)
+
+        let pasteboard = entry.pasteboard
+        guard pasteboard.changeCount == entry.changeCount else {
+            entry.box.invalidate()
+            malloc_zone_pressure_relief(nil, 0)
+            onPendingStateChanged?()
+            return
+        }
+
+        let pngData = entry.box.resolvePNGDataSynchronously()
+        entry.box.invalidate()
+
+        if let pngData {
+            pasteboard.clearContents()
+            pasteboard.setData(pngData, forType: .png)
+        }
+        malloc_zone_pressure_relief(nil, 0)
+        onPendingStateChanged?()
+    }
+
     private func cancelPending(forName name: NSPasteboard.Name) {
         guard let existing = entriesByPasteboardName.removeValue(forKey: name) else {
             return
         }
         existing.preEncodeTask.cancel()
         existing.box.invalidate()
+        onPendingStateChanged?()
     }
 
     private func handleProviderFinished(forName name: NSPasteboard.Name, token: UUID) {
@@ -273,5 +383,6 @@ public final class PasteboardImagePromiseController {
         entriesByPasteboardName.removeValue(forKey: name)
         existing.preEncodeTask.cancel()
         existing.box.invalidate()
+        onPendingStateChanged?()
     }
 }

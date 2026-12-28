@@ -1,25 +1,9 @@
 import Foundation
 import ServiceManagement
-
-enum LaunchAtLoginState: Equatable, Sendable {
-    case enabled
-    case requiresApproval
-    case disabled
-
-    var statusLabel: String {
-        switch self {
-        case .enabled:
-            return "enabled"
-        case .requiresApproval:
-            return "requiresApproval"
-        case .disabled:
-            return "disabled"
-        }
-    }
-}
+import SessionIPC
 
 enum LaunchAtLoginManager {
-    static func currentState() -> LaunchAtLoginState {
+    static func currentState() -> HostLaunchAtLoginStatus {
         switch SMAppService.mainApp.status {
         case .enabled:
             return .enabled
@@ -33,7 +17,7 @@ enum LaunchAtLoginManager {
     }
 
     @discardableResult
-    static func setEnabled(_ enabled: Bool) throws -> LaunchAtLoginState {
+    static func setEnabled(_ enabled: Bool) throws -> HostLaunchAtLoginStatus {
         if enabled {
             if currentState() == .enabled {
                 return .enabled
@@ -50,7 +34,7 @@ enum LaunchAtLoginManager {
     }
 
     @discardableResult
-    static func toggle() throws -> LaunchAtLoginState {
+    static func toggle() throws -> HostLaunchAtLoginStatus {
         switch currentState() {
         case .enabled:
             return try setEnabled(false)

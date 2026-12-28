@@ -415,3 +415,200 @@ private func makeTestImage(
     #expect(decoded.width == 220)
     #expect(decoded.height == 110)
 }
+
+@MainActor
+@Test func deferredBoxReleasesBackingImmediatelyAfterPreEncodeAndStillServesTIFF() throws {
+    weak var weakBacking: ImageBackingStore?
+    let box: DeferredImageEncodingBox = {
+        let backing = makeTestImage(width: 320, height: 180, scale: 2.0)
+        weakBacking = backing
+        return DeferredImageEncodingBox(backing: backing)
+    }()
+
+    #expect(box.hasRetainedBacking == true)
+    #expect(weakBacking != nil)
+
+    box.runBackgroundPreEncode()
+
+    #expect(box.hasRetainedBacking == false)
+    #expect(weakBacking == nil)
+
+    // TIFF must still be served by decoding the cached PNG on demand with exact Retina DPI.
+    let tiffData = try #require(box.encodeTIFFDataSynchronously())
+    #expect(!tiffData.isEmpty)
+
+    let source = try #require(CGImageSourceCreateWithData(tiffData as CFData, nil))
+    let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    #expect(decoded.width == 320)
+    #expect(decoded.height == 180)
+
+    let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    let dpiWidth = try #require((properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue)
+    let dpiHeight = try #require((properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue)
+    #expect(abs(dpiWidth - 144.0) < 0.2)
+    #expect(abs(dpiHeight - 144.0) < 0.2)
+
+    let tiffDict = try #require(properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
+    let compression = try #require((tiffDict[kCGImagePropertyTIFFCompression] as? NSNumber)?.intValue)
+    #expect(compression == 1)
+
+    box.invalidate()
+}
+
+@MainActor
+@Test func autoCommitMaterializesConcretePNGAndClearsPendingEntry() async throws {
+    let controller = PasteboardImagePromiseController(autoCommitDelaySeconds: 0.05)
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer {
+        controller.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+    }
+
+    weak var weakBacking: ImageBackingStore?
+    do {
+        let backing = makeTestImage(width: 300, height: 160, scale: 2.0)
+        weakBacking = backing
+        controller.copyImageDeferred(backing, pasteboard: pasteboard)
+    }
+
+    #expect(controller.hasPendingEntry(for: pasteboard) == true)
+    #expect(controller.hasActivePreEncodeOrPending == true)
+
+    let deadline = ContinuousClock.now + .seconds(2)
+    while controller.hasPendingEntry(for: pasteboard) && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    #expect(controller.hasPendingEntry(for: pasteboard) == false)
+    #expect(controller.hasActivePreEncodeOrPending == false)
+    #expect(weakBacking == nil)
+
+    let extracted = try #require(PinBoardController.extractImageBacking(from: pasteboard))
+    #expect(extracted.cgImage.width == 300)
+    #expect(extracted.cgImage.height == 160)
+    #expect(extracted.scaleFactor == 2.0)
+}
+
+@MainActor
+@Test func autoCommitDropsEntryWithoutOverwritingExternallyReplacedClipboard() async throws {
+    let controller = PasteboardImagePromiseController(autoCommitDelaySeconds: 0.05)
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer {
+        controller.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+    }
+
+    let backing = makeTestImage(width: 160, height: 90, scale: 2.0)
+    controller.copyImageDeferred(backing, pasteboard: pasteboard)
+    #expect(controller.hasPendingEntry(for: pasteboard) == true)
+
+    pasteboard.clearContents()
+    pasteboard.setString("external-override", forType: .string)
+
+    let deadline = ContinuousClock.now + .seconds(2)
+    while controller.hasPendingEntry(for: pasteboard) && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    #expect(controller.hasPendingEntry(for: pasteboard) == false)
+    #expect(pasteboard.string(forType: .string) == "external-override")
+}
+
+@MainActor
+@Test func pinBoardControllerReadsArchiveStoreCountAndDrainsInFlightArchivesHeadlessly() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealControllerArchiveTests-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let archiveStore = ClosedPinArchiveStore(directoryURL: tempDir)
+    let controller = PinBoardController(closedPinArchiveStore: archiveStore)
+
+    #expect(controller.closedHistoryCount == 0)
+    #expect(controller.canReopenClosedPin == false)
+    #expect(controller.hasInFlightBackgroundWork == false)
+
+    let pin = PinItem(
+        backingStore: makeTestImage(width: 160, height: 90, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 10, y: 20, width: 80, height: 45)
+    )
+    archiveStore.pushAsync(item: pin)
+    await controller.waitForInFlightArchives()
+
+    #expect(controller.closedHistoryCount == 1)
+    #expect(controller.canReopenClosedPin == true)
+    #expect(controller.hasInFlightBackgroundWork == false)
+}
+
+@MainActor
+@Test func defaultPinBoardControllerClosesAndReopensLosslesslyInMemoryWithZeroTempFiles() throws {
+    let tempRoot = FileManager.default.temporaryDirectory
+    func closedPinTempEntries() -> Set<String> {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: tempRoot.path)) ?? []
+        return Set(names.filter { $0.hasPrefix("com.vanxq.SnapSeal-closed-pins-") })
+    }
+
+    let beforeTempEntries = closedPinTempEntries()
+
+    // Default initializer MUST use bounded in-memory history with zero disk archiving.
+    let controller = PinBoardController()
+    let backing = makeTestImage(width: 320, height: 180, scale: 2.0)
+    let annotation = AnnotationItem(
+        payload: .redaction(
+            rect: CGRect(x: 20, y: 30, width: 100, height: 32),
+            style: .smartFill,
+            source: .manual,
+            severity: .user
+        ),
+        style: .defaultAnnotation
+    )
+    var doc = CanvasDocument(baseImageSize: backing.pixelSize, baseScaleFactor: backing.scaleFactor)
+    doc.items = [annotation]
+
+    let pinID = controller.pin(
+        backingStore: backing,
+        document: doc,
+        atGlobalFrame: CGRect(x: 40, y: 60, width: 160, height: 90)
+    )
+    #expect(controller.activePinCount == 1)
+    #expect(controller.closedHistoryCount == 0)
+
+    let closed = try #require(controller.closePin(id: pinID))
+    #expect(closed.id == pinID)
+    #expect(controller.activePinCount == 0)
+    #expect(controller.closedHistoryCount == 1)
+    #expect(controller.canReopenClosedPin == true)
+    #expect(controller.closedHistoryBytes > 0)
+
+    // Verify ZERO closed-pin temp directories or files were created on disk.
+    let afterCloseTempEntries = closedPinTempEntries()
+    #expect(afterCloseTempEntries.subtracting(beforeTempEntries).isEmpty)
+
+    // Reopen restores full dimensions, scale, and unflattened vector annotations purely from memory.
+    #expect(controller.reopenLastClosed() == true)
+    #expect(controller.activePinCount == 1)
+    #expect(controller.closedHistoryCount == 0)
+    #expect(controller.canReopenClosedPin == false)
+
+    let reopened = try #require(controller.pin(for: pinID))
+    #expect(reopened.backingStore.cgImage.width == 320)
+    #expect(reopened.backingStore.cgImage.height == 180)
+    #expect(reopened.backingStore.scaleFactor == 2.0)
+    #expect(reopened.document.items == [annotation])
+
+    // Closing more than maxClosedHistory (3) enforces in-memory cap with zero disk writes.
+    let bounded = PinBoardController(maxClosedHistory: 3)
+    var createdIDs: [UUID] = []
+    for i in 0..<5 {
+        let id = bounded.pin(
+            backingStore: makeTestImage(width: 80, height: 60, scale: 2.0),
+            atGlobalFrame: CGRect(x: CGFloat(i * 10), y: 20, width: 40, height: 30)
+        )
+        createdIDs.append(id)
+        bounded.closePin(id: id)
+    }
+    #expect(bounded.closedHistoryCount == 3)
+    #expect(closedPinTempEntries().subtracting(beforeTempEntries).isEmpty)
+    #expect(bounded.reopenLastClosed() == true)
+    #expect(bounded.pin(for: createdIDs[4]) != nil)
+    #expect(bounded.closedHistoryCount == 2)
+}

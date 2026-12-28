@@ -556,6 +556,52 @@ import Testing
 
 @Test func displayCaptureServiceInvalidateDisplayCacheSmokeTest() {
     DisplayCaptureService.invalidateDisplayCache()
+    #expect(DisplayCaptureService.isDisplayCachePopulated == false)
     NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
     DisplayCaptureService.invalidateDisplayCache()
+    #expect(DisplayCaptureService.isDisplayCachePopulated == false)
+}
+
+@Test func displayCacheExpiresAfterShortIdleTTLAndRefreshesOnHit() async throws {
+    DisplayCaptureService.setDisplayCacheTTLForTesting(0.05)
+    defer {
+        DisplayCaptureService.setDisplayCacheTTLForTesting(60.0)
+        DisplayCaptureService.invalidateDisplayCache()
+    }
+
+    // Use observeScreenParameters: false for TTL timing isolation from parallel tests posting global notifications.
+    let cache = TimedDisplayCache<String>(idleTTLSeconds: 0.12, observeScreenParameters: false)
+    #expect(cache.isPopulated == false)
+
+    cache.store([1: "primary"])
+    #expect(cache.isPopulated == true)
+    #expect(cache.hasRetainedEntriesForTesting == true)
+
+    // Access before TTL expires -> hit succeeds and extends idle deadline.
+    try await Task.sleep(for: .milliseconds(50))
+    let hit = cache.cachedValues(matching: [1])
+    #expect(hit == [1: "primary"])
+    #expect(cache.isPopulated == true)
+
+    // Still alive ~100ms after initial store (~50ms after refresh).
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(cache.isPopulated == true)
+
+    // After exceeding idle TTL with no access, background reap clears stored entries.
+    let deadline = ContinuousClock.now + .seconds(2)
+    while cache.hasRetainedEntriesForTesting && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    #expect(cache.hasRetainedEntriesForTesting == false)
+    #expect(cache.isPopulated == false)
+    #expect(cache.cachedValues(matching: [1]) == nil)
+
+    // Separate synchronous check: display parameter change notification invalidates immediately.
+    let observingCache = TimedDisplayCache<String>(idleTTLSeconds: 60.0, observeScreenParameters: true)
+    observingCache.store([1: "primary"])
+    #expect(observingCache.isPopulated == true)
+    NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    #expect(observingCache.hasRetainedEntriesForTesting == false)
+    #expect(observingCache.isPopulated == false)
 }

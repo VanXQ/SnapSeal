@@ -1,5 +1,8 @@
+import AppKit
 import CanvasModel
+import CaptureCore
 import CoreGraphics
+import Foundation
 import Testing
 @testable import CanvasRender
 
@@ -49,7 +52,7 @@ private func samplePixel(
         (0x12, 0x34, 0x56, 0xFF)
     }
     let document = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: base.scaleFactor)
-    let rendered = CanvasCompositor.render(document: document, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: document, backingStore: base)
 
     #expect(rendered === base)
     #expect(rendered.cgImage.width == 64)
@@ -82,7 +85,7 @@ private func samplePixel(
         )
     ]
     let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: items)
-    let rendered = CanvasCompositor.render(document: doc, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
 
     // Hollow red rectangle: border red, center white
     let hollowRectBorder = try samplePixel(rendered, x: 30, y: 10)
@@ -121,7 +124,7 @@ private func samplePixel(
         style: AnnotationStyle(strokeColor: .accentRed, lineWidth: 5, filled: false)
     )
     let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: [arrow])
-    let rendered = CanvasCompositor.render(document: doc, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
 
     // Apex of quadratic Bezier curve must be painted red
     let apex = try samplePixel(rendered, x: 80, y: 50)
@@ -141,7 +144,7 @@ private func samplePixel(
         style: AnnotationStyle(strokeColor: .accentBlue, lineWidth: 2, filled: false)
     )
     let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: [badge])
-    let rendered = CanvasCompositor.render(document: doc, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
 
     var foundBlueFill = false
     var foundWhiteDigit = false
@@ -180,7 +183,7 @@ private func samplePixel(
         style: .defaultHighlighter
     )
     let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: [highlighter])
-    let rendered = CanvasCompositor.render(document: doc, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
 
     // White paper inside stroke becomes tinted yellow (blue channel drops noticeably)
     let tintedWhite = try samplePixel(rendered, x: 50, y: 22)
@@ -212,7 +215,7 @@ private func samplePixel(
         )
     ]
     let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: items)
-    let rendered = CanvasCompositor.render(document: doc, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
 
     // Inside spotlight 1 -> full original brightness
     let insideA = try samplePixel(rendered, x: 35, y: 50)
@@ -243,7 +246,7 @@ private func samplePixel(
             )
         ]
     )
-    let overlappingRendered = CanvasCompositor.render(document: overlappingDoc, backingStore: base)
+    let overlappingRendered = try CanvasCompositor.render(document: overlappingDoc, backingStore: base)
     let overlapCenter = try samplePixel(overlappingRendered, x: 75, y: 50)
     #expect(overlapCenter == SampledPixelColor(red: 0xFF, green: 0xFF, blue: 0xFF))
 }
@@ -261,7 +264,7 @@ private func samplePixel(
         style: .defaultAnnotation
     )
     let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: [redaction])
-    let rendered = CanvasCompositor.render(document: doc, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
 
     let center = try samplePixel(rendered, x: 50, y: 40)
     #expect(abs(Int(center.red) - 30) <= 3)
@@ -290,7 +293,7 @@ private func samplePixel(
             )
         ]
     )
-    let pixelated = CanvasCompositor.render(document: pixelateDoc, backingStore: base)
+    let pixelated = try CanvasCompositor.render(document: pixelateDoc, backingStore: base)
 
     // Count high-contrast adjacent transitions inside target row y=40 (original had 49 transitions across x=25..<75)
     var pixelateTransitions = 0
@@ -318,7 +321,7 @@ private func samplePixel(
             )
         ]
     )
-    let blurred = CanvasCompositor.render(document: blurDoc, backingStore: base)
+    let blurred = try CanvasCompositor.render(document: blurDoc, backingStore: base)
 
     // Interior stripes blur to mid-gray (neither pure 0 nor pure 255)
     let blurCenter = try samplePixel(blurred, x: 50, y: 40)
@@ -361,7 +364,7 @@ private func samplePixel(
             )
         ]
     )
-    let magnified = CanvasCompositor.render(document: magnifyDoc, backingStore: base)
+    let magnified = try CanvasCompositor.render(document: magnifyDoc, backingStore: base)
     let loupeCenter = try samplePixel(magnified, x: 140, y: 60)
     #expect(loupeCenter.green > 170 && loupeCenter.red < 60)
     // 8px from center is within 2x magnified 10px half-width, proving 2x scaling
@@ -393,7 +396,7 @@ private func samplePixel(
             )
         ]
     )
-    let redactedLoupe = CanvasCompositor.render(document: redactedLoupeDoc, backingStore: base)
+    let redactedLoupe = try CanvasCompositor.render(document: redactedLoupeDoc, backingStore: base)
     let secretInLoupe = try samplePixel(redactedLoupe, x: 140, y: 30)
     #expect(abs(Int(secretInLoupe.red) - 30) <= 5)
     #expect(abs(Int(secretInLoupe.green) - 30) <= 5)
@@ -414,7 +417,7 @@ private func samplePixel(
         style: AnnotationStyle(strokeColor: .accentBlue, lineWidth: 2, filled: false)
     )
     let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: [textItem])
-    let rendered = CanvasCompositor.render(document: doc, backingStore: base)
+    let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
 
     var foundBlueCapsule = false
     var foundLightGlyph = false
@@ -447,6 +450,396 @@ private func samplePixel(
             )
         ]
     )
-    let emptyRendered = CanvasCompositor.render(document: emptyTextDoc, backingStore: base)
+    let emptyRendered = try CanvasCompositor.render(document: emptyTextDoc, backingStore: base)
     #expect(try samplePixel(emptyRendered, x: 25, y: 25) == SampledPixelColor(red: 0xFF, green: 0xFF, blue: 0xFF))
+}
+
+@Test func redactionBlurAtImageCornerDoesNotDarkenToBlack() throws {
+    // 1. Uniform bright warm surface: corner blur with kvImageEdgeExtend must preserve color without dark vignette.
+    let brightBase = makeCanvasStore(width: 100, height: 80) { _, _ in
+        (0xF0, 0xDC, 0xC8, 0xFF)
+    }
+    let cornerItems: [AnnotationItem] = [
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 0, y: 0, width: 32, height: 24),
+                style: .blur,
+                source: .manual,
+                severity: nil
+            ),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 68, y: 56, width: 32, height: 24),
+                style: .blur,
+                source: .manual,
+                severity: nil
+            ),
+            style: .defaultAnnotation
+        )
+    ]
+    let cornerDoc = CanvasDocument(baseImageSize: brightBase.pixelSize, baseScaleFactor: 1.0, items: cornerItems)
+    let blurredCorners = try CanvasCompositor.render(document: cornerDoc, backingStore: brightBase)
+
+    for (x, y) in [(0, 0), (1, 1), (15, 12), (99, 79), (80, 68)] {
+        let p = try samplePixel(blurredCorners, x: x, y: y)
+        #expect(abs(Int(p.red) - 0xF0) <= 2)
+        #expect(abs(Int(p.green) - 0xDC) <= 2)
+        #expect(abs(Int(p.blue) - 0xC8) <= 2)
+    }
+
+    // 2. High-contrast light/mid stripes at (0, 0): corner pixel stays well above black.
+    let stripeBase = makeCanvasStore(width: 80, height: 60) { x, _ in
+        x % 2 == 0 ? (0x80, 0x80, 0x80, 0xFF) : (0xFF, 0xFF, 0xFF, 0xFF)
+    }
+    let stripeCornerDoc = CanvasDocument(
+        baseImageSize: stripeBase.pixelSize,
+        baseScaleFactor: 1.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: CGRect(x: 0, y: 0, width: 28, height: 20),
+                    style: .blur,
+                    source: .manual,
+                    severity: nil
+                ),
+                style: .defaultAnnotation
+            )
+        ]
+    )
+    let blurredStripeCorner = try CanvasCompositor.render(document: stripeCornerDoc, backingStore: stripeBase)
+    let topLeft = try samplePixel(blurredStripeCorner, x: 0, y: 0)
+    #expect(topLeft.red >= 120 && topLeft.green >= 120 && topLeft.blue >= 120)
+}
+
+@Test func redactionTinyRectsPixelateAndBlurSafely() throws {
+    let base = makeCanvasStore(width: 40, height: 30) { x, y in
+        if x < 20 {
+            return (0x40, 0x80, 0xC0, 0xFF)
+        }
+        return y % 2 == 0 ? (0x20, 0xA0, 0x60, 0xFF) : (0xE0, 0xE0, 0xE0, 0xFF)
+    }
+
+    let tinyRects = [
+        CGRect(x: 0, y: 0, width: 1, height: 1),
+        CGRect(x: 10, y: 10, width: 1, height: 1),
+        CGRect(x: 0, y: 0, width: 3, height: 2),
+        CGRect(x: 20, y: 10, width: 3, height: 2)
+    ]
+
+    for style in [RedactionStyle.pixelate, RedactionStyle.blur] {
+        for rect in tinyRects {
+            let doc = CanvasDocument(
+                baseImageSize: base.pixelSize,
+                baseScaleFactor: 1.0,
+                items: [
+                    AnnotationItem(
+                        payload: .redaction(rect: rect, style: style, source: .manual, severity: nil),
+                        style: .defaultAnnotation
+                    )
+                ]
+            )
+            let rendered = try CanvasCompositor.render(document: doc, backingStore: base)
+            #expect(rendered.cgImage.width == 40)
+            #expect(rendered.cgImage.height == 30)
+            // Far corner outside tiny rect remains untouched
+            let untouched = try samplePixel(rendered, x: 39, y: 29)
+            #expect(untouched == SampledPixelColor(red: 0xE0, green: 0xE0, blue: 0xE0))
+        }
+    }
+
+    // 1x1 backing store edge case (kernel larger than entire image)
+    let oneByOne = makeCanvasStore(width: 1, height: 1) { _, _ in
+        (0x33, 0x66, 0x99, 0xFF)
+    }
+    for style in [RedactionStyle.pixelate, RedactionStyle.blur] {
+        let doc = CanvasDocument(
+            baseImageSize: oneByOne.pixelSize,
+            baseScaleFactor: 1.0,
+            items: [
+                AnnotationItem(
+                    payload: .redaction(
+                        rect: CGRect(x: 0, y: 0, width: 1, height: 1),
+                        style: style,
+                        source: .manual,
+                        severity: nil
+                    ),
+                    style: .defaultAnnotation
+                )
+            ]
+        )
+        let rendered = try CanvasCompositor.render(document: doc, backingStore: oneByOne)
+        let p = try samplePixel(rendered, x: 0, y: 0)
+        #expect(abs(Int(p.red) - 0x33) <= 1)
+        #expect(abs(Int(p.green) - 0x66) <= 1)
+        #expect(abs(Int(p.blue) - 0x99) <= 1)
+    }
+}
+
+@Test func redactionPixelateAndBlurCachedParityIsBitExact() throws {
+    let base = makeCanvasStore(width: 120, height: 90) { x, y in
+        let r = UInt8(((x * 7 + y * 3) % 256))
+        let g = UInt8(((x * 5 + y * 11) % 256))
+        let b = UInt8(((x * 13 + y * 2) % 256))
+        return (r, g, b, 0xFF)
+    }
+    let items: [AnnotationItem] = [
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 7, y: 9, width: 41, height: 29),
+                style: .pixelate,
+                source: .manual,
+                severity: nil
+            ),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 61, y: 31, width: 47, height: 37),
+                style: .blur,
+                source: .manual,
+                severity: nil
+            ),
+            style: .defaultAnnotation
+        )
+    ]
+    let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: items)
+    let cache = RedactionRenderCache()
+
+    let uncached = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: nil)
+    let cachedMiss = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
+    let cachedHit = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
+
+    func extractBytes(_ store: ImageBackingStore) -> [UInt8] {
+        let w = store.cgImage.width
+        let h = store.cgImage.height
+        var out = [UInt8](repeating: 0, count: w * h * 4)
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        out.withUnsafeMutableBytes { raw in
+            let ctx = CGContext(
+                data: raw.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: sRGB,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )!
+            ctx.draw(store.cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        return out
+    }
+
+    let expectedBytes = extractBytes(uncached)
+    #expect(extractBytes(cachedMiss) == expectedBytes)
+    #expect(extractBytes(cachedHit) == expectedBytes)
+    #expect(cache.cacheMissCount == 2)
+    #expect(cache.cacheHitCount == 2)
+}
+
+// MARK: - Fail-Closed Redaction Compositing Guarantees (P0 #01)
+
+@Test func redactionCompositingFailsClosedAcrossContextFilterAndOutputFailurePaths() {
+    // Synthetic colored-block image: bright magenta secret block inside dark slate surround.
+    let base = makeCanvasStore(width: 120, height: 80, scaleFactor: 2.0) { x, y in
+        if x >= 24 && x < 96 && y >= 20 && y < 60 {
+            return (0xFF, 0x00, 0xCC, 0xFF)
+        }
+        return (0x18, 0x20, 0x28, 0xFF)
+    }
+    let secretRect = CGRect(x: 24, y: 20, width: 72, height: 40)
+
+    func doc(style: RedactionStyle) -> CanvasDocument {
+        CanvasDocument(
+            baseImageSize: base.pixelSize,
+            baseScaleFactor: base.scaleFactor,
+            items: [
+                AnnotationItem(
+                    payload: .redaction(
+                        rect: secretRect,
+                        style: style,
+                        source: .auto(ruleID: "synthetic-secret"),
+                        severity: .high
+                    ),
+                    style: .defaultAnnotation
+                )
+            ]
+        )
+    }
+
+    // Path 1: Offscreen context creation failure MUST throw .contextCreationFailed (never return base).
+    var contextFailHooks = CanvasCompositor.RenderHooks.live
+    contextFailHooks.makeContext = { _, _ in nil }
+    for style in RedactionStyle.allCases {
+        do {
+            _ = try CanvasCompositor.render(document: doc(style: style), backingStore: base, hooks: contextFailHooks)
+            Issue.record("Expected contextCreationFailed for style \(style)")
+        } catch let error as CanvasCompositorError {
+            #expect(error == .contextCreationFailed)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    // Path 2: Local redaction filter failure (SmartFill / Mosaic / Blur) MUST throw .redactionFilterFailed(style:).
+    var smartFillFailHooks = CanvasCompositor.RenderHooks.live
+    smartFillFailHooks.makeSmartFillColor = { _, _ in nil }
+    do {
+        _ = try CanvasCompositor.render(document: doc(style: .smartFill), backingStore: base, hooks: smartFillFailHooks)
+        Issue.record("Expected redactionFilterFailed(.smartFill)")
+    } catch let error as CanvasCompositorError {
+        #expect(error == .redactionFilterFailed(style: .smartFill))
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+
+    var pixelateFailHooks = CanvasCompositor.RenderHooks.live
+    pixelateFailHooks.makePixelatedImage = { _, _ in nil }
+    do {
+        _ = try CanvasCompositor.render(document: doc(style: .pixelate), backingStore: base, hooks: pixelateFailHooks)
+        Issue.record("Expected redactionFilterFailed(.pixelate)")
+    } catch let error as CanvasCompositorError {
+        #expect(error == .redactionFilterFailed(style: .pixelate))
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+
+    var blurFailHooks = CanvasCompositor.RenderHooks.live
+    blurFailHooks.makeBlurredImage = { _, _ in nil }
+    do {
+        _ = try CanvasCompositor.render(document: doc(style: .blur), backingStore: base, hooks: blurFailHooks)
+        Issue.record("Expected redactionFilterFailed(.blur)")
+    } catch let error as CanvasCompositorError {
+        #expect(error == .redactionFilterFailed(style: .blur))
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+
+    // Path 3: Final CGContext.makeImage() failure MUST throw .outputImageCreationFailed (never return base).
+    var outputFailHooks = CanvasCompositor.RenderHooks.live
+    outputFailHooks.makeOutputImage = { _ in nil }
+    for style in RedactionStyle.allCases {
+        do {
+            _ = try CanvasCompositor.render(document: doc(style: style), backingStore: base, hooks: outputFailHooks)
+            Issue.record("Expected outputImageCreationFailed for style \(style)")
+        } catch let error as CanvasCompositorError {
+            #expect(error == .outputImageCreationFailed)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+}
+
+@MainActor
+private final class RecordingOverlayFailClosedDelegate: CaptureOverlayViewDelegate {
+    var copiedBackings: [ImageBackingStore] = []
+    var savedBackings: [ImageBackingStore] = []
+    var ocrBackings: [ImageBackingStore] = []
+    var failedEvents: [(error: CanvasCompositorError?, action: String)] = []
+
+    func overlayViewDidRequestHoverActivation(_ view: CaptureOverlayView) {}
+    func overlayViewDidRequestPointerActivation(_ view: CaptureOverlayView) {}
+    func overlayView(_ view: CaptureOverlayView, didCompleteCopy backing: ImageBackingStore) {
+        copiedBackings.append(backing)
+    }
+    func overlayView(_ view: CaptureOverlayView, didCompleteSave backing: ImageBackingStore) {
+        savedBackings.append(backing)
+    }
+    func overlayView(
+        _ view: CaptureOverlayView,
+        didCompletePin backing: ImageBackingStore,
+        document: CanvasDocument,
+        globalFrame: CGRect
+    ) {}
+    func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String) {}
+    func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore) {
+        ocrBackings.append(backing)
+    }
+    func overlayView(_ view: CaptureOverlayView, didFailCompositing error: any Error, action: String) {
+        failedEvents.append((error as? CanvasCompositorError, action))
+    }
+    func overlayViewDidCancel(_ view: CaptureOverlayView) {}
+}
+
+@MainActor
+@Test func captureOverlayBlocksCopySaveAndOCROnCompositingFailureWithZeroLeak() throws {
+    let base = makeCanvasStore(width: 240, height: 160, scaleFactor: 2.0) { x, y in
+        if x >= 40 && x < 200 && y >= 40 && y < 120 {
+            return (0xFF, 0x20, 0x20, 0xFF)
+        }
+        return (0x10, 0x10, 0x10, 0xFF)
+    }
+    let geometry = DisplayGeometry(
+        displayID: 1,
+        appKitFrame: CGRect(x: 0, y: 0, width: 120, height: 80),
+        scaleFactor: 2.0,
+        primaryDisplayHeight: 80
+    )
+    let frameData = CapturedDisplayFrame(geometry: geometry, backingStore: base)
+    let snapEngine = WindowSnapEngine(windows: [], excludedWindowIDs: [])
+    let candidate = RedactionCandidate(
+        ruleID: "synthetic-secret",
+        label: "Secret",
+        matchedText: "SYNTHETIC_BLOCK",
+        pixelRect: CGRect(x: 20, y: 20, width: 80, height: 40),
+        severity: .high
+    )
+
+    var contextFail = CanvasCompositor.RenderHooks.live
+    contextFail.makeContext = { _, _ in nil }
+    var filterFail = CanvasCompositor.RenderHooks.live
+    filterFail.makeBlurredImage = { _, _ in nil }
+    var outputFail = CanvasCompositor.RenderHooks.live
+    outputFail.makeOutputImage = { _ in nil }
+
+    let failureCases: [(hooks: CanvasCompositor.RenderHooks, style: RedactionStyle, expected: CanvasCompositorError)] = [
+        (contextFail, .smartFill, .contextCreationFailed),
+        (filterFail, .blur, .redactionFilterFailed(style: .blur)),
+        (outputFail, .pixelate, .outputImageCreationFailed)
+    ]
+
+    for testCase in failureCases {
+        let overlay = CaptureOverlayView(
+            frameData: frameData,
+            snapEngine: snapEngine,
+            accessibilityEnabled: false,
+            autoCopyOnSelection: false
+        )
+        let delegate = RecordingOverlayFailClosedDelegate()
+        overlay.delegate = delegate
+
+        let hooks = testCase.hooks
+        overlay.enterAnnotationEditing(
+            for: CGRect(x: 10, y: 10, width: 100, height: 60),
+            initialCandidates: [candidate],
+            compositor: { doc, backing, cache in
+                try CanvasCompositor.render(
+                    document: doc,
+                    backingStore: backing,
+                    redactionCache: cache,
+                    hooks: hooks
+                )
+            },
+            autoStartRedactionScan: false
+        )
+
+        let canvas = try #require(overlay.annotationCanvasView)
+        canvas.setRedactionStyle(testCase.style)
+        #expect(canvas.applySmartRedaction(forceApply: true) == 1)
+
+        // Attempt Copy, Save, and OCR through the overlay delegate callbacks.
+        overlay.annotationCanvasDidRequestCopy(canvas)
+        overlay.annotationCanvasDidRequestSave(canvas)
+        overlay.annotationCanvasDidRequestOCR(canvas)
+
+        #expect(delegate.copiedBackings.isEmpty)
+        #expect(delegate.savedBackings.isEmpty)
+        #expect(delegate.ocrBackings.isEmpty)
+        #expect(delegate.failedEvents.count == 3)
+        #expect(delegate.failedEvents.map(\.action) == ["copy", "save", "OCR"])
+        #expect(delegate.failedEvents.allSatisfy { $0.error == testCase.expected })
+
+        overlay.teardown()
+    }
 }

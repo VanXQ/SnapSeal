@@ -1,10 +1,14 @@
 import AppKit
 import CaptureCore
+import Darwin
 import Foundation
+import QuartzCore
 
 /// Floating guide window explaining SnapSeal's Screen Recording permission requirement.
 @MainActor
-final class PermissionGuideWindow: NSWindow {
+final class PermissionGuideWindow: NSWindow, NSWindowDelegate {
+    var onDidClose: (() -> Void)?
+
     private let statusLabel = NSTextField(labelWithString: "")
 
     init() {
@@ -18,9 +22,20 @@ final class PermissionGuideWindow: NSWindow {
         title = "Screen Recording Permission"
         isReleasedWhenClosed = false
         level = .floating
+        delegate = self
         setupContent()
         refreshPermissionStatus()
         center()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        delegate = nil
+        contentView = nil
+        CATransaction.flush()
+        malloc_zone_pressure_relief(nil, 0)
+        let callback = onDidClose
+        onDidClose = nil
+        callback?()
     }
 
     override func becomeKey() {

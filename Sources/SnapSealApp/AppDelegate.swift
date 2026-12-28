@@ -1,233 +1,182 @@
 import AppKit
-import CanvasModel
-import CanvasRender
-import CaptureCore
-import CoreGraphics
+import Darwin
 import Foundation
-import PinBoard
-import RedactionCore
+import SessionIPC
 
+/// Pure-background resident Host for SnapSeal:
+/// - Zero Dock icon (`LSUIElement = true`) and zero menu bar icon (`NSStatusItem` removed).
+/// - Registers Carbon global hotkeys (`⌥C` capture, `⌥V` pin) and dispatches all UI/capture/pin
+///   work to the ephemeral `SnapSealSession` helper process.
+/// - Re-opening `SnapSeal.app` via Spotlight, Finder, or `open -a SnapSeal` opens the unified
+///   Settings window inside `SnapSealSession` (auto-reaped after idle).
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, StatusBarControllerDelegate, CaptureSessionCoordinatorDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let autoCopyDefaultsKey = "autoCopyOnSelection"
+    private static let persistClosedPinsToDiskDefaultsKey = "persistClosedPinsToDisk"
 
-    private let captureCoordinator = CaptureSessionCoordinator()
-    private let pinBoardController = PinBoardController()
-    private var statusBarController: StatusBarController?
+    private var closedPinsDirectoryURL: URL?
+    private var sessionHost: SessionHostController?
     private var hotKeyManager: CarbonHotKeyManager?
-    private lazy var permissionGuide = PermissionGuideWindow()
-    private lazy var redactionSettingsWindow = RedactionSettingsWindow()
-    private var captureOCRTask: Task<Void, Never>?
-    private var captureOCRToken: UInt64 = 0
+    private var autoCopyOnSelection: Bool = true
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
-        VisionOCRService.configureWorkerExecutableURL(Bundle.main.executableURL, idleTimeoutSeconds: 45)
-        UserDefaults.standard.register(defaults: [Self.autoCopyDefaultsKey: true])
-        captureCoordinator.autoCopyOnSelection = UserDefaults.standard.bool(forKey: Self.autoCopyDefaultsKey)
-        captureCoordinator.delegate = self
+        UserDefaults.standard.register(defaults: [
+            Self.autoCopyDefaultsKey: true,
+            Self.persistClosedPinsToDiskDefaultsKey: false
+        ])
+        autoCopyOnSelection = UserDefaults.standard.bool(forKey: Self.autoCopyDefaultsKey)
+        let persistClosedPinsToDisk = UserDefaults.standard.bool(
+            forKey: Self.persistClosedPinsToDiskDefaultsKey
+        )
 
-        pinBoardController.onShowHUDMessage = { message, symbol in
-            HUDToastController.shared.show(message: message, symbol: symbol)
+        // Always sweep stale temp directories left by any prior abnormal exit.
+        let currentPID = getpid()
+        ClosedPinDirectoryHelper.cleanupStaleDirectories(
+            preservingHostPID: persistClosedPinsToDisk ? currentPID : nil
+        )
+        let optInClosedPinsDir: URL? = persistClosedPinsToDisk
+            ? ClosedPinDirectoryHelper.directoryURL(hostPID: currentPID)
+            : nil
+        closedPinsDirectoryURL = optInClosedPinsDir
+
+        let host = SessionHostController(
+            executableURLProvider: { Self.resolveSessionExecutableURL() },
+            closedPinsDirectoryURL: optInClosedPinsDir,
+            idleTimeoutSeconds: 45,
+            autoCopyProvider: { [weak self] in
+                self?.autoCopyOnSelection ?? true
+            }
+        )
+        host.onRequestSetAutoCopyOnSelection = { [weak self] enabled in
+            self?.applyAutoCopySetting(enabled)
         }
-
-        let statusBar = StatusBarController()
-        statusBar.delegate = self
-        statusBarController = statusBar
+        host.onRequestToggleLaunchAtLogin = { [weak self] in
+            self?.toggleLaunchAtLogin()
+        }
+        host.onRequestRefreshHostSettings = { [weak self] in
+            self?.pushHostSettingsIfRunning()
+        }
+        host.onRequestQuitHost = {
+            NSApplication.shared.terminate(nil)
+        }
+        sessionHost = host
 
         let hotKeys = CarbonHotKeyManager { [weak self] action in
             self?.handleGlobalHotKey(action)
         }
         hotKeys.registerDefaults()
         hotKeyManager = hotKeys
+
+        if CommandLine.arguments.contains("--settings") {
+            openSettingsWindow()
+        }
     }
 
-    func applicationDidChangeScreenParameters(_ notification: Notification) {
-        DisplayCaptureService.invalidateDisplayCache()
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettingsWindow()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        VisionOCRService.shutdownWorker()
-        PinBoardController.flushPendingPasteboardIfNeeded()
-        captureOCRToken &+= 1
-        captureOCRTask?.cancel()
-        captureOCRTask = nil
-        HUDToastController.shared.dismiss()
-        captureCoordinator.cancelCaptureSession()
-        pinBoardController.invalidateAll()
         hotKeyManager?.unregisterAll()
+        sessionHost?.shutdownSynchronously(timeoutSeconds: 2.0)
+        if let closedPinsDirectoryURL {
+            ClosedPinDirectoryHelper.removeDirectory(closedPinsDirectoryURL)
+        }
+    }
+
+    // MARK: - Helper Binary Resolution & Frontmost App Detection
+
+    private nonisolated static func resolveSessionExecutableURL() -> URL? {
+        let fileManager = FileManager.default
+        let bundledHelper = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/SnapSealSession", isDirectory: false)
+        if fileManager.isExecutableFile(atPath: bundledHelper.path) {
+            return bundledHelper
+        }
+        if let siblingHelper = Bundle.main.executableURL?
+            .deletingLastPathComponent()
+            .appendingPathComponent("SnapSealSession", isDirectory: false),
+           fileManager.isExecutableFile(atPath: siblingHelper.path) {
+            return siblingHelper
+        }
+        if let argv0 = CommandLine.arguments.first, !argv0.isEmpty {
+            let resolvedSibling = URL(fileURLWithPath: argv0)
+                .resolvingSymlinksInPath()
+                .deletingLastPathComponent()
+                .appendingPathComponent("SnapSealSession", isDirectory: false)
+            if fileManager.isExecutableFile(atPath: resolvedSibling.path) {
+                return resolvedSibling
+            }
+        }
+        return nil
+    }
+
+    private func frontmostExternalAppPID() -> Int32? {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else {
+            return nil
+        }
+        let pid = frontmost.processIdentifier
+        guard pid > 0, pid != getpid() else {
+            return nil
+        }
+        if let sessionPID = sessionHost?.currentSessionPID, pid == sessionPID {
+            return nil
+        }
+        return Int32(pid)
+    }
+
+    // MARK: - Actions & Host Settings
+
+    private func currentHostSettings() -> HostSettingsState {
+        HostSettingsState(
+            autoCopyOnSelection: autoCopyOnSelection,
+            launchAtLogin: LaunchAtLoginManager.currentState()
+        )
+    }
+
+    private func openSettingsWindow() {
+        sessionHost?.send(.openSettings(currentHostSettings()))
+    }
+
+    private func pushHostSettingsIfRunning() {
+        sessionHost?.sendIfRunning(.updateHostSettings(currentHostSettings()))
+    }
+
+    private func applyAutoCopySetting(_ enabled: Bool) {
+        autoCopyOnSelection = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoCopyDefaultsKey)
+        sessionHost?.sendIfRunning(.setAutoCopyOnSelection(enabled))
+        pushHostSettingsIfRunning()
+    }
+
+    private func toggleLaunchAtLogin() {
+        do {
+            let previousState = LaunchAtLoginManager.currentState()
+            let nextState = try LaunchAtLoginManager.toggle()
+            if nextState == .requiresApproval && previousState != .requiresApproval {
+                LaunchAtLoginManager.openSystemSettings()
+            }
+        } catch {
+            NSSound.beep()
+        }
+        pushHostSettingsIfRunning()
     }
 
     private func handleGlobalHotKey(_ action: GlobalHotKeyAction) {
         switch action {
         case .capture:
-            captureCoordinator.startCaptureSession()
-        case .pin:
-            if captureCoordinator.isCapturing {
-                _ = captureCoordinator.pinActiveSelectionIfPossible()
-            } else {
-                _ = pinBoardController.pinFromPasteboard()
-            }
-        }
-    }
-
-    // MARK: - StatusBarControllerDelegate
-
-    func statusBarDidRequestCapture() {
-        captureCoordinator.startCaptureSession()
-    }
-
-    func statusBarDidRequestPinClipboard() {
-        _ = pinBoardController.pinFromPasteboard()
-    }
-
-    func statusBarDidRequestToggleAutoCopyOnSelection() {
-        let next = !captureCoordinator.autoCopyOnSelection
-        captureCoordinator.autoCopyOnSelection = next
-        UserDefaults.standard.set(next, forKey: Self.autoCopyDefaultsKey)
-    }
-
-    func statusBarAutoCopyOnSelectionEnabled() -> Bool {
-        captureCoordinator.autoCopyOnSelection
-    }
-
-    func statusBarDidRequestReopenLastClosedPin() {
-        _ = pinBoardController.reopenLastClosed()
-    }
-
-    func statusBarDidRequestRestoreAllClickThrough() {
-        pinBoardController.restoreAllClickThrough()
-    }
-
-    func statusBarHighRiskCopyGuardEnabled() -> Bool {
-        RedactionConfigStore.shared.currentResult().config.enableHighRiskCopyGuard
-    }
-
-    func statusBarDidRequestToggleHighRiskCopyGuard() {
-        let current = RedactionConfigStore.shared.currentResult().config.enableHighRiskCopyGuard
-        do {
-            _ = try RedactionConfigStore.shared.updateSettings(enableHighRiskCopyGuard: !current)
-        } catch {
-            redactionSettingsWindow.showAndFocus()
-            NSSound.beep()
-        }
-    }
-
-    func statusBarDidRequestOpenRedactionSettings() {
-        redactionSettingsWindow.showAndFocus()
-    }
-
-    func statusBarLaunchAtLoginState() -> LaunchAtLoginState {
-        LaunchAtLoginManager.currentState()
-    }
-
-    func statusBarDidRequestToggleLaunchAtLogin() {
-        do {
-            let state = try LaunchAtLoginManager.toggle()
-            switch state {
-            case .enabled:
-                HUDToastController.shared.show(
-                    message: "Launch at Login enabled",
-                    symbol: "checkmark.circle"
+            sessionHost?.send(
+                .hotKeyCapture(
+                    autoCopyOnSelection: autoCopyOnSelection,
+                    previousAppPID: frontmostExternalAppPID()
                 )
-            case .disabled:
-                HUDToastController.shared.show(
-                    message: "Launch at Login disabled",
-                    symbol: "minus.circle"
-                )
-            case .requiresApproval:
-                LaunchAtLoginManager.openSystemSettings()
-                HUDToastController.shared.show(
-                    message: "Approve SnapSeal in Login Items",
-                    symbol: "gear"
-                )
-            }
-        } catch {
-            HUDToastController.shared.show(
-                message: "Unable to update Launch at Login",
-                symbol: "exclamationmark.triangle"
             )
-            NSSound.beep()
+        case .pin:
+            sessionHost?.send(
+                .hotKeyPin(previousAppPID: frontmostExternalAppPID())
+            )
         }
-    }
-
-    func statusBarDidRequestOpenPermissionGuide() {
-        permissionGuide.showAndFocus()
-    }
-
-    func statusBarCanReopenClosedPin() -> Bool {
-        pinBoardController.canReopenClosedPin
-    }
-
-    func statusBarClickThroughCount() -> Int {
-        pinBoardController.clickThroughPinCount
-    }
-
-    // MARK: - CaptureSessionCoordinatorDelegate
-
-    func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didCopyImage backing: ImageBackingStore) {
-        PinBoardController.copyImageToPasteboardDeferred(backing)
-    }
-
-    func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didSaveImage backing: ImageBackingStore) {
-        PinBoardController.saveImageToDesktopPNGAsync(backing) { savedURL in
-            if savedURL == nil {
-                NSSound.beep()
-            }
-        }
-    }
-
-    func captureCoordinator(
-        _ coordinator: CaptureSessionCoordinator,
-        didPinImage backing: ImageBackingStore,
-        document: CanvasDocument,
-        globalFrame: CGRect
-    ) {
-        pinBoardController.pin(backingStore: backing, document: document, atGlobalFrame: globalFrame)
-    }
-
-    func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didCopyHexColor hex: String) {
-        PinBoardController.copyTextToPasteboard(hex)
-        HUDToastController.shared.show(message: "Copied \(hex)", symbol: "eyedropper")
-    }
-
-    func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didRequestOCRFor backing: ImageBackingStore) {
-        captureOCRTask?.cancel()
-        captureOCRToken &+= 1
-        let token = captureOCRToken
-
-        captureOCRTask = Task { @MainActor [weak self] in
-            do {
-                let result = try await VisionOCRService.recognizeText(in: backing)
-                guard let self, !Task.isCancelled, self.captureOCRToken == token else { return }
-                self.captureOCRTask = nil
-                if !result.fullText.isEmpty {
-                    PinBoardController.copyTextToPasteboard(result.fullText)
-                    HUDToastController.shared.show(
-                        message: "Copied OCR text (\(result.fullText.count) chars)",
-                        symbol: "text.viewfinder"
-                    )
-                } else {
-                    HUDToastController.shared.show(
-                        message: "No text detected",
-                        symbol: "text.viewfinder"
-                    )
-                }
-            } catch is CancellationError {
-                // Superseded or cancelled capture OCR request.
-            } catch {
-                guard let self, !Task.isCancelled, self.captureOCRToken == token else { return }
-                self.captureOCRTask = nil
-                HUDToastController.shared.show(
-                    message: "OCR failed",
-                    symbol: "exclamationmark.triangle"
-                )
-                NSSound.beep()
-            }
-        }
-    }
-
-    func captureCoordinatorDidRequireScreenRecordingPermission(_ coordinator: CaptureSessionCoordinator) {
-        permissionGuide.showAndFocus()
     }
 }

@@ -219,7 +219,7 @@ private func samplePixel(in image: CGImage, x: Int, y: Int) -> RGBA8 {
     let annotatedPin = try #require(maybeAnnotated)
 
     // Exported composite must show red at center, while underlying backingStore stays original blue.
-    let compositedWithRed = PinBoardController.compositedBackingStore(for: annotatedPin)
+    let compositedWithRed = try PinBoardController.compositedBackingStore(for: annotatedPin)
     #expect(compositedWithRed.scaleFactor == backing.scaleFactor)
     #expect(compositedWithRed.cgImage.width == backing.cgImage.width)
     #expect(compositedWithRed.cgImage.height == backing.cgImage.height)
@@ -235,7 +235,7 @@ private func samplePixel(in image: CGImage, x: Int, y: Int) -> RGBA8 {
     let maybeCleared = store.updateDocument(id: pin.id, document: clearedDoc)
     let clearedPin = try #require(maybeCleared)
 
-    let compositedRestored = PinBoardController.compositedBackingStore(for: clearedPin)
+    let compositedRestored = try PinBoardController.compositedBackingStore(for: clearedPin)
     let restoredCenter = samplePixel(in: compositedRestored.cgImage, x: 100, y: 60)
     #expect(restoredCenter == originalCenter)
 }

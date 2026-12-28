@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CanvasModel
 import CoreGraphics
+import Darwin
 import Foundation
 import os
 import ScreenCaptureKit
@@ -58,47 +59,217 @@ private final class SCDisplayBox: @unchecked Sendable {
     }
 }
 
-/// Keeps the notification observer token alive for the lifetime of `SCDisplayCache.shared`.
+/// Keeps a `NotificationCenter` observer token safely transferable across concurrency domains.
 private final class ScreenObserverTokenBox: @unchecked Sendable {
-    let token: NSObjectProtocol
+    let token: any NSObjectProtocol
 
-    init(_ token: NSObjectProtocol) {
+    init(_ token: any NSObjectProtocol) {
         self.token = token
     }
 }
 
-/// Thread-safe cache of `SCDisplay` handles keyed by `CGDirectDisplayID`.
+/// Thread-safe idle-expiring cache keyed by `CGDirectDisplayID`.
+/// Automatically invalidates cached handles and relieves malloc zones after `idleTTLSeconds` of inactivity
+/// or on display topology changes (`didChangeScreenParametersNotification`).
+internal final class TimedDisplayCache<Value: Sendable>: Sendable {
+    static var defaultIdleTTLSeconds: TimeInterval { 60.0 }
+
+    private struct CacheState: @unchecked Sendable {
+        var cached: [CGDirectDisplayID: Value]?
+        var generation: UInt64 = 0
+        var expiresAtNanos: UInt64 = 0
+        var idleTTLSeconds: TimeInterval
+        var reapWorkItem: DispatchWorkItem?
+        var screenObserver: ScreenObserverTokenBox?
+    }
+
+    private let lock: OSAllocatedUnfairLock<CacheState>
+    private let reapQueue = DispatchQueue(label: "com.snapseal.display-cache-reap", qos: .utility)
+
+    init(
+        idleTTLSeconds: TimeInterval = TimedDisplayCache<Value>.defaultIdleTTLSeconds,
+        observeScreenParameters: Bool = true
+    ) {
+        self.lock = OSAllocatedUnfairLock(initialState: CacheState(idleTTLSeconds: idleTTLSeconds))
+        if observeScreenParameters {
+            let tokenBox = ScreenObserverTokenBox(
+                NotificationCenter.default.addObserver(
+                    forName: NSApplication.didChangeScreenParametersNotification,
+                    object: nil,
+                    queue: nil
+                ) { [weak self] _ in
+                    self?.invalidate()
+                }
+            )
+            self.lock.withLock { $0.screenObserver = tokenBox }
+        }
+    }
+
+    deinit {
+        let tokenBox = lock.withLock { state -> ScreenObserverTokenBox? in
+            let observer = state.screenObserver
+            state.screenObserver = nil
+            state.reapWorkItem?.cancel()
+            state.reapWorkItem = nil
+            state.cached = nil
+            return observer
+        }
+        if let tokenBox {
+            NotificationCenter.default.removeObserver(tokenBox.token)
+        }
+    }
+
+    var isPopulated: Bool {
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+        return lock.withLock { state in
+            guard state.cached != nil else { return false }
+            return nowNanos < state.expiresAtNanos
+        }
+    }
+
+    internal var hasRetainedEntriesForTesting: Bool {
+        lock.withLock { $0.cached != nil }
+    }
+
+    func setIdleTTL(_ seconds: TimeInterval) {
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { state in
+            state.idleTTLSeconds = seconds
+            if state.cached != nil {
+                state.generation &+= 1
+                scheduleReapLocked(&state, nowNanos: nowNanos)
+            }
+        }
+    }
+
+    func cachedValues(matching displayIDs: [CGDirectDisplayID]) -> [CGDirectDisplayID: Value]? {
+        let requestedSet = Set(displayIDs)
+        guard !requestedSet.isEmpty else { return nil }
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+
+        let outcome: (values: [CGDirectDisplayID: Value]?, shouldRelieveMemory: Bool) = lock.withLock { state in
+            guard let existing = state.cached else { return (nil, false) }
+            if nowNanos >= state.expiresAtNanos {
+                state.cached = nil
+                state.generation &+= 1
+                state.expiresAtNanos = 0
+                state.reapWorkItem?.cancel()
+                state.reapWorkItem = nil
+                return (nil, true)
+            }
+            if existing.count != requestedSet.count || !requestedSet.allSatisfy({ existing[$0] != nil }) {
+                state.cached = nil
+                state.generation &+= 1
+                state.expiresAtNanos = 0
+                state.reapWorkItem?.cancel()
+                state.reapWorkItem = nil
+                return (nil, true)
+            }
+            state.generation &+= 1
+            scheduleReapLocked(&state, nowNanos: nowNanos)
+            return (existing, false)
+        }
+
+        if outcome.shouldRelieveMemory {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+        return outcome.values
+    }
+
+    func store(_ map: [CGDirectDisplayID: Value]) {
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { state in
+            state.generation &+= 1
+            if map.isEmpty {
+                state.cached = nil
+                state.expiresAtNanos = 0
+                state.reapWorkItem?.cancel()
+                state.reapWorkItem = nil
+            } else {
+                state.cached = map
+                scheduleReapLocked(&state, nowNanos: nowNanos)
+            }
+        }
+    }
+
+    func invalidate() {
+        let hadCached = lock.withLock { state -> Bool in
+            let existed = state.cached != nil
+            state.cached = nil
+            state.generation &+= 1
+            state.expiresAtNanos = 0
+            state.reapWorkItem?.cancel()
+            state.reapWorkItem = nil
+            return existed
+        }
+        if hadCached {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    private func scheduleReapLocked(_ state: inout CacheState, nowNanos: UInt64) {
+        state.reapWorkItem?.cancel()
+        state.reapWorkItem = nil
+
+        let ttl = state.idleTTLSeconds
+        guard ttl.isFinite, ttl >= 0 else {
+            state.expiresAtNanos = UInt64.max
+            return
+        }
+
+        let clampedTTL = min(ttl, 86_400)
+        let ttlNanos = UInt64(clampedTTL * 1_000_000_000)
+        let (expires, overflow) = nowNanos.addingReportingOverflow(ttlNanos)
+        state.expiresAtNanos = overflow ? UInt64.max : expires
+
+        let expectedGeneration = state.generation
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.reapIfGenerationMatches(expectedGeneration)
+        }
+        state.reapWorkItem = workItem
+        reapQueue.asyncAfter(deadline: .now() + clampedTTL, execute: workItem)
+    }
+
+    private func reapIfGenerationMatches(_ expectedGeneration: UInt64) {
+        let didReap = lock.withLock { state -> Bool in
+            guard state.generation == expectedGeneration, state.cached != nil else {
+                return false
+            }
+            state.cached = nil
+            state.expiresAtNanos = 0
+            state.reapWorkItem = nil
+            return true
+        }
+        if didReap {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+}
+
+/// Thread-safe cache of `SCDisplay` handles keyed by `CGDirectDisplayID` with a 60s idle TTL.
 /// Eliminates the ~100-150 ms `SCShareableContent.excludingDesktopWindows` IPC on warm captures
 /// when no overlay windows need to be excluded.
 private final class SCDisplayCache: Sendable {
+    static let defaultIdleTTLSeconds: TimeInterval = 60.0
     static let shared = SCDisplayCache()
 
-    private let lock = OSAllocatedUnfairLock<[CGDirectDisplayID: SCDisplayBox]?>(initialState: nil)
-    private let screenObserver: ScreenObserverTokenBox
+    private let cache = TimedDisplayCache<SCDisplayBox>(
+        idleTTLSeconds: SCDisplayCache.defaultIdleTTLSeconds,
+        observeScreenParameters: true
+    )
 
-    private init() {
-        let stateLock = lock
-        let token = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: nil
-        ) { _ in
-            stateLock.withLock { $0 = nil }
-        }
-        self.screenObserver = ScreenObserverTokenBox(token)
+    private init() {}
+
+    var isPopulated: Bool {
+        cache.isPopulated
+    }
+
+    func setIdleTTL(_ seconds: TimeInterval) {
+        cache.setIdleTTL(seconds)
     }
 
     func cachedDisplays(matching displayIDs: [CGDirectDisplayID]) -> [CGDirectDisplayID: SCDisplayBox]? {
-        let requestedSet = Set(displayIDs)
-        guard !requestedSet.isEmpty else { return nil }
-        return lock.withLock { cached in
-            guard let existing = cached else { return nil }
-            if existing.count != requestedSet.count || !requestedSet.allSatisfy({ existing[$0] != nil }) {
-                cached = nil
-                return nil
-            }
-            return existing
-        }
+        cache.cachedValues(matching: displayIDs)
     }
 
     func store(_ displays: [SCDisplay]) {
@@ -106,11 +277,11 @@ private final class SCDisplayCache: Sendable {
             displays.map { ($0.displayID, SCDisplayBox($0)) },
             uniquingKeysWith: { first, _ in first }
         )
-        lock.withLock { $0 = map.isEmpty ? nil : map }
+        cache.store(map)
     }
 
     func invalidate() {
-        lock.withLock { $0 = nil }
+        cache.invalidate()
     }
 }
 
@@ -138,6 +309,14 @@ public struct DisplayCaptureService: Sendable {
     /// Invalidates the cached `SCDisplay` map (for example, on display topology changes).
     public static func invalidateDisplayCache() {
         SCDisplayCache.shared.invalidate()
+    }
+
+    internal static var isDisplayCachePopulated: Bool {
+        SCDisplayCache.shared.isPopulated
+    }
+
+    internal static func setDisplayCacheTTLForTesting(_ seconds: TimeInterval) {
+        SCDisplayCache.shared.setIdleTTL(seconds)
     }
 
     @MainActor

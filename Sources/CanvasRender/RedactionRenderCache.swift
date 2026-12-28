@@ -20,8 +20,8 @@ public struct RedactionCacheKey: Hashable, Sendable {
     }
 }
 
-/// Thread-safe, bounded per-canvas cache for expensive redaction computations
-/// (`BackgroundColorSampler.medianBorderColor`, `CIPixellate`, `CIGaussianBlur`).
+/// Thread-safe, bounded per-canvas cache for redaction computations
+/// (`BackgroundColorSampler.medianBorderColor`, CPU block-mean mosaic, 3-pass `vImageTentConvolve_ARGB8888` blur).
 /// Must be scoped to a single immutable `ImageBackingStore` and cleared on teardown.
 public final class RedactionRenderCache: Sendable {
     private struct Storage: Sendable {

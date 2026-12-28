@@ -96,24 +96,48 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     #expect(store.reopenLastClosed() == nil)
 }
 
-@Test func evictedClosedPinsDeallocateBackingStores() {
+@Test func evictedClosedPinsDeallocateBackingStores() throws {
     var store = PinBoardStore(maxClosedHistory: 10)
     weak var firstBacking: ImageBackingStore?
     weak var secondBacking: ImageBackingStore?
     weak var keptBacking: ImageBackingStore?
+    weak var latestBacking: ImageBackingStore?
+
+    let annotation = AnnotationItem(
+        payload: .rectangle(rect: CGRect(x: 10, y: 12, width: 80, height: 40), cornerRadius: 4),
+        style: AnnotationStyle(strokeColor: .accentBlue, lineWidth: 3.0, filled: false)
+    )
 
     for i in 0..<12 {
-        let backing = makePinBacking()
+        let backing = makePinBacking(width: 400, height: 200, scale: 2.0)
         if i == 0 { firstBacking = backing }
         if i == 1 { secondBacking = backing }
         if i == 2 { keptBacking = backing }
-        let pin = store.addPin(backingStore: backing, initialOrigin: .zero)
+        if i == 11 { latestBacking = backing }
+        var doc = CanvasDocument(baseImageSize: backing.pixelSize, baseScaleFactor: backing.scaleFactor)
+        if i == 11 {
+            doc.items = [annotation]
+        }
+        let pin = store.addPin(backingStore: backing, document: doc, initialOrigin: CGPoint(x: CGFloat(i * 10), y: 20))
         store.closePin(id: pin.id)
     }
 
+    // All closed pins (both evicted and the 10 kept compressed entries) immediately release uncompressed backing stores.
     #expect(firstBacking == nil)
     #expect(secondBacking == nil)
-    #expect(keptBacking != nil)
+    #expect(keptBacking == nil)
+    #expect(latestBacking == nil)
+    #expect(store.closedHistoryCount == 10)
+    #expect(store.closedHistoryBytes > 0)
+
+    // Reopening materializes the compressed PNG with exact dimensions, scale, and unflattened annotations.
+    let maybeReopened = store.reopenLastClosed()
+    let reopened = try #require(maybeReopened)
+    #expect(reopened.backingStore.cgImage.width == 400)
+    #expect(reopened.backingStore.cgImage.height == 200)
+    #expect(reopened.backingStore.scaleFactor == 2.0)
+    #expect(reopened.document.items == [annotation])
+    #expect(reopened.lastFrameOnScreen == CGRect(x: 110, y: 20, width: 200, height: 100))
 }
 
 @Test func extremeZoomOutEnforces16PtFloorWithoutInflatingSmallPins() {
@@ -236,4 +260,197 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     let item = store.addPin(backingStore: backing, document: customDoc, initialOrigin: CGPoint(x: 20, y: 30))
     #expect(item.baseLogicalSize == CGSize(width: 300, height: 150))
     #expect(item.lastFrameOnScreen == CGRect(x: 20, y: 30, width: 300, height: 150))
+}
+
+@Test func closedPinArchiveStoreEnforcesOwnerOnlyPermissionsAndCrossInstanceLosslessRestore() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealClosedPinArchivePerm-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let sessionA = ClosedPinArchiveStore(directoryURL: tempDir)
+    let backing = makePinBacking(width: 320, height: 180, scale: 2.0)
+
+    let items: [AnnotationItem] = [
+        AnnotationItem(
+            payload: .arrow(start: CGPoint(x: 10, y: 10), control: CGPoint(x: 40, y: 5), end: CGPoint(x: 100, y: 50)),
+            style: AnnotationStyle(strokeColor: .accentOrange, lineWidth: 4.0, filled: false)
+        ),
+        AnnotationItem(
+            payload: .stepBadge(center: CGPoint(x: 80, y: 90), tail: CGPoint(x: 110, y: 110), number: 1),
+            style: .defaultAnnotation
+        ),
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 20, y: 120, width: 120, height: 24),
+                style: .smartFill,
+                source: .auto(ruleID: "email-address"),
+                severity: .medium
+            ),
+            style: .defaultAnnotation
+        )
+    ]
+    let candidate = RedactionCandidate(
+        ruleID: "email-address",
+        label: "Email",
+        matchedText: "owner@example.com",
+        pixelRect: CGRect(x: 20, y: 120, width: 120, height: 24),
+        severity: .medium
+    )
+    let doc = CanvasDocument(
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor,
+        items: items,
+        selectedItemID: items[0].id,
+        redactionCandidates: [candidate]
+    )
+    let originalPin = PinItem(
+        backingStore: backing,
+        document: doc,
+        zoom: 1.75,
+        opacity: 0.72,
+        isClickThrough: true,
+        isCollapsed: true,
+        isEditing: false,
+        lastFrameOnScreen: CGRect(x: 120, y: 240, width: 48, height: 48),
+        expandedFrameBeforeCollapse: CGRect(x: 120, y: 198, width: 280, height: 157.5)
+    )
+
+    let record = try #require(ClosedPinRecord.compress(from: originalPin))
+    sessionA.push(record)
+
+    // Verify owner-only 0700 directory and 0600 files.
+    let dirAttrs = try FileManager.default.attributesOfItem(atPath: tempDir.path)
+    let dirMode = try #require((dirAttrs[.posixPermissions] as? NSNumber)?.intValue)
+    #expect((dirMode & 0o777) == 0o700)
+
+    let files = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+    #expect(files.count == 2)
+    for fileURL in files {
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let fileMode = try #require((fileAttrs[.posixPermissions] as? NSNumber)?.intValue)
+        #expect((fileMode & 0o777) == 0o600)
+    }
+
+    // Fresh instance pointing at same directory (simulating Session 2 after Session 1 idle exit).
+    let sessionB = ClosedPinArchiveStore(directoryURL: tempDir)
+    #expect(sessionB.count() == 1)
+    #expect(sessionB.totalStoredBytes() > 0)
+
+    let popped = try #require(sessionB.popLatest())
+    let restored = try #require(popped.materializePinItem())
+    #expect(restored.id == originalPin.id)
+    #expect(restored.backingStore.cgImage.width == 320)
+    #expect(restored.backingStore.cgImage.height == 180)
+    #expect(restored.backingStore.scaleFactor == 2.0)
+    #expect(restored.document == doc)
+    #expect(restored.zoom == 1.75)
+    #expect(restored.opacity == 0.72)
+    #expect(restored.isCollapsed == true)
+    #expect(restored.isClickThrough == false)
+    #expect(restored.isEditing == false)
+    #expect(restored.lastFrameOnScreen == CGRect(x: 120, y: 240, width: 48, height: 48))
+    #expect(restored.expandedFrameBeforeCollapse == CGRect(x: 120, y: 198, width: 280, height: 157.5))
+    #expect(sessionB.count() == 0)
+    #expect(sessionB.popLatest() == nil)
+}
+
+@Test func closedPinArchiveStoreEnforcesMaxEntriesMaxTotalBytesAndClearAll() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealClosedPinArchiveCaps-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // 1. Entry-count cap (10) with LIFO reopen order.
+    let countStore = ClosedPinArchiveStore(directoryURL: tempDir, maxEntries: 10, maxTotalBytes: 32 * 1024 * 1024)
+    var ids: [UUID] = []
+    for i in 0..<12 {
+        let pin = PinItem(
+            backingStore: makePinBacking(width: 64, height: 64, scale: 2.0),
+            lastFrameOnScreen: CGRect(x: CGFloat(i), y: 0, width: 32, height: 32)
+        )
+        ids.append(pin.id)
+        let record = try #require(ClosedPinRecord.compress(from: pin))
+        countStore.push(record)
+    }
+
+    #expect(countStore.count() == 10)
+    var poppedIDs: [UUID] = []
+    while let popped = countStore.popLatest() {
+        poppedIDs.append(popped.id)
+    }
+    #expect(poppedIDs == Array(ids[2...11].reversed()))
+
+    // 2. Measure one entry's stored size, then set maxTotalBytes to fit at most 2 entries.
+    let samplePin = PinItem(
+        backingStore: makePinBacking(width: 64, height: 64, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 32, height: 32)
+    )
+    let sampleRecord = try #require(ClosedPinRecord.compress(from: samplePin))
+    countStore.push(sampleRecord)
+    let singleEntryBytes = countStore.totalStoredBytes()
+    #expect(singleEntryBytes > 0)
+    countStore.clearAll()
+    #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+
+    let byteCap = singleEntryBytes * 2 + 64
+    let byteCappedStore = ClosedPinArchiveStore(directoryURL: tempDir, maxEntries: 10, maxTotalBytes: byteCap)
+    var cappedIDs: [UUID] = []
+    for i in 0..<4 {
+        let pin = PinItem(
+            backingStore: makePinBacking(width: 64, height: 64, scale: 2.0),
+            lastFrameOnScreen: CGRect(x: CGFloat(i), y: 0, width: 32, height: 32)
+        )
+        cappedIDs.append(pin.id)
+        byteCappedStore.push(try #require(ClosedPinRecord.compress(from: pin)))
+    }
+
+    #expect(byteCappedStore.count() == 2)
+    #expect(byteCappedStore.totalStoredBytes() <= byteCap)
+
+    // Oversized single entry (> maxTotalBytes) is dropped without wiping valid entries.
+    let oversizedRecord = ClosedPinRecord(
+        id: UUID(),
+        pngData: Data(repeating: 0xAA, count: byteCap + 1024),
+        scaleFactor: 2.0,
+        document: CanvasDocument(baseImageSize: CGSize(width: 64, height: 64), baseScaleFactor: 2.0),
+        zoom: 1.0,
+        opacity: 1.0,
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 32, height: 32),
+        expandedFrameBeforeCollapse: nil,
+        isCollapsed: false
+    )
+    byteCappedStore.push(oversizedRecord)
+    #expect(byteCappedStore.count() == 2)
+    #expect(byteCappedStore.totalStoredBytes() <= byteCap)
+
+    let newest = try #require(byteCappedStore.popLatest())
+    let secondNewest = try #require(byteCappedStore.popLatest())
+    #expect(newest.id == cappedIDs[3])
+    #expect(secondNewest.id == cappedIDs[2])
+
+    // 3. clearAll removes the directory completely.
+    byteCappedStore.push(sampleRecord)
+    #expect(FileManager.default.fileExists(atPath: tempDir.path))
+    byteCappedStore.clearAll()
+    #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+    #expect(byteCappedStore.count() == 0)
+}
+
+@Test func closedPinArchiveStoreAsyncPushDrainsBeforeImmediatePopAndCount() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealClosedPinArchiveAsync-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let archive = ClosedPinArchiveStore(directoryURL: tempDir)
+    let pin = PinItem(
+        backingStore: makePinBacking(width: 120, height: 80, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 15, y: 25, width: 60, height: 40)
+    )
+
+    archive.pushAsync(item: pin)
+
+    // Immediately querying count() and popLatest() drains pending writes with zero race.
+    #expect(archive.count() == 1)
+    let popped = try #require(archive.popLatest())
+    #expect(popped.id == pin.id)
+    #expect(archive.count() == 0)
 }

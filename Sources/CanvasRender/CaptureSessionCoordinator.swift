@@ -30,6 +30,8 @@ public extension CaptureSessionCoordinatorDelegate {
 public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     public weak var delegate: (any CaptureSessionCoordinatorDelegate)?
     public var autoCopyOnSelection: Bool = true
+    public var ignoredFrontmostPIDs: Set<pid_t> = []
+    public var onSessionStateChanged: (@MainActor () -> Void)?
 
     private let captureService: DisplayCaptureService
     private var overlayWindows: [CaptureOverlayWindow] = []
@@ -37,6 +39,7 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     private var captureTask: Task<Void, Never>?
     private var sessionToken: UInt64 = 0
     private var previousFrontmostApp: NSRunningApplication?
+    private var pendingFallbackPreviousAppPID: pid_t?
     private var pendingExcludedWindowIDs: Set<CGWindowID> = []
 
     public init(captureService: DisplayCaptureService = DisplayCaptureService()) {
@@ -47,7 +50,11 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         !overlayWindows.isEmpty
     }
 
-    public func startCaptureSession() {
+    public var isCaptureActiveOrInFlight: Bool {
+        !overlayWindows.isEmpty || captureTask != nil
+    }
+
+    public func startCaptureSession(fallbackPreviousAppPID: pid_t? = nil) {
         for window in overlayWindows {
             let num = window.windowNumber
             if num > 0 {
@@ -62,9 +69,13 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             cancelCaptureSession(restorePreviousApp: false, clearPendingExcludedIDs: false)
         }
 
+        pendingFallbackPreviousAppPID = fallbackPreviousAppPID
+
         guard DisplayCaptureService.hasScreenRecordingPermission() else {
             pendingExcludedWindowIDs.removeAll()
+            pendingFallbackPreviousAppPID = nil
             restorePreviousFrontmostAppIfNeeded()
+            onSessionStateChanged?()
             delegate?.captureCoordinatorDidRequireScreenRecordingPermission(self)
             return
         }
@@ -101,18 +112,23 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
                 self.pendingExcludedWindowIDs.removeAll()
+                self.pendingFallbackPreviousAppPID = nil
                 self.dismissOverlayWindows()
                 self.restorePreviousFrontmostAppIfNeeded()
+                self.onSessionStateChanged?()
                 self.delegate?.captureCoordinatorDidRequireScreenRecordingPermission(self)
             } catch {
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil
                 self.pendingExcludedWindowIDs.removeAll()
+                self.pendingFallbackPreviousAppPID = nil
                 self.dismissOverlayWindows()
                 self.restorePreviousFrontmostAppIfNeeded()
+                self.onSessionStateChanged?()
                 NSSound.beep()
             }
         }
+        onSessionStateChanged?()
     }
 
     @discardableResult
@@ -146,8 +162,10 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         }
         dismissOverlayWindows()
         if restorePreviousApp {
+            pendingFallbackPreviousAppPID = nil
             restorePreviousFrontmostAppIfNeeded()
         }
+        onSessionStateChanged?()
     }
 
     private func dismissOverlayWindows() {
@@ -164,6 +182,24 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         if !windowsToClose.isEmpty {
             CATransaction.flush()
             malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    private func recordPreviousFrontmostAppIfNeeded() {
+        guard previousFrontmostApp == nil else { return }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != selfPID,
+           !ignoredFrontmostPIDs.contains(frontmost.processIdentifier) {
+            previousFrontmostApp = frontmost
+            return
+        }
+        if let fallbackPID = pendingFallbackPreviousAppPID,
+           fallbackPID > 0,
+           fallbackPID != selfPID,
+           !ignoredFrontmostPIDs.contains(fallbackPID),
+           let fallbackApp = NSRunningApplication(processIdentifier: fallbackPID) {
+            previousFrontmostApp = fallbackApp
         }
     }
 
@@ -198,11 +234,8 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             return
         }
 
-        if overlayWindows.isEmpty,
-           previousFrontmostApp == nil,
-           let frontmost = NSWorkspace.shared.frontmostApplication,
-           frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            previousFrontmostApp = frontmost
+        if overlayWindows.isEmpty {
+            recordPreviousFrontmostAppIfNeeded()
         }
 
         let window = CaptureOverlayWindow(
@@ -233,6 +266,7 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             window.orderFrontRegardless()
         }
         CATransaction.commit()
+        onSessionStateChanged?()
     }
 
     private func finalizeProgressiveOverlays(fallbackSnapshot: CaptureSnapshot) {
@@ -254,6 +288,7 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         } else if NSApp?.isActive != true {
             NSApp?.activate(ignoringOtherApps: true)
         }
+        onSessionStateChanged?()
     }
 
     private func presentOverlays(from snapshot: CaptureSnapshot) {
@@ -269,18 +304,19 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             window.overlayView.delegate = self
             return window
         }
-        guard !windows.isEmpty else { return }
+        guard !windows.isEmpty else {
+            pendingFallbackPreviousAppPID = nil
+            restorePreviousFrontmostAppIfNeeded()
+            onSessionStateChanged?()
+            return
+        }
 
         overlayWindows = windows
 
         let mouseGlobal = NSEvent.mouseLocation
         let targetWindow = selectTargetWindow(from: windows, forGlobalMouseLocation: mouseGlobal)
 
-        if previousFrontmostApp == nil,
-           let frontmost = NSWorkspace.shared.frontmostApplication,
-           frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            previousFrontmostApp = frontmost
-        }
+        recordPreviousFrontmostAppIfNeeded()
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -294,6 +330,7 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         targetWindow.makeFirstResponder(targetWindow.overlayView)
         activeOverlayView = targetWindow.overlayView
         CATransaction.commit()
+        onSessionStateChanged?()
     }
 
     private func selectTargetWindow(

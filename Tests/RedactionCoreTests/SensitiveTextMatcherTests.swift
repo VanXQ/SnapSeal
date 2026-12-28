@@ -381,7 +381,7 @@ private func makeChineseID(prefix17: String) -> String {
 
 @Test func detectsMacOSHomeUsernamesOnlyAndExcludesSystemFolders() {
     let text = """
-    /Users/van_xq/Desktop/screenshot.png
+    /Users/dev_user/Desktop/screenshot.png
     /Users/alice.smith/Documents/report.pdf
     home is /Users/bob
     system: /Users/Shared/data /Users/Guest/Desktop /Users/Deleted Users/old /Users/shared/tmp
@@ -393,7 +393,7 @@ private func makeChineseID(prefix17: String) -> String {
 
     #expect(matches.map(\.ruleID) == ["macos-home-user", "macos-home-user", "macos-home-user"])
     #expect(matches.allSatisfy { $0.severity == .medium })
-    #expect(matches.map(\.matchedText) == ["van_xq", "alice.smith", "bob"])
+    #expect(matches.map(\.matchedText) == ["dev_user", "alice.smith", "bob"])
 
     // Verify "/Users/" prefix and trailing paths remain outside match ranges.
     for match in matches {
@@ -424,7 +424,7 @@ private func makeChineseID(prefix17: String) -> String {
             CustomRedactionRule(
                 id: "regex-full",
                 label: "Tailscale Host",
-                pattern: #"\bhwnas\.tail[a-z0-9]+\.ts\.net\b"#,
+                pattern: #"\bmy-nas\.tail[a-z0-9]+\.ts\.net\b"#,
                 severity: .medium,
                 isRegex: true
             ),
@@ -455,7 +455,7 @@ private func makeChineseID(prefix17: String) -> String {
     let text = """
     包含示例敏感词和第二个示例敏感词。
     Codename projectaurora and PROJECTAURORA.
-    NAS: hwnas.tail9a2b.ts.net
+    NAS: my-nas.tail9a2b.ts.net
     Ticket: SEC-4092
     Ignore ALLOWED_CODE
     """
@@ -476,7 +476,7 @@ private func makeChineseID(prefix17: String) -> String {
         "示例敏感词",
         "projectaurora",
         "PROJECTAURORA",
-        "hwnas.tail9a2b.ts.net",
+        "my-nas.tail9a2b.ts.net",
         "SEC-4092"
     ])
     #expect(matches.map(\.severity) == [.user, .user, .medium, .medium, .medium, .user])
@@ -537,7 +537,7 @@ private func makeChineseID(prefix17: String) -> String {
 }
 
 @Test func handlesMultiByteUnicodeAndEmojiAroundMatchesWithExactRanges() {
-    let text = "🔐密钥：\("sk-")proj-abc123def456ghi789jkl012｜📱手机：13812345678｜📁路径：/Users/van_xq/测试文件.png｜📧alice@corp.io"
+    let text = "🔐密钥：\("sk-")proj-abc123def456ghi789jkl012｜📱手机：13812345678｜📁路径：/Users/dev_user/测试文件.png｜📧alice@corp.io"
 
     let matches = SensitiveTextMatcher.matches(in: text)
     assertRangesValid(matches, in: text)
@@ -551,7 +551,7 @@ private func makeChineseID(prefix17: String) -> String {
     #expect(matches.map(\.matchedText) == [
         "\("sk-")proj-abc123def456ghi789jkl012",
         "13812345678",
-        "van_xq",
+        "dev_user",
         "alice@corp.io"
     ])
 }
@@ -596,7 +596,7 @@ private func makeChineseID(prefix17: String) -> String {
         ("密钥\(googleKey)已泄露", "google-api-key", googleKey),
         ("令牌\(slackToken)过期", "slack-token", slackToken),
         ("凭证Bearer OpaqueTok_9a8b7c6d5e4f3g2h", "bearer-token", "OpaqueTok_9a8b7c6d5e4f3g2h"),
-        ("路径/Users/van_xq请查收", "macos-home-user", "van_xq"),
+        ("路径/Users/dev_user请查收", "macos-home-user", "dev_user"),
         ("我的password=MyS3cr3tPass", "kv-secret", "MyS3cr3tPass")
     ]
 
@@ -622,11 +622,11 @@ private func makeChineseID(prefix17: String) -> String {
     #expect(ipv4Matches.map(\.ruleID) == ["ipv4-address"])
     #expect(ipv4Matches.map(\.matchedText) == ["10.0.1.25"])
 
-    let userText = "Home directory is /Users/van_xq. Also /Users/alice.smith."
+    let userText = "Home directory is /Users/dev_user. Also /Users/alice.smith."
     let userMatches = SensitiveTextMatcher.matches(in: userText)
     assertRangesValid(userMatches, in: userText)
     #expect(userMatches.map(\.ruleID) == ["macos-home-user", "macos-home-user"])
-    #expect(userMatches.map(\.matchedText) == ["van_xq", "alice.smith"])
+    #expect(userMatches.map(\.matchedText) == ["dev_user", "alice.smith"])
 }
 
 @Test func stopsUnquotedKVSecretAtCJKPunctuationAndSuppressesAuthSchemeKeywords() {

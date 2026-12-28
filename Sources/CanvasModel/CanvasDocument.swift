@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// A sensitive-information candidate detected by offline Vision OCR and rule matching.
-public struct RedactionCandidate: Sendable, Equatable, Identifiable {
+public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
     public let id: UUID
     public let ruleID: String
     public let label: String
@@ -25,10 +25,26 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable {
         self.pixelRect = pixelRect.standardized
         self.severity = severity
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, ruleID, label, matchedText, pixelRect, severity
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decode(UUID.self, forKey: .id),
+            ruleID: try container.decode(String.self, forKey: .ruleID),
+            label: try container.decode(String.self, forKey: .label),
+            matchedText: try container.decode(String.self, forKey: .matchedText),
+            pixelRect: try container.decode(CGRect.self, forKey: .pixelRect),
+            severity: try container.decode(RedactionSeverity.self, forKey: .severity)
+        )
+    }
 }
 
 /// Single source of truth shared between capture editing and desktop pinning.
-public struct CanvasDocument: Sendable, Equatable, Identifiable {
+public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
     public let id: UUID
     /// Physical pixel dimensions of the underlying base image.
     public let baseImageSize: CGSize
@@ -51,6 +67,22 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable {
         self.items = items
         self.selectedItemID = selectedItemID
         self.redactionCandidates = redactionCandidates
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, baseImageSize, baseScaleFactor, items, selectedItemID, redactionCandidates
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decode(UUID.self, forKey: .id),
+            baseImageSize: try container.decode(CGSize.self, forKey: .baseImageSize),
+            baseScaleFactor: try container.decode(CGFloat.self, forKey: .baseScaleFactor),
+            items: try container.decode([AnnotationItem].self, forKey: .items),
+            selectedItemID: try container.decodeIfPresent(UUID.self, forKey: .selectedItemID),
+            redactionCandidates: try container.decode([RedactionCandidate].self, forKey: .redactionCandidates)
+        )
     }
 
     public var logicalSize: CGSize {

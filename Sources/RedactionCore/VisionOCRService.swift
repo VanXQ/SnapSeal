@@ -1,7 +1,7 @@
 import CanvasModel
 import CoreGraphics
 import Foundation
-import Vision
+import os
 
 public struct OCRRecognizedLine: Sendable, Equatable, Codable {
     public let text: String
@@ -23,49 +23,33 @@ public struct OCRResult: Sendable, Equatable, Codable {
     }
 }
 
-/// Thread-safe cancellation bridge that forwards Swift structured task cancellation
-/// to an in-flight `VNRequest.cancel()` call.
-private final class VisionRequestCancelBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var isCancelled = false
-    private var request: VNRequest?
-
-    func register(_ request: VNRequest) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if isCancelled {
-            return false
-        }
-        self.request = request
-        return true
-    }
-
-    func clear() {
-        lock.lock()
-        defer { lock.unlock() }
-        self.request = nil
-    }
-
-    func cancel() {
-        let requestToCancel: VNRequest?
-        lock.lock()
-        isCancelled = true
-        requestToCancel = request
-        request = nil
-        lock.unlock()
-
-        requestToCancel?.cancel()
-    }
+public protocol VisionOCRBackend: Sendable {
+    func recognizeText(in backingStore: ImageBackingStore) async throws -> OCRResult
+    func scanRedactionCandidates(
+        in backingStore: ImageBackingStore,
+        config: RedactionConfig,
+        targetImageSize: CGSize?
+    ) async throws -> [RedactionCandidate]
 }
 
 public enum VisionOCRService {
-    private static let recognitionLanguages = ["zh-Hans", "en-US"]
-    internal static let defaultScanMaxEdge: CGFloat = 2560
+    public static let defaultScanMaxEdge: CGFloat = 2560
 
-    // MARK: - Out-of-Process Worker Lifecycle
+    private static let inProcessBackendLock = OSAllocatedUnfairLock<(any VisionOCRBackend)?>(initialState: nil)
 
-    /// Configures an out-of-process `--vision-worker` executable URL for auto-reaping Vision execution.
-    /// Pass `nil` to run Vision strictly in-process (default for unit tests).
+    // MARK: - Backend & Out-of-Process Worker Lifecycle
+
+    /// Registers an optional in-process Vision backend (used by `VisionEngine` tests or explicit fallback).
+    public static func registerInProcessBackend(_ backend: (any VisionOCRBackend)?) {
+        inProcessBackendLock.withLock { $0 = backend }
+    }
+
+    private static var inProcessBackend: (any VisionOCRBackend)? {
+        inProcessBackendLock.withLock { $0 }
+    }
+
+    /// Configures the standalone `SnapSealVisionWorker` executable URL for auto-reaping Vision execution.
+    /// Pass `nil` to disable out-of-process worker spawning.
     public static func configureWorkerExecutableURL(_ url: URL?, idleTimeoutSeconds: TimeInterval = 45) {
         VisionWorkerClient.shared.configure(executableURL: url, idleTimeoutSeconds: idleTimeoutSeconds)
     }
@@ -79,7 +63,7 @@ public enum VisionOCRService {
 
     /// Downscales oversized images proportionally so the longest edge is at most `maxEdge` pixels.
     /// Images already within `maxEdge` are returned unchanged (zero copy).
-    internal static func downscaledForScanning(
+    public static func downscaledForScanning(
         _ backingStore: ImageBackingStore,
         maxEdge: CGFloat = defaultScanMaxEdge
     ) -> CGImage {
@@ -206,64 +190,44 @@ public enum VisionOCRService {
             .joined(separator: "\n")
     }
 
-    // MARK: - Public Offline Vision Execution (Worker-Routed with Transparent In-Process Fallback)
+    public static func sortCandidatesInReadingOrder(
+        _ candidates: [RedactionCandidate]
+    ) -> [RedactionCandidate] {
+        let rows = groupIntoVisualRows(candidates, rect: \.pixelRect) { lhs, rhs in
+            if lhs.ruleID != rhs.ruleID { return lhs.ruleID < rhs.ruleID }
+            return lhs.matchedText < rhs.matchedText
+        }
+        return rows.flatMap { $0 }
+    }
+
+    // MARK: - Public Offline Vision Execution (Worker-Routed)
 
     public static func recognizeText(
         in backingStore: ImageBackingStore
     ) async throws -> OCRResult {
-        try Task.checkCancellation()
-
-        let imageSize = backingStore.pixelSize
-        guard imageSize.width > 0, imageSize.height > 0 else {
-            return OCRResult(fullText: "", lines: [])
-        }
-
-        if VisionWorkerClient.shared.isConfigured {
-            do {
-                return try await VisionWorkerClient.shared.recognizeText(in: backingStore)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // Transparent fallback to in-process Vision if worker spawn or IPC fails.
-                try Task.checkCancellation()
-            }
-        }
-
-        return try await inProcessRecognizeText(in: backingStore)
+        try await recognizeText(
+            in: backingStore,
+            workerClient: VisionWorkerClient.shared,
+            backend: inProcessBackend
+        )
     }
 
     public static func scanRedactionCandidates(
         in backingStore: ImageBackingStore,
         config: RedactionConfig = .default
     ) async throws -> [RedactionCandidate] {
-        try Task.checkCancellation()
-
-        let imageSize = backingStore.pixelSize
-        guard imageSize.width > 0, imageSize.height > 0 else {
-            return []
-        }
-
-        if VisionWorkerClient.shared.isConfigured {
-            do {
-                return try await VisionWorkerClient.shared.scanRedactionCandidates(
-                    in: backingStore,
-                    config: config
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // Transparent fallback to in-process Vision if worker spawn or IPC fails.
-                try Task.checkCancellation()
-            }
-        }
-
-        return try await inProcessScanRedactionCandidates(in: backingStore, config: config)
+        try await scanRedactionCandidates(
+            in: backingStore,
+            config: config,
+            workerClient: VisionWorkerClient.shared,
+            backend: inProcessBackend
+        )
     }
 
-    // MARK: - In-Process Vision Execution
-
-    internal static func inProcessRecognizeText(
-        in backingStore: ImageBackingStore
+    internal static func recognizeText(
+        in backingStore: ImageBackingStore,
+        workerClient: VisionWorkerClient,
+        backend: (any VisionOCRBackend)?
     ) async throws -> OCRResult {
         try Task.checkCancellation()
 
@@ -272,158 +236,77 @@ public enum VisionOCRService {
             return OCRResult(fullText: "", lines: [])
         }
 
-        return try await performVisionTextRequest(cgImage: backingStore.cgImage) { observations in
-            var recognizedLines: [OCRRecognizedLine] = []
-            recognizedLines.reserveCapacity(observations.count)
-
-            for observation in observations {
-                try Task.checkCancellation()
-                guard let top = observation.topCandidates(1).first else {
-                    continue
-                }
-                let trimmedText = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedText.isEmpty else {
-                    continue
-                }
-                let pixelRect = visionNormalizedRectToImagePixelRect(
-                    observation.boundingBox,
-                    imageSize: imageSize,
-                    applyPadding: false
-                )
-                guard pixelRect.width > 0, pixelRect.height > 0 else {
-                    continue
-                }
-                recognizedLines.append(OCRRecognizedLine(text: trimmedText, pixelRect: pixelRect))
-            }
-
-            let sortedLines = sortLinesInReadingOrder(recognizedLines)
-            let fullText = formatReadingOrderText(from: sortedLines)
-            return OCRResult(fullText: fullText, lines: sortedLines)
-        }
-    }
-
-    internal static func inProcessScanRedactionCandidates(
-        in backingStore: ImageBackingStore,
-        config: RedactionConfig = .default,
-        targetImageSize: CGSize? = nil
-    ) async throws -> [RedactionCandidate] {
-        try Task.checkCancellation()
-
-        let coordinateImageSize = targetImageSize ?? backingStore.pixelSize
-        guard coordinateImageSize.width > 0, coordinateImageSize.height > 0 else {
-            return []
-        }
-
-        let scanImage = downscaledForScanning(backingStore)
-
-        return try await performVisionTextRequest(cgImage: scanImage) { observations in
-            var candidates: [RedactionCandidate] = []
-
-            for observation in observations {
-                try Task.checkCancellation()
-                guard let top = observation.topCandidates(1).first else {
-                    continue
-                }
-                let lineText = top.string
-                guard !lineText.isEmpty else {
-                    continue
-                }
-
-                let matches = SensitiveTextMatcher.matches(in: lineText, config: config)
-                for match in matches {
-                    try Task.checkCancellation()
-                    let substringPixelRect: CGRect
-                    if let substringBox = (try? top.boundingBox(for: match.range))?.boundingBox {
-                        substringPixelRect = visionNormalizedRectToImagePixelRect(
-                            substringBox,
-                            imageSize: coordinateImageSize,
-                            applyPadding: true
-                        )
-                    } else {
-                        substringPixelRect = .zero
-                    }
-
-                    let pixelRect: CGRect
-                    if substringPixelRect.width > 0, substringPixelRect.height > 0 {
-                        pixelRect = substringPixelRect
-                    } else {
-                        pixelRect = visionNormalizedRectToImagePixelRect(
-                            observation.boundingBox,
-                            imageSize: coordinateImageSize,
-                            applyPadding: true
-                        )
-                    }
-                    guard pixelRect.width > 0, pixelRect.height > 0 else {
-                        continue
-                    }
-
-                    candidates.append(
-                        RedactionCandidate(
-                            ruleID: match.ruleID,
-                            label: match.label,
-                            matchedText: match.matchedText,
-                            pixelRect: pixelRect,
-                            severity: match.severity
-                        )
-                    )
-                }
-            }
-
-            return sortCandidatesInReadingOrder(candidates)
-        }
-    }
-
-    // MARK: - Private Helpers
-
-    private static func performVisionTextRequest<T: Sendable>(
-        cgImage: CGImage,
-        transform: @escaping @Sendable ([VNRecognizedTextObservation]) throws -> T
-    ) async throws -> T {
-        try Task.checkCancellation()
-
-        let cancelBox = VisionRequestCancelBox()
-        let detached = Task.detached(priority: .utility) { () throws -> T in
-            try Task.checkCancellation()
-
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = recognitionLanguages
-            request.usesLanguageCorrection = false
-
-            guard cancelBox.register(request) else {
-                throw CancellationError()
-            }
-
+        if workerClient.isConfigured {
             do {
-                defer { cancelBox.clear() }
-                let handler = VNImageRequestHandler(
-                    cgImage: cgImage,
-                    orientation: .up,
-                    options: [:]
-                )
-                try Task.checkCancellation()
-                try handler.perform([request])
+                return try await workerClient.recognizeText(in: backingStore)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if Task.isCancelled {
-                    throw CancellationError()
+                try Task.checkCancellation()
+                if let backend {
+                    return try await backend.recognizeText(in: backingStore)
                 }
                 throw error
             }
-
-            try Task.checkCancellation()
-            let observations = request.results ?? []
-            return try transform(observations)
         }
 
-        return try await withTaskCancellationHandler {
-            try await detached.value
-        } onCancel: {
-            detached.cancel()
-            cancelBox.cancel()
+        if let backend {
+            return try await backend.recognizeText(in: backingStore)
         }
+
+        throw VisionWorkerError.spawnFailed(
+            "Neither SnapSealVisionWorker nor an in-process Vision backend is configured."
+        )
     }
+
+    internal static func scanRedactionCandidates(
+        in backingStore: ImageBackingStore,
+        config: RedactionConfig = .default,
+        workerClient: VisionWorkerClient,
+        backend: (any VisionOCRBackend)?
+    ) async throws -> [RedactionCandidate] {
+        try Task.checkCancellation()
+
+        let imageSize = backingStore.pixelSize
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return []
+        }
+
+        if workerClient.isConfigured {
+            do {
+                return try await workerClient.scanRedactionCandidates(
+                    in: backingStore,
+                    config: config
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                if let backend {
+                    return try await backend.scanRedactionCandidates(
+                        in: backingStore,
+                        config: config,
+                        targetImageSize: nil
+                    )
+                }
+                throw error
+            }
+        }
+
+        if let backend {
+            return try await backend.scanRedactionCandidates(
+                in: backingStore,
+                config: config,
+                targetImageSize: nil
+            )
+        }
+
+        throw VisionWorkerError.spawnFailed(
+            "Neither SnapSealVisionWorker nor an in-process Vision backend is configured."
+        )
+    }
+
+    // MARK: - Private Helpers
 
     private struct VisualRow<Element> {
         var items: [Element]
@@ -523,15 +406,5 @@ public enum VisionOCRService {
                 return tieBreaker(lhs, rhs)
             }
         }
-    }
-
-    private static func sortCandidatesInReadingOrder(
-        _ candidates: [RedactionCandidate]
-    ) -> [RedactionCandidate] {
-        let rows = groupIntoVisualRows(candidates, rect: \.pixelRect) { lhs, rhs in
-            if lhs.ruleID != rhs.ruleID { return lhs.ruleID < rhs.ruleID }
-            return lhs.matchedText < rhs.matchedText
-        }
-        return rows.flatMap { $0 }
     }
 }

@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import Testing
+import VisionEngine
 @testable import RedactionCore
 
 // MARK: - Helpers
@@ -292,6 +293,8 @@ private func expectRectApproximatelyEqual(
 // MARK: - Cancellation Tests
 
 @Test func preCancelledTaskThrowsCancellationErrorForOCRAndScan() async throws {
+    VisionEngineBootstrap.registerInProcessBackend()
+
     let backing = try renderSyntheticTextImage(
         width: 400,
         height: 120,
@@ -326,6 +329,8 @@ private func expectRectApproximatelyEqual(
 // MARK: - End-to-End Offline Vision OCR + Substring Localization + Compositing Verification
 
 @Test func endToEndVisionOCRAndSubstringSmartFillMasking() async throws {
+    VisionEngineBootstrap.registerInProcessBackend()
+
     let backing = try renderSyntheticTextImage(
         width: 1400,
         height: 360,
@@ -370,7 +375,7 @@ private func expectRectApproximatelyEqual(
     let appliedCount = doc.applyRedactionCandidates(style: .smartFill)
     #expect(appliedCount >= 2)
 
-    let composited = CanvasCompositor.render(document: doc, backingStore: backing)
+    let composited = try CanvasCompositor.render(document: doc, backingStore: backing)
 
     // Inside redacted token rect: 0 dark pixels remain (100% masked to white background)
     let darkInsideToken = try countDarkPixels(in: composited, withinTopLeftRect: token.pixelRect)

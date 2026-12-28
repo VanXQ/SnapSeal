@@ -517,9 +517,12 @@ final class PinContentView: NSView {
             imageLayer.contentsGravity = item.isCollapsed ? .resizeAspectFill : .resize
 
             let cgImage = resolvedDisplayImage()
-            if imageLayer.contents as AnyObject? !== cgImage as AnyObject {
+            if imageLayer.contents as AnyObject? !== cgImage as AnyObject? {
                 imageLayer.contents = cgImage
             }
+            clipLayer.backgroundColor = cgImage == nil
+                ? NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor
+                : nil
 
             if item.isClickThrough {
                 borderLayer.strokeColor = NSColor.systemOrange.withAlphaComponent(0.92).cgColor
@@ -570,7 +573,7 @@ final class PinContentView: NSView {
         )
     }
 
-    private func resolvedDisplayImage() -> CGImage {
+    private func resolvedDisplayImage() -> CGImage? {
         let items = item.document.items
         if items.isEmpty {
             cachedCompositeImage = nil
@@ -580,13 +583,20 @@ final class PinContentView: NSView {
         if let cached = cachedCompositeImage, cachedRenderedItems == items {
             return cached
         }
-        let rendered = CanvasCompositor.render(
-            document: item.document,
-            backingStore: item.backingStore
-        )
-        cachedCompositeImage = rendered.cgImage
-        cachedRenderedItems = items
-        return rendered.cgImage
+        do {
+            let rendered = try CanvasCompositor.render(
+                document: item.document,
+                backingStore: item.backingStore
+            )
+            cachedCompositeImage = rendered.cgImage
+            cachedRenderedItems = items
+            return rendered.cgImage
+        } catch {
+            // Fail closed: never display unredacted base pixels if compositing fails.
+            cachedCompositeImage = nil
+            cachedRenderedItems = nil
+            return nil
+        }
     }
 
     // MARK: - Mouse & Scroll Events

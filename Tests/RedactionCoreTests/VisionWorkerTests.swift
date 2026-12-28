@@ -5,6 +5,7 @@ import Darwin
 import Foundation
 import Testing
 @testable import RedactionCore
+@testable import VisionEngine
 
 // MARK: - Helpers
 
@@ -364,4 +365,125 @@ private func renderSyntheticTextImageForWorker(
         #expect(key.pixelRect.minY > 750)
         #expect(key.pixelRect.maxY <= 1440)
     }
+}
+
+// MARK: - Routing Failure & Standalone SnapSealVisionWorker Integration Tests
+
+@Test func visionOCRServiceFailsExplicitlyWhenUnconfiguredOrWorkerFailsWithoutBackend() async throws {
+    let backing = try makeSolidBackingStore(width: 64, height: 32, scaleFactor: 1.0)
+    let unconfiguredClient = VisionWorkerClient()
+
+    do {
+        _ = try await VisionOCRService.recognizeText(
+            in: backing,
+            workerClient: unconfiguredClient,
+            backend: nil
+        )
+        Issue.record("Expected recognizeText to fail when neither worker nor backend is configured")
+    } catch let error as VisionWorkerError {
+        #expect(
+            error == .spawnFailed("Neither SnapSealVisionWorker nor an in-process Vision backend is configured.")
+        )
+    }
+
+    do {
+        _ = try await VisionOCRService.scanRedactionCandidates(
+            in: backing,
+            config: .default,
+            workerClient: unconfiguredClient,
+            backend: nil
+        )
+        Issue.record("Expected scanRedactionCandidates to fail when neither worker nor backend is configured")
+    } catch let error as VisionWorkerError {
+        #expect(
+            error == .spawnFailed("Neither SnapSealVisionWorker nor an in-process Vision backend is configured.")
+        )
+    }
+
+    // Configured with a missing worker path and no in-process backend -> must throw explicit spawn error.
+    let brokenWorkerClient = VisionWorkerClient()
+    brokenWorkerClient.configure(
+        executableURL: URL(fileURLWithPath: "/nonexistent/SnapSealVisionWorker-\(UUID().uuidString)"),
+        idleTimeoutSeconds: 5
+    )
+    defer { brokenWorkerClient.shutdown() }
+
+    do {
+        _ = try await VisionOCRService.recognizeText(
+            in: backing,
+            workerClient: brokenWorkerClient,
+            backend: nil
+        )
+        Issue.record("Expected recognizeText to throw worker spawn error without silent fallback")
+    } catch let error as VisionWorkerError {
+        if case .spawnFailed = error {
+            // Expected explicit worker spawn error.
+        } else {
+            Issue.record("Expected .spawnFailed error, got: \(error)")
+        }
+    }
+}
+
+private func findCompiledVisionWorkerExecutableURL() -> URL? {
+    let fm = FileManager.default
+    let packageRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+
+    let candidates = [
+        packageRoot.appendingPathComponent(".build/debug/SnapSealVisionWorker", isDirectory: false),
+        packageRoot.appendingPathComponent(".build/release/SnapSealVisionWorker", isDirectory: false)
+    ]
+
+    return candidates
+        .filter { fm.isExecutableFile(atPath: $0.path) }
+        .max { lhs, rhs in
+            let lDate = (try? fm.attributesOfItem(atPath: lhs.path)[.modificationDate] as? Date) ?? .distantPast
+            let rDate = (try? fm.attributesOfItem(atPath: rhs.path)[.modificationDate] as? Date) ?? .distantPast
+            return lDate < rDate
+        }
+}
+
+@Test func visionWorkerClientSpawnsStandaloneSnapSealVisionWorkerProcess() async throws {
+    let workerURL = try #require(
+        findCompiledVisionWorkerExecutableURL(),
+        "Expected compiled SnapSealVisionWorker executable under .build/"
+    )
+
+    let client = VisionWorkerClient()
+    client.configure(executableURL: workerURL, idleTimeoutSeconds: 5)
+    defer { client.shutdown() }
+
+    let backing = try renderSyntheticTextImageForWorker(
+        width: 1400,
+        height: 360,
+        lines: [
+            (text: "Authorization: Bearer \("gho_")aBcDeFgH1234567890abcd", x: 60, baselineFromBottom: 230),
+            (text: "Contact: alice@corp.io", x: 60, baselineFromBottom: 100)
+        ],
+        fontName: "Menlo",
+        fontSize: 36
+    )
+
+    // Pass backend: nil to prove both OCR and redaction scan execute strictly inside SnapSealVisionWorker.
+    let ocrResult = try await VisionOCRService.recognizeText(
+        in: backing,
+        workerClient: client,
+        backend: nil
+    )
+    #expect(ocrResult.fullText.contains("Authorization"))
+    #expect(ocrResult.fullText.contains("alice@corp.io"))
+
+    let inProcessResult = try await VisionInProcessBackend().recognizeText(in: backing)
+    #expect(ocrResult == inProcessResult)
+
+    let candidates = try await VisionOCRService.scanRedactionCandidates(
+        in: backing,
+        config: .default,
+        workerClient: client,
+        backend: nil
+    )
+    #expect(candidates.contains { $0.severity == .high })
+    #expect(candidates.contains { $0.ruleID == "email-address" && $0.severity == .medium })
 }
