@@ -5,10 +5,88 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 
+internal enum PinScrollGestureAction: Equatable, Sendable {
+    case zoom(factor: CGFloat)
+    case opacity(delta: CGFloat)
+}
+
+internal enum PinZoomGestureMath {
+    static let discreteZoomStep: CGFloat = 1.10
+    static let discreteOpacityStep: CGFloat = 0.05
+    static let keyboardZoomStep: CGFloat = 1.15
+    static let magnificationSensitivity: Double = 1.35
+    static let preciseZoomSensitivity: Double = 0.01
+    static let preciseOpacitySensitivity: CGFloat = 0.004
+    static let maxPreciseScrollDelta: CGFloat = 40.0
+    static let maxMagnificationStep: CGFloat = 0.5
+    static let magnificationThreshold: CGFloat = 0.0001
+    static let scrollDeltaThreshold: CGFloat = 0.01
+
+    static func magnificationZoomFactor(
+        magnification: CGFloat,
+        isCancelled: Bool = false
+    ) -> CGFloat? {
+        guard !isCancelled,
+              magnification.isFinite,
+              abs(magnification) > magnificationThreshold else {
+            return nil
+        }
+        let clamped = min(maxMagnificationStep, max(-maxMagnificationStep, magnification))
+        let factor = CGFloat(exp(Double(clamped) * magnificationSensitivity))
+        guard factor.isFinite, factor > 0 else {
+            return nil
+        }
+        return factor
+    }
+
+    static func scrollAction(
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        hasPreciseScrollingDeltas: Bool,
+        shouldIgnoreMomentum: Bool,
+        isOpacityModifierPressed: Bool
+    ) -> PinScrollGestureAction? {
+        if hasPreciseScrollingDeltas, shouldIgnoreMomentum {
+            return nil
+        }
+
+        // macOS converts Shift + vertical mouse wheel into horizontal scrollingDeltaX.
+        let rawDelta: CGFloat
+        if isOpacityModifierPressed && abs(deltaY) <= scrollDeltaThreshold {
+            rawDelta = deltaX
+        } else {
+            rawDelta = deltaY
+        }
+
+        guard rawDelta.isFinite, abs(rawDelta) > scrollDeltaThreshold else {
+            return nil
+        }
+
+        if hasPreciseScrollingDeltas {
+            let clampedDelta = min(maxPreciseScrollDelta, max(-maxPreciseScrollDelta, rawDelta))
+            if isOpacityModifierPressed {
+                return .opacity(delta: clampedDelta * preciseOpacitySensitivity)
+            }
+            let factor = CGFloat(exp(Double(clampedDelta) * preciseZoomSensitivity))
+            guard factor.isFinite, factor > 0 else {
+                return nil
+            }
+            return .zoom(factor: factor)
+        } else {
+            if isOpacityModifierPressed {
+                return .opacity(delta: rawDelta > 0 ? discreteOpacityStep : -discreteOpacityStep)
+            }
+            let factor = rawDelta > 0 ? discreteZoomStep : (1.0 / discreteZoomStep)
+            return .zoom(factor: factor)
+        }
+    }
+}
+
 @MainActor
 protocol PinPanelDelegate: AnyObject {
     func pinPanelDidMove(_ panel: PinPanel, to frame: CGRect)
     func pinPanel(_ panel: PinPanel, didScrollZoomBy factor: CGFloat, anchorGlobalPoint: CGPoint)
+    func pinPanelDidResetZoom(_ panel: PinPanel, anchorGlobalPoint: CGPoint)
     func pinPanel(_ panel: PinPanel, didAdjustOpacityBy delta: CGFloat)
     func pinPanelDidToggleCollapse(_ panel: PinPanel)
     func pinPanelDidToggleClickThrough(_ panel: PinPanel)
@@ -119,6 +197,25 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
     func requestOCRFromMenu() {
         commitActiveInlineTextIfNeeded()
         pinDelegate?.pinPanelDidRequestOCR(self)
+    }
+
+    func showZoomIndicator(zoom: CGFloat) {
+        pinContentView.showZoomIndicator(zoom: zoom)
+    }
+
+    @discardableResult
+    func handleScrollWheelEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint = NSEvent.mouseLocation) -> Bool {
+        pinContentView.handleScrollWheelEvent(event, anchorGlobalPoint: anchorGlobalPoint)
+    }
+
+    @discardableResult
+    func handleMagnifyEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint = NSEvent.mouseLocation) -> Bool {
+        pinContentView.handleMagnifyEvent(event, anchorGlobalPoint: anchorGlobalPoint)
+    }
+
+    @discardableResult
+    func handleSmartMagnifyEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint = NSEvent.mouseLocation) -> Bool {
+        pinContentView.handleSmartMagnifyEvent(event, anchorGlobalPoint: anchorGlobalPoint)
     }
 
     func apply(item: PinItem) {
@@ -381,6 +478,9 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
 @MainActor
 final class PinContentView: NSView {
     private static let chordModifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+    private static let zoomBadgeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .semibold)
+    private static let zoomBadgeHeight: CGFloat = 22.0
+    private static let zoomBadgeInset: CGFloat = 8.0
 
     private var item: PinItem
     private var cachedCompositeImage: CGImage?
@@ -388,10 +488,17 @@ final class PinContentView: NSView {
     private var dragStartMouseLocation: CGPoint?
     private var dragStartWindowOrigin: CGPoint?
     private var hoverTrackingArea: NSTrackingArea?
+    private var zoomBadgeHideTask: Task<Void, Never>?
+    private var zoomBadgeToken: UInt64 = 0
+    private var zoomBadgeText: String = ""
+    private var isZoomBadgeVisible: Bool = false
+    private var lastTrackpadScrollPhaseTimestamp: TimeInterval = -.greatestFiniteMagnitude
 
     private let clipLayer = CALayer()
     private let imageLayer = CALayer()
     private let borderLayer = CAShapeLayer()
+    private let zoomBadgeLayer = CALayer()
+    private let zoomBadgeTextLayer = CATextLayer()
 
     private var pinPanel: PinPanel? {
         window as? PinPanel
@@ -462,10 +569,70 @@ final class PinContentView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         borderLayer.contentsScale = scale
+        zoomBadgeLayer.contentsScale = scale
+        zoomBadgeTextLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    func showZoomIndicator(zoom: CGFloat) {
+        guard !item.isEditing, !item.isCollapsed, zoom.isFinite, zoom > 0 else {
+            hideZoomBadgeImmediately()
+            return
+        }
+
+        let percent = max(1, Int((zoom * 100.0).rounded()))
+        zoomBadgeText = "\(percent)%"
+        isZoomBadgeVisible = true
+        zoomBadgeToken &+= 1
+        let token = zoomBadgeToken
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        zoomBadgeLayer.removeAllAnimations()
+        zoomBadgeTextLayer.string = zoomBadgeText
+        zoomBadgeLayer.opacity = 1.0
+        applyZoomBadgeGeometryInCurrentTransaction()
+        CATransaction.commit()
+
+        zoomBadgeHideTask?.cancel()
+        zoomBadgeHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled, let self, self.zoomBadgeToken == token else { return }
+            self.isZoomBadgeVisible = false
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.18)
+            self.zoomBadgeLayer.opacity = 0.0
+            CATransaction.commit()
+
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, self.zoomBadgeToken == token, !self.isZoomBadgeVisible else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.zoomBadgeLayer.isHidden = true
+            CATransaction.commit()
+            self.zoomBadgeHideTask = nil
+        }
+    }
+
+    private func hideZoomBadgeImmediately() {
+        zoomBadgeToken &+= 1
+        zoomBadgeHideTask?.cancel()
+        zoomBadgeHideTask = nil
+        isZoomBadgeVisible = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        zoomBadgeLayer.removeAllAnimations()
+        zoomBadgeLayer.opacity = 0.0
+        zoomBadgeLayer.isHidden = true
         CATransaction.commit()
     }
 
     func teardown() {
+        zoomBadgeToken &+= 1
+        zoomBadgeHideTask?.cancel()
+        zoomBadgeHideTask = nil
+        isZoomBadgeVisible = false
+        zoomBadgeText = ""
         cachedCompositeImage = nil
         cachedRenderedItems = nil
         if let existing = hoverTrackingArea {
@@ -476,6 +643,9 @@ final class PinContentView: NSView {
         CATransaction.setDisableActions(true)
         imageLayer.contents = nil
         borderLayer.path = nil
+        zoomBadgeTextLayer.string = nil
+        zoomBadgeLayer.opacity = 0.0
+        zoomBadgeLayer.isHidden = true
         CATransaction.commit()
     }
 
@@ -494,9 +664,27 @@ final class PinContentView: NSView {
         imageLayer.contentsGravity = .resize
         clipLayer.addSublayer(imageLayer)
 
+        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
         borderLayer.fillColor = nil
-        borderLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        borderLayer.contentsScale = scale
         hostLayer.addSublayer(borderLayer)
+
+        zoomBadgeLayer.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.78).cgColor
+        zoomBadgeLayer.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        zoomBadgeLayer.borderWidth = 0.5
+        zoomBadgeLayer.cornerRadius = 6.0
+        zoomBadgeLayer.contentsScale = scale
+        zoomBadgeLayer.opacity = 0.0
+        zoomBadgeLayer.isHidden = true
+
+        zoomBadgeTextLayer.font = Self.zoomBadgeFont
+        zoomBadgeTextLayer.fontSize = Self.zoomBadgeFont.pointSize
+        zoomBadgeTextLayer.foregroundColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        zoomBadgeTextLayer.alignmentMode = .center
+        zoomBadgeTextLayer.truncationMode = .none
+        zoomBadgeTextLayer.contentsScale = scale
+        zoomBadgeLayer.addSublayer(zoomBadgeTextLayer)
+        hostLayer.addSublayer(zoomBadgeLayer)
 
         CATransaction.commit()
     }
@@ -508,7 +696,11 @@ final class PinContentView: NSView {
         if item.isEditing {
             clipLayer.isHidden = true
             borderLayer.isHidden = true
+            hideZoomBadgeImmediately()
         } else {
+            if item.isCollapsed {
+                hideZoomBadgeImmediately()
+            }
             clipLayer.isHidden = false
             borderLayer.isHidden = false
 
@@ -570,6 +762,47 @@ final class PinContentView: NSView {
             cornerWidth: borderRadius,
             cornerHeight: borderRadius,
             transform: nil
+        )
+        applyZoomBadgeGeometryInCurrentTransaction()
+    }
+
+    private func applyZoomBadgeGeometryInCurrentTransaction() {
+        guard isZoomBadgeVisible,
+              !item.isEditing,
+              !item.isCollapsed,
+              !zoomBadgeText.isEmpty else {
+            zoomBadgeLayer.isHidden = true
+            return
+        }
+
+        let currentBounds = bounds
+        let measuredWidth = ceil(
+            (zoomBadgeText as NSString).size(withAttributes: [.font: Self.zoomBadgeFont]).width
+        )
+        let badgeWidth = max(38.0, measuredWidth + 14.0)
+        let badgeHeight = Self.zoomBadgeHeight
+        let inset = Self.zoomBadgeInset
+
+        guard currentBounds.width >= badgeWidth + inset * 2.0,
+              currentBounds.height >= badgeHeight + inset * 2.0 else {
+            zoomBadgeLayer.isHidden = true
+            return
+        }
+
+        zoomBadgeLayer.isHidden = false
+        zoomBadgeLayer.frame = CGRect(
+            x: inset,
+            y: currentBounds.height - badgeHeight - inset,
+            width: badgeWidth,
+            height: badgeHeight
+        )
+        let textHeight = ceil(Self.zoomBadgeFont.ascender - Self.zoomBadgeFont.descender)
+        let textY = floor((badgeHeight - textHeight) * 0.5)
+        zoomBadgeTextLayer.frame = CGRect(
+            x: 0,
+            y: textY,
+            width: badgeWidth,
+            height: textHeight
         )
     }
 
@@ -658,52 +891,130 @@ final class PinContentView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard !item.isEditing, let panel = pinPanel else { return }
+        _ = handleScrollWheelEvent(event, anchorGlobalPoint: NSEvent.mouseLocation)
+    }
 
-        if event.hasPreciseScrollingDeltas, !event.momentumPhase.isEmpty {
-            return
+    @discardableResult
+    func handleScrollWheelEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint) -> Bool {
+        guard !item.isEditing, let panel = pinPanel else { return false }
+
+        if event.hasPreciseScrollingDeltas, !event.phase.isEmpty {
+            lastTrackpadScrollPhaseTimestamp = event.timestamp
         }
+
+        // Only ignore momentum coasting that follows a real trackpad touch phase;
+        // third-party smooth-scroll mouse drivers may set momentumPhase with an empty phase.
+        let isTrackpadMomentum = !event.momentumPhase.isEmpty
+            && event.phase.isEmpty
+            && (event.timestamp - lastTrackpadScrollPhaseTimestamp) >= 0
+            && (event.timestamp - lastTrackpadScrollPhaseTimestamp) < 0.75
 
         let modifiers = event.modifierFlags.intersection(Self.chordModifierMask)
         let isOpacityGesture = modifiers.contains(.command) || modifiers.contains(.shift)
-        // macOS converts Shift + vertical mouse wheel into horizontal scrollingDeltaX.
-        let delta: CGFloat
-        if isOpacityGesture && abs(event.scrollingDeltaY) <= 0.01 {
-            delta = event.scrollingDeltaX
+        let effectiveDeltaX: CGFloat
+        let effectiveDeltaY: CGFloat
+        if !event.hasPreciseScrollingDeltas {
+            effectiveDeltaX = abs(event.scrollingDeltaX) > PinZoomGestureMath.scrollDeltaThreshold
+                ? event.scrollingDeltaX
+                : event.deltaX
+            effectiveDeltaY = abs(event.scrollingDeltaY) > PinZoomGestureMath.scrollDeltaThreshold
+                ? event.scrollingDeltaY
+                : event.deltaY
         } else {
-            delta = event.scrollingDeltaY
+            effectiveDeltaX = event.scrollingDeltaX
+            effectiveDeltaY = event.scrollingDeltaY
         }
-        guard abs(delta) > 0.01 else { return }
 
-        if event.hasPreciseScrollingDeltas {
-            let clampedDelta = min(40.0, max(-40.0, delta))
-            if isOpacityGesture {
-                let opacityDelta = clampedDelta * 0.004
-                panel.pinDelegate?.pinPanel(panel, didAdjustOpacityBy: opacityDelta)
-            } else {
-                let zoomFactor = CGFloat(exp(Double(clampedDelta) * 0.008))
-                panel.pinDelegate?.pinPanel(
-                    panel,
-                    didScrollZoomBy: zoomFactor,
-                    anchorGlobalPoint: NSEvent.mouseLocation
-                )
-            }
-        } else {
-            if isOpacityGesture {
-                let opacityDelta: CGFloat = delta > 0 ? 0.05 : -0.05
-                panel.pinDelegate?.pinPanel(panel, didAdjustOpacityBy: opacityDelta)
-            } else {
-                let zoomFactor: CGFloat = delta > 0 ? 1.08 : (1.0 / 1.08)
-                panel.pinDelegate?.pinPanel(
-                    panel,
-                    didScrollZoomBy: zoomFactor,
-                    anchorGlobalPoint: NSEvent.mouseLocation
-                )
-            }
+        guard let action = PinZoomGestureMath.scrollAction(
+            deltaX: effectiveDeltaX,
+            deltaY: effectiveDeltaY,
+            hasPreciseScrollingDeltas: event.hasPreciseScrollingDeltas,
+            shouldIgnoreMomentum: isTrackpadMomentum,
+            isOpacityModifierPressed: isOpacityGesture
+        ) else {
+            return false
+        }
+
+        switch action {
+        case .zoom(let factor):
+            guard !item.isCollapsed else { return false }
+            panel.pinDelegate?.pinPanel(
+                panel,
+                didScrollZoomBy: factor,
+                anchorGlobalPoint: anchorGlobalPoint
+            )
+            return true
+        case .opacity(let opacityDelta):
+            panel.pinDelegate?.pinPanel(panel, didAdjustOpacityBy: opacityDelta)
+            return true
         }
     }
 
+    override func magnify(with event: NSEvent) {
+        _ = handleMagnifyEvent(event, anchorGlobalPoint: NSEvent.mouseLocation)
+    }
+
+    @discardableResult
+    func handleMagnifyEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint) -> Bool {
+        guard !item.isEditing, !item.isCollapsed, let panel = pinPanel else { return false }
+        guard let factor = PinZoomGestureMath.magnificationZoomFactor(
+            magnification: event.magnification,
+            isCancelled: event.phase == .cancelled
+        ) else {
+            return false
+        }
+        panel.pinDelegate?.pinPanel(
+            panel,
+            didScrollZoomBy: factor,
+            anchorGlobalPoint: anchorGlobalPoint
+        )
+        return true
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        _ = handleSmartMagnifyEvent(event, anchorGlobalPoint: NSEvent.mouseLocation)
+    }
+
+    @discardableResult
+    func handleSmartMagnifyEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint) -> Bool {
+        guard !item.isEditing, !item.isCollapsed, let panel = pinPanel else { return false }
+        panel.pinDelegate?.pinPanelDidResetZoom(panel, anchorGlobalPoint: anchorGlobalPoint)
+        return true
+    }
+
     // MARK: - Keyboard Events
+
+    private func centerGlobalPoint(of panel: PinPanel) -> CGPoint {
+        CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+    }
+
+    private func handleZoomShortcut(chars: String, modifiers: NSEvent.ModifierFlags, panel: PinPanel) -> Bool {
+        guard !item.isCollapsed else { return false }
+        let isPlainOrCommand = modifiers.isEmpty || modifiers == .command
+        let isZoomInShortcut = (chars == "=" || chars == "+")
+            && (isPlainOrCommand || modifiers == .shift || modifiers == [.command, .shift])
+        if isZoomInShortcut {
+            panel.pinDelegate?.pinPanel(
+                panel,
+                didScrollZoomBy: PinZoomGestureMath.keyboardZoomStep,
+                anchorGlobalPoint: centerGlobalPoint(of: panel)
+            )
+            return true
+        }
+        if (chars == "-" || chars == "_") && isPlainOrCommand {
+            panel.pinDelegate?.pinPanel(
+                panel,
+                didScrollZoomBy: 1.0 / PinZoomGestureMath.keyboardZoomStep,
+                anchorGlobalPoint: centerGlobalPoint(of: panel)
+            )
+            return true
+        }
+        if chars == "0" && isPlainOrCommand {
+            panel.pinDelegate?.pinPanelDidResetZoom(panel, anchorGlobalPoint: centerGlobalPoint(of: panel))
+            return true
+        }
+        return false
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard !item.isEditing,
@@ -723,6 +1034,9 @@ final class PinContentView: NSView {
                 panel.pinDelegate?.pinPanelDidRequestSave(panel)
                 return true
             }
+        }
+        if modifiers.contains(.command), handleZoomShortcut(chars: chars, modifiers: modifiers, panel: panel) {
+            return true
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -760,6 +1074,10 @@ final class PinContentView: NSView {
             return
         }
 
+        if handleZoomShortcut(chars: chars, modifiers: modifiers, panel: panel) {
+            return
+        }
+
         super.keyDown(with: event)
     }
 
@@ -794,6 +1112,7 @@ final class PinContentView: NSView {
 
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu(title: "Pin Actions")
+        menu.autoenablesItems = false
 
         let editItem = NSMenuItem(
             title: item.isEditing ? "Finish Editing (E)" : "Edit Annotations (E)",
@@ -834,6 +1153,16 @@ final class PinContentView: NSView {
         menu.addItem(saveItem)
 
         menu.addItem(.separator())
+
+        let resetZoomItem = NSMenuItem(
+            title: "Actual Size (100%)",
+            action: #selector(handleResetZoomMenuAction(_:)),
+            keyEquivalent: "0"
+        )
+        resetZoomItem.keyEquivalentModifierMask = [.command]
+        resetZoomItem.target = self
+        resetZoomItem.isEnabled = !item.isCollapsed && !item.isEditing && abs(item.zoom - 1.0) > 0.005
+        menu.addItem(resetZoomItem)
 
         let collapseItem = NSMenuItem(
             title: item.isCollapsed ? "Expand" : "Collapse",
@@ -889,6 +1218,11 @@ final class PinContentView: NSView {
     @objc private func handleToggleCollapseMenuAction(_ sender: Any?) {
         guard let panel = pinPanel else { return }
         panel.pinDelegate?.pinPanelDidToggleCollapse(panel)
+    }
+
+    @objc private func handleResetZoomMenuAction(_ sender: Any?) {
+        guard let panel = pinPanel else { return }
+        panel.pinDelegate?.pinPanelDidResetZoom(panel, anchorGlobalPoint: centerGlobalPoint(of: panel))
     }
 
     @objc private func handleToggleClickThroughMenuAction(_ sender: Any?) {

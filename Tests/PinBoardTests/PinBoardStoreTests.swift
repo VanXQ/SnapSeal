@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -453,4 +454,182 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     let popped = try #require(archive.popLatest())
     #expect(popped.id == pin.id)
     #expect(archive.count() == 0)
+}
+
+@Test func setZoomResetsToActualSizeAroundAnchorAndRejectsInvalidInputs() throws {
+    var store = PinBoardStore()
+    let backing = makePinBacking(width: 400, height: 200, scale: 2.0) // 200x100 logical
+    let item = store.addPin(backingStore: backing, initialOrigin: CGPoint(x: 100, y: 100))
+    let anchor = CGPoint(x: 200, y: 150)
+
+    let maybeZoomed = store.adjustZoom(id: item.id, factor: 2.0, anchorGlobalPoint: anchor)
+    let zoomed = try #require(maybeZoomed)
+    #expect(zoomed.zoom == 2.0)
+    #expect(zoomed.lastFrameOnScreen == CGRect(x: 0, y: 50, width: 400, height: 200))
+
+    let maybeReset = store.setZoom(id: item.id, zoom: 1.0, anchorGlobalPoint: anchor)
+    let reset = try #require(maybeReset)
+    #expect(reset.zoom == 1.0)
+    #expect(reset.lastFrameOnScreen == CGRect(x: 100, y: 100, width: 200, height: 100))
+
+    // Rejects invalid target zooms and anchor coordinates without mutating state.
+    #expect(store.setZoom(id: item.id, zoom: 0, anchorGlobalPoint: anchor) == nil)
+    #expect(store.setZoom(id: item.id, zoom: -1.0, anchorGlobalPoint: anchor) == nil)
+    #expect(store.setZoom(id: item.id, zoom: .nan, anchorGlobalPoint: anchor) == nil)
+    #expect(store.setZoom(id: item.id, zoom: .infinity, anchorGlobalPoint: anchor) == nil)
+    #expect(store.setZoom(id: item.id, zoom: 1.5, anchorGlobalPoint: CGPoint(x: CGFloat.nan, y: 10)) == nil)
+    #expect(store.pin(for: item.id)?.zoom == 1.0)
+
+    // Collapsed pins ignore setZoom.
+    _ = store.toggleCollapse(id: item.id)
+    #expect(store.setZoom(id: item.id, zoom: 2.0, anchorGlobalPoint: anchor) == nil)
+}
+
+@Test func magnificationGestureMathMapsPinchSymmetricallyAndRejectsNoise() throws {
+    let zoomIn = try #require(PinZoomGestureMath.magnificationZoomFactor(magnification: 0.12))
+    let zoomOut = try #require(PinZoomGestureMath.magnificationZoomFactor(magnification: -0.12))
+    #expect(zoomIn > 1.0)
+    #expect(zoomOut < 1.0)
+    #expect(abs(zoomIn * zoomOut - 1.0) < 1e-6)
+
+    // Clamps extreme single-event magnification spikes.
+    let clampedUp = try #require(PinZoomGestureMath.magnificationZoomFactor(magnification: 10.0))
+    let maxExpected = CGFloat(
+        exp(Double(PinZoomGestureMath.maxMagnificationStep) * PinZoomGestureMath.magnificationSensitivity)
+    )
+    #expect(abs(clampedUp - maxExpected) < 1e-6)
+
+    // Rejects cancelled, near-zero, and non-finite gestures.
+    #expect(PinZoomGestureMath.magnificationZoomFactor(magnification: 0.2, isCancelled: true) == nil)
+    #expect(PinZoomGestureMath.magnificationZoomFactor(magnification: 0.0) == nil)
+    #expect(PinZoomGestureMath.magnificationZoomFactor(magnification: 0.00001) == nil)
+    #expect(PinZoomGestureMath.magnificationZoomFactor(magnification: .nan) == nil)
+    #expect(PinZoomGestureMath.magnificationZoomFactor(magnification: .infinity) == nil)
+}
+
+@Test func scrollGestureMathMapsScrollDirectionForMouseWheelAndTrackpad() throws {
+    // Positive scroll delta (scroll up) -> Zoom IN
+    #expect(
+        PinZoomGestureMath.scrollAction(
+            deltaX: 0,
+            deltaY: 1.0,
+            hasPreciseScrollingDeltas: false,
+            shouldIgnoreMomentum: false,
+            isOpacityModifierPressed: false
+        ) == .zoom(factor: PinZoomGestureMath.discreteZoomStep)
+    )
+
+    // Negative scroll delta (scroll down) -> Zoom OUT
+    #expect(
+        PinZoomGestureMath.scrollAction(
+            deltaX: 0,
+            deltaY: -1.0,
+            hasPreciseScrollingDeltas: false,
+            shouldIgnoreMomentum: false,
+            isOpacityModifierPressed: false
+        ) == .zoom(factor: 1.0 / PinZoomGestureMath.discreteZoomStep)
+    )
+
+    // Precise scroll delta > 0 -> Zoom IN (> 1.0), < 0 -> Zoom OUT (< 1.0)
+    let preciseUp = try #require(PinZoomGestureMath.scrollAction(
+        deltaX: 0,
+        deltaY: 10.0,
+        hasPreciseScrollingDeltas: true,
+        shouldIgnoreMomentum: false,
+        isOpacityModifierPressed: false
+    ))
+    guard case .zoom(let upFactor) = preciseUp else {
+        Issue.record("Expected zoom action for positive precise scroll")
+        return
+    }
+    #expect(upFactor > 1.0)
+
+    let preciseDown = try #require(PinZoomGestureMath.scrollAction(
+        deltaX: 0,
+        deltaY: -10.0,
+        hasPreciseScrollingDeltas: true,
+        shouldIgnoreMomentum: false,
+        isOpacityModifierPressed: false
+    ))
+    guard case .zoom(let downFactor) = preciseDown else {
+        Issue.record("Expected zoom action for negative precise scroll")
+        return
+    }
+    #expect(downFactor < 1.0)
+    #expect(abs(upFactor * downFactor - 1.0) < 1e-6)
+
+    // Trackpad momentum phase is ignored so zoom stops cleanly when fingers lift.
+    #expect(
+        PinZoomGestureMath.scrollAction(
+            deltaX: 0,
+            deltaY: 10.0,
+            hasPreciseScrollingDeltas: true,
+            shouldIgnoreMomentum: true,
+            isOpacityModifierPressed: false
+        ) == nil
+    )
+
+    // Shift + vertical wheel converted to horizontal deltaX adjusts opacity consistently.
+    #expect(
+        PinZoomGestureMath.scrollAction(
+            deltaX: 1.0,
+            deltaY: 0.0,
+            hasPreciseScrollingDeltas: false,
+            shouldIgnoreMomentum: false,
+            isOpacityModifierPressed: true
+        ) == .opacity(delta: PinZoomGestureMath.discreteOpacityStep)
+    )
+
+    // Non-finite and negligible deltas are ignored safely.
+    #expect(
+        PinZoomGestureMath.scrollAction(
+            deltaX: 0,
+            deltaY: .nan,
+            hasPreciseScrollingDeltas: true,
+            shouldIgnoreMomentum: false,
+            isOpacityModifierPressed: false
+        ) == nil
+    )
+    #expect(
+        PinZoomGestureMath.scrollAction(
+            deltaX: 0,
+            deltaY: 0.005,
+            hasPreciseScrollingDeltas: true,
+            shouldIgnoreMomentum: false,
+            isOpacityModifierPressed: false
+        ) == nil
+    )
+}
+
+@Test func rawGestureCGEventExtractionReadsZoomDeltaAndIgnoresOtherGestures() throws {
+    let gestureType = try #require(CGEventType(rawValue: 29))
+    let hidTypeField = try #require(CGEventField(rawValue: 110))
+    let zoomDeltaField = try #require(CGEventField(rawValue: 113))
+    let phaseField = try #require(CGEventField(rawValue: 132))
+
+    let zoomEvent = try #require(CGEvent(source: nil))
+    zoomEvent.type = gestureType
+    zoomEvent.setIntegerValueField(hidTypeField, value: 8)
+    zoomEvent.setDoubleValueField(zoomDeltaField, value: 0.15)
+    zoomEvent.setIntegerValueField(phaseField, value: Int64(NSEvent.Phase.changed.rawValue))
+
+    let extracted = try #require(
+        PinBoardController.extractRawGestureMagnification(typeRawValue: 29, cgEvent: zoomEvent)
+    )
+    #expect(abs(extracted.delta - 0.15) < 1e-5)
+    #expect(extracted.isCancelled == false)
+
+    // Cancelled phase is flagged cleanly.
+    zoomEvent.setIntegerValueField(phaseField, value: Int64(NSEvent.Phase.cancelled.rawValue))
+    let cancelled = try #require(
+        PinBoardController.extractRawGestureMagnification(typeRawValue: 29, cgEvent: zoomEvent)
+    )
+    #expect(cancelled.isCancelled == true)
+
+    // Non-zoom HID gesture subtype (e.g. rotation = 5) is ignored.
+    zoomEvent.setIntegerValueField(hidTypeField, value: 5)
+    #expect(PinBoardController.extractRawGestureMagnification(typeRawValue: 29, cgEvent: zoomEvent) == nil)
+
+    // Non-gesture event type is ignored.
+    #expect(PinBoardController.extractRawGestureMagnification(typeRawValue: 22, cgEvent: zoomEvent) == nil)
 }

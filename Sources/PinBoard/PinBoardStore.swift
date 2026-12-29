@@ -127,9 +127,28 @@ public struct PinBoardStore: Sendable {
         anchorGlobalPoint: CGPoint
     ) -> PinItem? {
         guard let index = indexOfPin(id: id),
-              !activePins[index].isCollapsed,
               factor.isFinite,
-              factor > 0,
+              factor > 0 else {
+            return nil
+        }
+
+        let rawZoom = activePins[index].zoom * factor
+        guard rawZoom.isFinite, rawZoom > 0 else {
+            return nil
+        }
+        return setZoom(id: id, zoom: rawZoom, anchorGlobalPoint: anchorGlobalPoint)
+    }
+
+    @discardableResult
+    public mutating func setZoom(
+        id: UUID,
+        zoom targetZoom: CGFloat,
+        anchorGlobalPoint: CGPoint
+    ) -> PinItem? {
+        guard let index = indexOfPin(id: id),
+              !activePins[index].isCollapsed,
+              targetZoom.isFinite,
+              targetZoom > 0,
               anchorGlobalPoint.x.isFinite,
               anchorGlobalPoint.y.isFinite else {
             return nil
@@ -145,8 +164,7 @@ public struct PinBoardStore: Sendable {
             return nil
         }
 
-        let rawZoom = current.zoom * factor
-        let clampedZoom = min(PinItem.maxZoom, max(PinItem.minZoom, rawZoom))
+        let clampedZoom = min(PinItem.maxZoom, max(PinItem.minZoom, targetZoom))
         let minW = min(PinItem.minVisibleDimension, baseSize.width)
         let minH = min(PinItem.minVisibleDimension, baseSize.height)
         let newWidth = max(minW, baseSize.width * clampedZoom)

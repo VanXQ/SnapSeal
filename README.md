@@ -23,7 +23,7 @@ A fast, lightweight, 100% offline native macOS screenshot, desktop pinning, full
 ### 2. Snipaste-Grade Desktop Pinning (`⌥V`)
 - GPU-backed non-activating floating `NSPanel` visible across all Spaces and full-screen apps without stealing focus.
 - Pin a capture selection (`T` / `⌥V`, preserving unflattened vector annotations) or pin clipboard images, text/code snippets, or `#HEX` color cards (`⌥V` outside capture).
-- Drag smoothly across mixed-DPI displays with constant logical size; scroll to zoom (`5%–500%`); `⌘/⇧ + scroll` for opacity (`15%–100%`); double-click to collapse (`48×48 pt`); `X` for click-through (recoverable from Settings); `Esc` to close into bounded compressed in-memory history (last 10 closed pins / 32 MiB cap, zero temp files on disk, restorable from Settings).
+- Drag smoothly across mixed-DPI displays with constant logical size; trackpad two-finger pinch, two-finger scroll, or mouse wheel to zoom around the cursor (`5%–500%` with a transient zoom badge; smart-magnify two-finger double-tap or `0`/`⌘0` resets to `100%`); `⌘/⇧ + scroll` for opacity (`15%–100%`); double-click to collapse (`48×48 pt`); `X` for click-through (recoverable from Settings); `Esc` to close into bounded compressed in-memory history (last 10 closed pins / 32 MiB cap, zero temp files on disk, restorable from Settings).
 - Press **`E`** on any pin to open the full vector editor in place without flattening.
 
 ### 3. Full-Vector 9-Tool Annotation Editor (120Hz Layered Canvas)

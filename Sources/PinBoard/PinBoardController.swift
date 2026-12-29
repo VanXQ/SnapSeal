@@ -5,6 +5,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import os
 import QuartzCore
 import RedactionCore
 import UniformTypeIdentifiers
@@ -18,10 +19,54 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     public var onStateDidChange: (@MainActor () -> Void)?
     public var ignoredFrontmostPIDs: Set<pid_t> = []
 
+    private static let zoomLogger = Logger(subsystem: "com.vanxq.SnapSeal", category: "PinZoom")
+
+    @MainActor
+    private final class GestureTapBox {
+        weak var controller: PinBoardController?
+        var tap: CFMachPort?
+    }
+
+    private struct MonitorCleanupBox: @unchecked Sendable {
+        let localMonitor: Any?
+        let globalMonitor: Any?
+        let gestureTap: CFMachPort?
+        let gestureRunLoopSource: CFRunLoopSource?
+        let gestureTapBoxPointer: UnsafeMutableRawPointer?
+
+        func removeAllOnMainThread() {
+            if let localMonitor {
+                NSEvent.removeMonitor(localMonitor)
+            }
+            if let globalMonitor {
+                NSEvent.removeMonitor(globalMonitor)
+            }
+            if let gestureTap {
+                CGEvent.tapEnable(tap: gestureTap, enable: false)
+            }
+            if let gestureRunLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), gestureRunLoopSource, .commonModes)
+            }
+            if let gestureTap {
+                CFMachPortInvalidate(gestureTap)
+            }
+            if let gestureTapBoxPointer {
+                Unmanaged<GestureTapBox>.fromOpaque(gestureTapBoxPointer).release()
+            }
+        }
+    }
+
     private var store: PinBoardStore
     private let closedPinArchiveStore: ClosedPinArchiveStore?
     private let compositor: ImageCompositor
     private var panelsByID: [UUID: PinPanel] = [:]
+    nonisolated(unsafe) private var localZoomEventMonitor: Any?
+    nonisolated(unsafe) private var globalZoomEventMonitor: Any?
+    nonisolated(unsafe) private var gestureEventTap: CFMachPort?
+    nonisolated(unsafe) private var gestureEventRunLoopSource: CFRunLoopSource?
+    nonisolated(unsafe) private var gestureTapBoxPointer: UnsafeMutableRawPointer?
+    private var lastHandledZoomEventTypeRaw: UInt?
+    private var lastHandledZoomEventTimestamp: TimeInterval = -1
     private var previousFrontmostAppBeforeEditing: NSRunningApplication?
     private var ocrTask: Task<Void, Never>?
     private var ocrToken: UInt64 = 0
@@ -84,6 +129,29 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             maxClosedHistoryBytes: maxClosedHistoryBytes
         )
         super.init()
+    }
+
+    deinit {
+        let cleanup = MonitorCleanupBox(
+            localMonitor: localZoomEventMonitor,
+            globalMonitor: globalZoomEventMonitor,
+            gestureTap: gestureEventTap,
+            gestureRunLoopSource: gestureEventRunLoopSource,
+            gestureTapBoxPointer: gestureTapBoxPointer
+        )
+        if cleanup.localMonitor != nil
+            || cleanup.globalMonitor != nil
+            || cleanup.gestureTap != nil
+            || cleanup.gestureRunLoopSource != nil
+            || cleanup.gestureTapBoxPointer != nil {
+            if Thread.isMainThread {
+                cleanup.removeAllOnMainThread()
+            } else {
+                DispatchQueue.main.async {
+                    cleanup.removeAllOnMainThread()
+                }
+            }
+        }
     }
 
     internal func pin(for id: UUID) -> PinItem? {
@@ -205,6 +273,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
         let panels = Array(panelsByID.values)
         panelsByID.removeAll()
+        teardownZoomEventMonitorsIfNeeded()
         previousFrontmostAppBeforeEditing = nil
         for panel in panels {
             panel.pinDelegate = nil
@@ -484,6 +553,18 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             anchorGlobalPoint: anchorGlobalPoint
         ) {
             panel.apply(item: updated)
+            panel.showZoomIndicator(zoom: updated.zoom)
+        }
+    }
+
+    func pinPanelDidResetZoom(_ panel: PinPanel, anchorGlobalPoint: CGPoint) {
+        if let updated = store.setZoom(
+            id: panel.pinID,
+            zoom: 1.0,
+            anchorGlobalPoint: anchorGlobalPoint
+        ) {
+            panel.apply(item: updated)
+            panel.showZoomIndicator(zoom: updated.zoom)
         }
     }
 
@@ -679,6 +760,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             panel.contentView = nil
             panel.close()
         }
+        teardownZoomEventMonitorsIfNeeded()
         let removed = store.closePin(id: id)
         syncAppActivationForEditingTransition(wasEditing: wasEditing)
 
@@ -742,6 +824,269 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         panel.pinDelegate = self
         panelsByID[item.id] = panel
         panel.orderFrontRegardless()
+        installZoomEventMonitorsIfNeeded()
+    }
+
+    private func installZoomEventMonitorsIfNeeded() {
+        guard !panelsByID.isEmpty else { return }
+        let eventMask: NSEvent.EventTypeMask = [.gesture, .magnify, .smartMagnify, .scrollWheel]
+
+        if localZoomEventMonitor == nil {
+            localZoomEventMonitor = NSEvent.addLocalMonitorForEvents(matching: eventMask) { [weak self] event in
+                let consumed = MainActor.assumeIsolated { () -> Bool in
+                    guard let self else { return false }
+                    return self.handleMonitoredZoomOrScrollEvent(event, source: "local")
+                }
+                return consumed ? nil : event
+            }
+        }
+
+        if globalZoomEventMonitor == nil {
+            globalZoomEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: eventMask) { [weak self] event in
+                MainActor.assumeIsolated {
+                    _ = self?.handleMonitoredZoomOrScrollEvent(event, source: "global")
+                }
+            }
+        }
+
+        if gestureEventTap == nil {
+            installGestureEventTap()
+        }
+    }
+
+    private func installGestureEventTap() {
+        let gestureMask: CGEventMask =
+            (CGEventMask(1) << NSEvent.EventType.gesture.rawValue)
+            | (CGEventMask(1) << NSEvent.EventType.magnify.rawValue)
+            | (CGEventMask(1) << NSEvent.EventType.smartMagnify.rawValue)
+
+        let box = GestureTapBox()
+        box.controller = self
+        let userInfo = Unmanaged.passRetained(box).toOpaque()
+
+        let callback: CGEventTapCallBack = { _, type, cgEvent, refcon in
+            guard let refcon else {
+                return Unmanaged.passUnretained(cgEvent)
+            }
+            let tapBox = Unmanaged<GestureTapBox>.fromOpaque(refcon).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                MainActor.assumeIsolated {
+                    if let tap = tapBox.tap {
+                        CGEvent.tapEnable(tap: tap, enable: true)
+                    }
+                }
+                return Unmanaged.passUnretained(cgEvent)
+            }
+
+            MainActor.assumeIsolated {
+                tapBox.controller?.handleGestureTapCGEvent(type: type, cgEvent: cgEvent)
+            }
+            return Unmanaged.passUnretained(cgEvent)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: gestureMask,
+            callback: callback,
+            userInfo: userInfo
+        ) else {
+            Unmanaged<GestureTapBox>.fromOpaque(userInfo).release()
+            Self.zoomLogger.notice("Failed to create listen-only gesture CGEventTap")
+            return
+        }
+
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            Unmanaged<GestureTapBox>.fromOpaque(userInfo).release()
+            return
+        }
+
+        box.tap = tap
+        gestureEventTap = tap
+        gestureEventRunLoopSource = source
+        gestureTapBoxPointer = userInfo
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        Self.zoomLogger.notice("Installed listen-only gesture CGEventTap")
+    }
+
+    private func teardownZoomEventMonitorsIfNeeded() {
+        guard panelsByID.isEmpty else { return }
+        let cleanup = MonitorCleanupBox(
+            localMonitor: localZoomEventMonitor,
+            globalMonitor: globalZoomEventMonitor,
+            gestureTap: gestureEventTap,
+            gestureRunLoopSource: gestureEventRunLoopSource,
+            gestureTapBoxPointer: gestureTapBoxPointer
+        )
+        localZoomEventMonitor = nil
+        globalZoomEventMonitor = nil
+        gestureEventTap = nil
+        gestureEventRunLoopSource = nil
+        gestureTapBoxPointer = nil
+        cleanup.removeAllOnMainThread()
+        lastHandledZoomEventTypeRaw = nil
+        lastHandledZoomEventTimestamp = -1
+    }
+
+    internal nonisolated static func extractRawGestureMagnification(
+        typeRawValue: UInt32,
+        cgEvent: CGEvent
+    ) -> (delta: CGFloat, isCancelled: Bool)? {
+        guard typeRawValue == UInt32(NSEvent.EventType.gesture.rawValue),
+              let hidTypeField = CGEventField(rawValue: 110),
+              let zoomDeltaField = CGEventField(rawValue: 113),
+              let phaseField = CGEventField(rawValue: 132) else {
+            return nil
+        }
+        // kIOHIDEventTypeZoom == 8
+        guard cgEvent.getIntegerValueField(hidTypeField) == 8 else {
+            return nil
+        }
+        let delta = CGFloat(cgEvent.getDoubleValueField(zoomDeltaField))
+        let phaseRaw = cgEvent.getIntegerValueField(phaseField)
+        let isCancelled = phaseRaw == Int64(NSEvent.Phase.cancelled.rawValue)
+        return (delta, isCancelled)
+    }
+
+    private func handleGestureTapCGEvent(type: CGEventType, cgEvent: CGEvent) {
+        guard !panelsByID.isEmpty else { return }
+
+        if let nsEvent = NSEvent(cgEvent: cgEvent),
+           nsEvent.type == .magnify || nsEvent.type == .smartMagnify {
+            _ = handleMonitoredZoomOrScrollEvent(nsEvent, source: "cgTap")
+            return
+        }
+
+        guard let rawMagnify = Self.extractRawGestureMagnification(
+            typeRawValue: type.rawValue,
+            cgEvent: cgEvent
+        ) else {
+            return
+        }
+
+        let timestampSeconds = Double(cgEvent.timestamp) / 1_000_000_000.0
+        let magnifyTypeRaw = NSEvent.EventType.magnify.rawValue
+        if isDuplicateZoomEvent(typeRaw: magnifyTypeRaw, timestamp: timestampSeconds) {
+            return
+        }
+
+        let mouseLocation = NSEvent.mouseLocation
+        guard let targetPanel = targetPinPanelForPointerEvent(
+            at: mouseLocation,
+            eventWindow: nil
+        ) else {
+            return
+        }
+
+        guard let factor = PinZoomGestureMath.magnificationZoomFactor(
+            magnification: rawMagnify.delta,
+            isCancelled: rawMagnify.isCancelled
+        ) else {
+            return
+        }
+
+        lastHandledZoomEventTypeRaw = magnifyTypeRaw
+        lastHandledZoomEventTimestamp = timestampSeconds
+        pinPanel(targetPanel, didScrollZoomBy: factor, anchorGlobalPoint: mouseLocation)
+    }
+
+    private func isDuplicateZoomEvent(typeRaw: UInt, timestamp: TimeInterval) -> Bool {
+        lastHandledZoomEventTypeRaw == typeRaw
+            && abs(lastHandledZoomEventTimestamp - timestamp) < 1e-6
+    }
+
+    private func handleMonitoredZoomOrScrollEvent(_ event: NSEvent, source: String) -> Bool {
+        guard !panelsByID.isEmpty else { return false }
+
+        let isLocal = (source == "local")
+        let dedupTypeRaw = (event.type == .gesture)
+            ? NSEvent.EventType.magnify.rawValue
+            : event.type.rawValue
+        if isDuplicateZoomEvent(typeRaw: dedupTypeRaw, timestamp: event.timestamp) {
+            return isLocal
+        }
+
+        let mouseLocation = NSEvent.mouseLocation
+        guard let targetPanel = targetPinPanelForPointerEvent(
+            at: mouseLocation,
+            eventWindow: isLocal ? event.window : nil
+        ) else {
+            return false
+        }
+
+        let handled: Bool
+        switch event.type {
+        case .magnify:
+            handled = targetPanel.handleMagnifyEvent(event, anchorGlobalPoint: mouseLocation)
+        case .smartMagnify:
+            handled = targetPanel.handleSmartMagnifyEvent(event, anchorGlobalPoint: mouseLocation)
+        case .scrollWheel:
+            handled = targetPanel.handleScrollWheelEvent(event, anchorGlobalPoint: mouseLocation)
+        case .gesture:
+            if let cgEvent = event.cgEvent,
+               let rawMagnify = Self.extractRawGestureMagnification(
+                typeRawValue: cgEvent.type.rawValue,
+                cgEvent: cgEvent
+               ),
+               let factor = PinZoomGestureMath.magnificationZoomFactor(
+                magnification: rawMagnify.delta,
+                isCancelled: rawMagnify.isCancelled
+               ) {
+                pinPanel(targetPanel, didScrollZoomBy: factor, anchorGlobalPoint: mouseLocation)
+                handled = true
+            } else {
+                handled = false
+            }
+        default:
+            handled = false
+        }
+
+        if handled {
+            lastHandledZoomEventTypeRaw = dedupTypeRaw
+            lastHandledZoomEventTimestamp = event.timestamp
+            Self.zoomLogger.debug(
+                "Handled pin zoom/scroll via \(source, privacy: .public) type=\(event.type.rawValue)"
+            )
+        }
+        return handled
+    }
+
+    private func targetPinPanelForPointerEvent(
+        at globalPoint: CGPoint,
+        eventWindow: NSWindow?
+    ) -> PinPanel? {
+        guard globalPoint.x.isFinite, globalPoint.y.isFinite else { return nil }
+
+        let hitWindowNumber = NSWindow.windowNumber(
+            at: globalPoint,
+            belowWindowWithWindowNumber: 0
+        )
+
+        if hitWindowNumber > 0 {
+            for (id, panel) in panelsByID where panel.windowNumber == hitWindowNumber {
+                guard !panel.isCurrentlyEditing,
+                      let item = store.pin(for: id),
+                      !item.isClickThrough else {
+                    return nil
+                }
+                return panel
+            }
+            return nil
+        }
+
+        if let panel = eventWindow as? PinPanel,
+           panelsByID[panel.pinID] === panel,
+           !panel.isCurrentlyEditing,
+           let item = store.pin(for: panel.pinID),
+           !item.isClickThrough,
+           panel.frame.contains(globalPoint) {
+            return panel
+        }
+
+        return nil
     }
 
     private static func isDarkAppearance() -> Bool {
