@@ -10,6 +10,54 @@ internal enum PinScrollGestureAction: Equatable, Sendable {
     case opacity(delta: CGFloat)
 }
 
+internal struct PinScrollMomentumFilter: Sendable {
+    static let initialMomentumWindowSeconds: TimeInterval = 0.75
+    static let consecutiveMomentumGapSeconds: TimeInterval = 0.35
+
+    private var lastTouchPhaseTimestamp: TimeInterval = -.greatestFiniteMagnitude
+    private var isSuppressingMomentum: Bool = false
+    private var lastMomentumTimestamp: TimeInterval = -.greatestFiniteMagnitude
+
+    mutating func shouldIgnoreMomentum(
+        hasPreciseScrollingDeltas: Bool,
+        hasTouchPhase: Bool,
+        hasMomentumPhase: Bool,
+        momentumEndedOrCancelled: Bool,
+        timestamp: TimeInterval
+    ) -> Bool {
+        guard hasPreciseScrollingDeltas, timestamp.isFinite else {
+            isSuppressingMomentum = false
+            return false
+        }
+
+        if hasTouchPhase {
+            lastTouchPhaseTimestamp = timestamp
+            isSuppressingMomentum = false
+            return false
+        }
+
+        guard hasMomentumPhase else {
+            isSuppressingMomentum = false
+            return false
+        }
+
+        let followsTouchPhase = (timestamp - lastTouchPhaseTimestamp) >= 0
+            && (timestamp - lastTouchPhaseTimestamp) < Self.initialMomentumWindowSeconds
+        let continuesSuppressedCoast = isSuppressingMomentum
+            && (timestamp - lastMomentumTimestamp) >= 0
+            && (timestamp - lastMomentumTimestamp) < Self.consecutiveMomentumGapSeconds
+
+        if followsTouchPhase || continuesSuppressedCoast {
+            lastMomentumTimestamp = timestamp
+            isSuppressingMomentum = !momentumEndedOrCancelled
+            return true
+        }
+
+        isSuppressingMomentum = false
+        return false
+    }
+}
+
 internal enum PinZoomGestureMath {
     static let discreteZoomStep: CGFloat = 1.10
     static let discreteOpacityStep: CGFloat = 0.05
@@ -203,6 +251,27 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
         pinContentView.showZoomIndicator(zoom: zoom)
     }
 
+    /// Lightweight 60–120 Hz fast path for pin zoom updates: skips edit-mode exit,
+    /// deep document comparisons, and redundant layer style updates.
+    func applyZoom(item: PinItem) {
+        let targetFrame = item.lastFrameOnScreen.standardized
+        if targetFrame.width.isFinite, targetFrame.height.isFinite,
+           targetFrame.width > 0, targetFrame.height > 0 {
+            lastLogicalSize = targetFrame.size
+            setFrame(targetFrame, display: false)
+        }
+        pinContentView.updateZoomMetadata(item: item)
+        pinContentView.showZoomIndicator(zoom: item.zoom)
+        scheduleDebouncedShadowInvalidation()
+    }
+
+    /// Lightweight 60–120 Hz fast path for opacity updates: changes `alphaValue` only
+    /// without resizing the window, re-syncing layers, or invalidating window shadow.
+    func applyOpacity(item: PinItem) {
+        alphaValue = item.opacity
+        pinContentView.updateOpacityMetadata(item: item)
+    }
+
     @discardableResult
     func handleScrollWheelEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint = NSEvent.mouseLocation) -> Bool {
         pinContentView.handleScrollWheelEvent(event, anchorGlobalPoint: anchorGlobalPoint)
@@ -229,10 +298,16 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
         if targetFrame.width.isFinite, targetFrame.height.isFinite,
            targetFrame.width > 0, targetFrame.height > 0 {
             lastLogicalSize = targetFrame.size
-            setFrame(targetFrame, display: true)
+            if frame != targetFrame {
+                setFrame(targetFrame, display: true)
+            }
         }
-        alphaValue = item.opacity
-        ignoresMouseEvents = item.isClickThrough
+        if alphaValue != item.opacity {
+            alphaValue = item.opacity
+        }
+        if ignoresMouseEvents != item.isClickThrough {
+            ignoresMouseEvents = item.isClickThrough
+        }
 
         if effectiveItem.isEditing {
             pinContentView.update(item: effectiveItem)
@@ -312,6 +387,10 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
 
     @discardableResult
     private func exitEditMode(commitAndSync: Bool) -> CanvasDocument? {
+        guard annotationCanvasView != nil || toolbarPanel != nil else {
+            return nil
+        }
+
         var finalDocument: CanvasDocument?
 
         if let canvasView = annotationCanvasView {
@@ -491,8 +570,9 @@ final class PinContentView: NSView {
     private var zoomBadgeHideTask: Task<Void, Never>?
     private var zoomBadgeToken: UInt64 = 0
     private var zoomBadgeText: String = ""
+    private var zoomBadgeMeasuredWidth: CGFloat = 0
     private var isZoomBadgeVisible: Bool = false
-    private var lastTrackpadScrollPhaseTimestamp: TimeInterval = -.greatestFiniteMagnitude
+    private var momentumFilter = PinScrollMomentumFilter()
 
     private let clipLayer = CALayer()
     private let imageLayer = CALayer()
@@ -564,6 +644,14 @@ final class PinContentView: NSView {
         syncLayers()
     }
 
+    func updateZoomMetadata(item: PinItem) {
+        self.item = item
+    }
+
+    func updateOpacityMetadata(item: PinItem) {
+        self.item = item
+    }
+
     func syncBackingProperties() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         CATransaction.begin()
@@ -581,7 +669,13 @@ final class PinContentView: NSView {
         }
 
         let percent = max(1, Int((zoom * 100.0).rounded()))
-        zoomBadgeText = "\(percent)%"
+        let nextText = "\(percent)%"
+        if nextText != zoomBadgeText {
+            zoomBadgeText = nextText
+            zoomBadgeMeasuredWidth = ceil(
+                (nextText as NSString).size(withAttributes: [.font: Self.zoomBadgeFont]).width
+            )
+        }
         isZoomBadgeVisible = true
         zoomBadgeToken &+= 1
         let token = zoomBadgeToken
@@ -589,7 +683,9 @@ final class PinContentView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         zoomBadgeLayer.removeAllAnimations()
-        zoomBadgeTextLayer.string = zoomBadgeText
+        if zoomBadgeTextLayer.string as? String != zoomBadgeText {
+            zoomBadgeTextLayer.string = zoomBadgeText
+        }
         zoomBadgeLayer.opacity = 1.0
         applyZoomBadgeGeometryInCurrentTransaction()
         CATransaction.commit()
@@ -776,10 +872,7 @@ final class PinContentView: NSView {
         }
 
         let currentBounds = bounds
-        let measuredWidth = ceil(
-            (zoomBadgeText as NSString).size(withAttributes: [.font: Self.zoomBadgeFont]).width
-        )
-        let badgeWidth = max(38.0, measuredWidth + 14.0)
+        let badgeWidth = max(38.0, zoomBadgeMeasuredWidth + 14.0)
         let badgeHeight = Self.zoomBadgeHeight
         let inset = Self.zoomBadgeInset
 
@@ -842,7 +935,7 @@ final class PinContentView: NSView {
               let panel = pinPanel,
               let app,
               (app.keyWindow as? PinPanel)?.isCurrentlyEditing != true,
-              app.isActive || app.keyWindow is PinPanel else {
+              (app.keyWindow == nil && app.isActive) || app.keyWindow is PinPanel else {
             return
         }
         panel.makeKey()
@@ -898,16 +991,13 @@ final class PinContentView: NSView {
     func handleScrollWheelEvent(_ event: NSEvent, anchorGlobalPoint: CGPoint) -> Bool {
         guard !item.isEditing, let panel = pinPanel else { return false }
 
-        if event.hasPreciseScrollingDeltas, !event.phase.isEmpty {
-            lastTrackpadScrollPhaseTimestamp = event.timestamp
-        }
-
-        // Only ignore momentum coasting that follows a real trackpad touch phase;
-        // third-party smooth-scroll mouse drivers may set momentumPhase with an empty phase.
-        let isTrackpadMomentum = !event.momentumPhase.isEmpty
-            && event.phase.isEmpty
-            && (event.timestamp - lastTrackpadScrollPhaseTimestamp) >= 0
-            && (event.timestamp - lastTrackpadScrollPhaseTimestamp) < 0.75
+        let isTrackpadMomentum = momentumFilter.shouldIgnoreMomentum(
+            hasPreciseScrollingDeltas: event.hasPreciseScrollingDeltas,
+            hasTouchPhase: !event.phase.isEmpty,
+            hasMomentumPhase: !event.momentumPhase.isEmpty,
+            momentumEndedOrCancelled: event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled),
+            timestamp: event.timestamp
+        )
 
         let modifiers = event.modifierFlags.intersection(Self.chordModifierMask)
         let isOpacityGesture = modifiers.contains(.command) || modifiers.contains(.shift)
@@ -989,7 +1079,7 @@ final class PinContentView: NSView {
     }
 
     private func handleZoomShortcut(chars: String, modifiers: NSEvent.ModifierFlags, panel: PinPanel) -> Bool {
-        guard !item.isCollapsed else { return false }
+        guard !item.isEditing, !item.isCollapsed else { return false }
         let isPlainOrCommand = modifiers.isEmpty || modifiers == .command
         let isZoomInShortcut = (chars == "=" || chars == "+")
             && (isPlainOrCommand || modifiers == .shift || modifiers == [.command, .shift])
@@ -1042,7 +1132,7 @@ final class PinContentView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard let panel = pinPanel else {
+        guard !item.isEditing, let panel = pinPanel else {
             super.keyDown(with: event)
             return
         }
@@ -1082,7 +1172,7 @@ final class PinContentView: NSView {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        guard let panel = pinPanel else { return }
+        guard !item.isEditing, let panel = pinPanel else { return }
         panel.pinDelegate?.pinPanelDidRequestClose(panel)
     }
 

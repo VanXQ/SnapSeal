@@ -10,6 +10,51 @@ import QuartzCore
 import RedactionCore
 import UniformTypeIdentifiers
 
+internal enum ZoomEventKind: Equatable, Sendable {
+    case magnify
+    case smartMagnify
+    case scrollWheel
+}
+
+internal struct ZoomEventDeduplicator: Sendable {
+    private var lastMagnifyTimestamp: TimeInterval?
+    private var lastSmartMagnifyTimestamp: TimeInterval?
+    private var lastScrollTimestamp: TimeInterval?
+
+    mutating func reset() {
+        lastMagnifyTimestamp = nil
+        lastSmartMagnifyTimestamp = nil
+        lastScrollTimestamp = nil
+    }
+
+    func isDuplicate(kind: ZoomEventKind, timestamp: TimeInterval) -> Bool {
+        guard timestamp.isFinite else { return false }
+        let last: TimeInterval?
+        switch kind {
+        case .magnify:
+            last = lastMagnifyTimestamp
+        case .smartMagnify:
+            last = lastSmartMagnifyTimestamp
+        case .scrollWheel:
+            last = lastScrollTimestamp
+        }
+        guard let last else { return false }
+        return abs(last - timestamp) < 1e-6
+    }
+
+    mutating func recordHandled(kind: ZoomEventKind, timestamp: TimeInterval) {
+        guard timestamp.isFinite else { return }
+        switch kind {
+        case .magnify:
+            lastMagnifyTimestamp = timestamp
+        case .smartMagnify:
+            lastSmartMagnifyTimestamp = timestamp
+        case .scrollWheel:
+            lastScrollTimestamp = timestamp
+        }
+    }
+}
+
 /// Manages floating desktop pins, clipboard pinning/copying, Retina PNG export, and recently-closed reopen.
 @MainActor
 public final class PinBoardController: NSObject, PinPanelDelegate {
@@ -56,8 +101,14 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         }
     }
 
+    private struct PendingMemoryClose {
+        let token: UInt64
+        let item: PinItem
+    }
+
     private var store: PinBoardStore
     private let closedPinArchiveStore: ClosedPinArchiveStore?
+    private let memoryArchiveQueue = DispatchQueue(label: "com.snapseal.closed-pins.memory", qos: .userInitiated)
     private let compositor: ImageCompositor
     private var panelsByID: [UUID: PinPanel] = [:]
     nonisolated(unsafe) private var localZoomEventMonitor: Any?
@@ -65,11 +116,12 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     nonisolated(unsafe) private var gestureEventTap: CFMachPort?
     nonisolated(unsafe) private var gestureEventRunLoopSource: CFRunLoopSource?
     nonisolated(unsafe) private var gestureTapBoxPointer: UnsafeMutableRawPointer?
-    private var lastHandledZoomEventTypeRaw: UInt?
-    private var lastHandledZoomEventTimestamp: TimeInterval = -1
+    private var zoomEventDeduplicator = ZoomEventDeduplicator()
     private var previousFrontmostAppBeforeEditing: NSRunningApplication?
     private var ocrTask: Task<Void, Never>?
     private var ocrToken: UInt64 = 0
+    private var pendingMemoryCloseToken: UInt64 = 0
+    private var pendingMemoryCloseItems: [PendingMemoryClose] = []
     private var inFlightArchiveCount: Int = 0
     private var inFlightSaveCount: Int = 0
     private var archiveDrainWaiters: [CheckedContinuation<Void, Never>] = []
@@ -83,7 +135,11 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     public var closedHistoryCount: Int {
-        closedPinArchiveStore?.count() ?? store.closedHistoryCount
+        if let archiveStore = closedPinArchiveStore {
+            return archiveStore.cachedCount()
+        }
+        let total = store.closedHistoryCount + pendingMemoryCloseItems.count
+        return store.maxClosedHistory > 0 ? min(store.maxClosedHistory, total) : 0
     }
 
     public var canReopenClosedPin: Bool {
@@ -159,7 +215,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     public var closedHistoryBytes: Int {
-        closedPinArchiveStore?.totalStoredBytes() ?? store.closedHistoryBytes
+        closedPinArchiveStore?.cachedTotalStoredBytes() ?? store.closedHistoryBytes
     }
 
     public func waitForInFlightArchives() async {
@@ -229,6 +285,8 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
                 }
             }
             reopenedItem = materialized
+        } else if let pending = pendingMemoryCloseItems.popLast() {
+            reopenedItem = store.addRestoredPin(pending.item)
         } else {
             reopenedItem = store.reopenLastClosed()
         }
@@ -552,8 +610,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             factor: factor,
             anchorGlobalPoint: anchorGlobalPoint
         ) {
-            panel.apply(item: updated)
-            panel.showZoomIndicator(zoom: updated.zoom)
+            panel.applyZoom(item: updated)
         }
     }
 
@@ -563,14 +620,13 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             zoom: 1.0,
             anchorGlobalPoint: anchorGlobalPoint
         ) {
-            panel.apply(item: updated)
-            panel.showZoomIndicator(zoom: updated.zoom)
+            panel.applyZoom(item: updated)
         }
     }
 
     func pinPanel(_ panel: PinPanel, didAdjustOpacityBy delta: CGFloat) {
         if let updated = store.adjustOpacity(id: panel.pinID, delta: delta) {
-            panel.apply(item: updated)
+            panel.applyOpacity(item: updated)
         }
     }
 
@@ -710,7 +766,10 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         ocrTask = Task { @MainActor [weak self] in
             do {
                 let result = try await recognizer(composited)
-                guard let self, !Task.isCancelled, self.ocrToken == token else { return }
+                guard let self, !Task.isCancelled, self.ocrToken == token else {
+                    onComplete?(false)
+                    return
+                }
                 self.ocrTask = nil
                 self.onStateDidChange?()
                 if !result.fullText.isEmpty {
@@ -724,10 +783,16 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
                 }
                 onComplete?(true)
             } catch is CancellationError {
-                // Superseded or cancelled OCR request.
+                if let self, self.ocrToken == token {
+                    self.ocrTask = nil
+                    self.onStateDidChange?()
+                }
                 onComplete?(false)
             } catch {
-                guard let self, !Task.isCancelled, self.ocrToken == token else { return }
+                guard let self, !Task.isCancelled, self.ocrToken == token else {
+                    onComplete?(false)
+                    return
+                }
                 self.ocrTask = nil
                 self.onStateDidChange?()
                 self.onShowHUDMessage?("OCR failed", "exclamationmark.triangle")
@@ -746,11 +811,11 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     }
 
     func pinPanelDidRequestClose(_ panel: PinPanel) {
-        _ = closePin(id: panel.pinID)
+        _ = closePin(id: panel.pinID, compressInBackground: true)
     }
 
     @discardableResult
-    internal func closePin(id: UUID) -> PinItem? {
+    internal func closePin(id: UUID, compressInBackground: Bool = false) -> PinItem? {
         let wasEditing = hasEditingPin
         if let panel = panelsByID.removeValue(forKey: id) {
             panel.commitActiveInlineTextIfNeeded()
@@ -761,7 +826,19 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             panel.close()
         }
         teardownZoomEventMonitorsIfNeeded()
-        let removed = store.closePin(id: id)
+
+        let shouldCompressMemoryAsync = (closedPinArchiveStore == nil)
+            && compressInBackground
+            && store.maxClosedHistory > 0
+            && store.maxClosedHistoryBytes > 0
+
+        let removed: PinItem?
+        if closedPinArchiveStore != nil || shouldCompressMemoryAsync {
+            removed = store.removeActivePin(id: id)
+        } else {
+            removed = store.closePin(id: id)
+        }
+
         syncAppActivationForEditingTransition(wasEditing: wasEditing)
 
         if store.activePins.isEmpty {
@@ -771,25 +848,49 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
         if let removed, let archiveStore = closedPinArchiveStore {
             inFlightArchiveCount += 1
+            onStateDidChange?()
             archiveStore.pushAsync(item: removed) { [weak self] in
                 Task { @MainActor [weak self] in
+                    self?.completeBackgroundArchive()
+                }
+            }
+        } else if let removed, shouldCompressMemoryAsync {
+            pendingMemoryCloseToken &+= 1
+            let token = pendingMemoryCloseToken
+            pendingMemoryCloseItems.append(PendingMemoryClose(token: token, item: removed))
+            inFlightArchiveCount += 1
+            onStateDidChange?()
+
+            memoryArchiveQueue.async { [weak self] in
+                let record = ClosedPinRecord.compress(from: removed)
+                Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.inFlightArchiveCount = max(0, self.inFlightArchiveCount - 1)
-                    if self.inFlightArchiveCount == 0 {
-                        let waiters = self.archiveDrainWaiters
-                        self.archiveDrainWaiters.removeAll()
-                        for waiter in waiters {
-                            waiter.resume()
+                    if let idx = self.pendingMemoryCloseItems.firstIndex(where: { $0.token == token }) {
+                        self.pendingMemoryCloseItems.remove(at: idx)
+                        if let record {
+                            self.store.appendClosedRecord(record)
                         }
                     }
-                    self.onStateDidChange?()
-                    malloc_zone_pressure_relief(nil, 0)
+                    self.completeBackgroundArchive()
                 }
             }
         } else {
             onStateDidChange?()
         }
         return removed
+    }
+
+    private func completeBackgroundArchive() {
+        inFlightArchiveCount = max(0, inFlightArchiveCount - 1)
+        if inFlightArchiveCount == 0 {
+            let waiters = archiveDrainWaiters
+            archiveDrainWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+        onStateDidChange?()
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     // MARK: - Private Helpers
@@ -869,12 +970,15 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
                 return Unmanaged.passUnretained(cgEvent)
             }
             let tapBox = Unmanaged<GestureTapBox>.fromOpaque(refcon).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if type == .tapDisabledByTimeout {
                 MainActor.assumeIsolated {
                     if let tap = tapBox.tap {
                         CGEvent.tapEnable(tap: tap, enable: true)
                     }
                 }
+                return Unmanaged.passUnretained(cgEvent)
+            }
+            if type == .tapDisabledByUserInput {
                 return Unmanaged.passUnretained(cgEvent)
             }
 
@@ -927,8 +1031,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         gestureEventRunLoopSource = nil
         gestureTapBoxPointer = nil
         cleanup.removeAllOnMainThread()
-        lastHandledZoomEventTypeRaw = nil
-        lastHandledZoomEventTimestamp = -1
+        zoomEventDeduplicator.reset()
     }
 
     internal nonisolated static func extractRawGestureMagnification(
@@ -968,15 +1071,15 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         }
 
         let timestampSeconds = Double(cgEvent.timestamp) / 1_000_000_000.0
-        let magnifyTypeRaw = NSEvent.EventType.magnify.rawValue
-        if isDuplicateZoomEvent(typeRaw: magnifyTypeRaw, timestamp: timestampSeconds) {
+        if zoomEventDeduplicator.isDuplicate(kind: .magnify, timestamp: timestampSeconds) {
             return
         }
 
         let mouseLocation = NSEvent.mouseLocation
         guard let targetPanel = targetPinPanelForPointerEvent(
             at: mouseLocation,
-            eventWindow: nil
+            eventWindow: nil,
+            requiresExpanded: true
         ) else {
             return
         }
@@ -988,75 +1091,109 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             return
         }
 
-        lastHandledZoomEventTypeRaw = magnifyTypeRaw
-        lastHandledZoomEventTimestamp = timestampSeconds
+        zoomEventDeduplicator.recordHandled(kind: .magnify, timestamp: timestampSeconds)
         pinPanel(targetPanel, didScrollZoomBy: factor, anchorGlobalPoint: mouseLocation)
-    }
-
-    private func isDuplicateZoomEvent(typeRaw: UInt, timestamp: TimeInterval) -> Bool {
-        lastHandledZoomEventTypeRaw == typeRaw
-            && abs(lastHandledZoomEventTimestamp - timestamp) < 1e-6
     }
 
     private func handleMonitoredZoomOrScrollEvent(_ event: NSEvent, source: String) -> Bool {
         guard !panelsByID.isEmpty else { return false }
 
         let isLocal = (source == "local")
-        let dedupTypeRaw = (event.type == .gesture)
-            ? NSEvent.EventType.magnify.rawValue
-            : event.type.rawValue
-        if isDuplicateZoomEvent(typeRaw: dedupTypeRaw, timestamp: event.timestamp) {
-            return isLocal
-        }
-
         let mouseLocation = NSEvent.mouseLocation
-        guard let targetPanel = targetPinPanelForPointerEvent(
-            at: mouseLocation,
-            eventWindow: isLocal ? event.window : nil
-        ) else {
-            return false
-        }
 
-        let handled: Bool
         switch event.type {
         case .magnify:
-            handled = targetPanel.handleMagnifyEvent(event, anchorGlobalPoint: mouseLocation)
+            if zoomEventDeduplicator.isDuplicate(kind: .magnify, timestamp: event.timestamp) {
+                return isLocal
+            }
+            guard let targetPanel = targetPinPanelForPointerEvent(
+                at: mouseLocation,
+                eventWindow: isLocal ? event.window : nil,
+                requiresExpanded: true
+            ) else {
+                return false
+            }
+            let handled = targetPanel.handleMagnifyEvent(event, anchorGlobalPoint: mouseLocation)
+            if handled {
+                zoomEventDeduplicator.recordHandled(kind: .magnify, timestamp: event.timestamp)
+                Self.zoomLogger.debug("Handled pin zoom/scroll via \(source, privacy: .public) type=\(event.type.rawValue)")
+            }
+            return handled
+
         case .smartMagnify:
-            handled = targetPanel.handleSmartMagnifyEvent(event, anchorGlobalPoint: mouseLocation)
+            if zoomEventDeduplicator.isDuplicate(kind: .smartMagnify, timestamp: event.timestamp) {
+                return isLocal
+            }
+            guard let targetPanel = targetPinPanelForPointerEvent(
+                at: mouseLocation,
+                eventWindow: isLocal ? event.window : nil,
+                requiresExpanded: true
+            ) else {
+                return false
+            }
+            let handled = targetPanel.handleSmartMagnifyEvent(event, anchorGlobalPoint: mouseLocation)
+            if handled {
+                zoomEventDeduplicator.recordHandled(kind: .smartMagnify, timestamp: event.timestamp)
+                Self.zoomLogger.debug("Handled pin zoom/scroll via \(source, privacy: .public) type=\(event.type.rawValue)")
+            }
+            return handled
+
         case .scrollWheel:
-            handled = targetPanel.handleScrollWheelEvent(event, anchorGlobalPoint: mouseLocation)
+            if zoomEventDeduplicator.isDuplicate(kind: .scrollWheel, timestamp: event.timestamp) {
+                return isLocal
+            }
+            guard let targetPanel = targetPinPanelForPointerEvent(
+                at: mouseLocation,
+                eventWindow: isLocal ? event.window : nil,
+                requiresExpanded: false
+            ) else {
+                return false
+            }
+            let handled = targetPanel.handleScrollWheelEvent(event, anchorGlobalPoint: mouseLocation)
+            if handled {
+                zoomEventDeduplicator.recordHandled(kind: .scrollWheel, timestamp: event.timestamp)
+                Self.zoomLogger.debug("Handled pin zoom/scroll via \(source, privacy: .public) type=\(event.type.rawValue)")
+            }
+            return handled
+
         case .gesture:
-            if let cgEvent = event.cgEvent,
-               let rawMagnify = Self.extractRawGestureMagnification(
-                typeRawValue: cgEvent.type.rawValue,
-                cgEvent: cgEvent
-               ),
-               let factor = PinZoomGestureMath.magnificationZoomFactor(
+            // Validate HID zoom subtype BEFORE deduplication or consuming so non-zoom
+            // gestures (rotate/swipe) are never accidentally swallowed.
+            guard let cgEvent = event.cgEvent,
+                  let rawMagnify = Self.extractRawGestureMagnification(
+                    typeRawValue: cgEvent.type.rawValue,
+                    cgEvent: cgEvent
+                  ) else {
+                return false
+            }
+            if zoomEventDeduplicator.isDuplicate(kind: .magnify, timestamp: event.timestamp) {
+                return isLocal
+            }
+            guard let targetPanel = targetPinPanelForPointerEvent(
+                at: mouseLocation,
+                eventWindow: isLocal ? event.window : nil,
+                requiresExpanded: true
+            ),
+            let factor = PinZoomGestureMath.magnificationZoomFactor(
                 magnification: rawMagnify.delta,
                 isCancelled: rawMagnify.isCancelled
-               ) {
-                pinPanel(targetPanel, didScrollZoomBy: factor, anchorGlobalPoint: mouseLocation)
-                handled = true
-            } else {
-                handled = false
+            ) else {
+                return false
             }
-        default:
-            handled = false
-        }
+            zoomEventDeduplicator.recordHandled(kind: .magnify, timestamp: event.timestamp)
+            pinPanel(targetPanel, didScrollZoomBy: factor, anchorGlobalPoint: mouseLocation)
+            Self.zoomLogger.debug("Handled pin zoom/scroll via \(source, privacy: .public) type=\(event.type.rawValue)")
+            return true
 
-        if handled {
-            lastHandledZoomEventTypeRaw = dedupTypeRaw
-            lastHandledZoomEventTimestamp = event.timestamp
-            Self.zoomLogger.debug(
-                "Handled pin zoom/scroll via \(source, privacy: .public) type=\(event.type.rawValue)"
-            )
+        default:
+            return false
         }
-        return handled
     }
 
     private func targetPinPanelForPointerEvent(
         at globalPoint: CGPoint,
-        eventWindow: NSWindow?
+        eventWindow: NSWindow?,
+        requiresExpanded: Bool
     ) -> PinPanel? {
         guard globalPoint.x.isFinite, globalPoint.y.isFinite else { return nil }
 
@@ -1069,7 +1206,8 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             for (id, panel) in panelsByID where panel.windowNumber == hitWindowNumber {
                 guard !panel.isCurrentlyEditing,
                       let item = store.pin(for: id),
-                      !item.isClickThrough else {
+                      !item.isClickThrough,
+                      (!requiresExpanded || !item.isCollapsed) else {
                     return nil
                 }
                 return panel
@@ -1082,6 +1220,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
            !panel.isCurrentlyEditing,
            let item = store.pin(for: panel.pinID),
            !item.isClickThrough,
+           (!requiresExpanded || !item.isCollapsed),
            panel.frame.contains(globalPoint) {
             return panel
         }

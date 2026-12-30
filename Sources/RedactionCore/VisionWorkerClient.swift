@@ -211,26 +211,26 @@ internal final class VisionWorkerClient: Sendable {
         config: RedactionConfig
     ) async throws -> [RedactionCandidate] {
         try Task.checkCancellation()
-        let scanCGImage = VisionOCRService.downscaledForScanning(backingStore)
-        guard let (rgbaData, bytesPerRow) = VisionWorkerCodec.extractPremultipliedRGBABytes(
-            from: scanCGImage
+        guard let extracted = VisionWorkerCodec.extractPremultipliedRGBABytes(
+            from: backingStore.cgImage,
+            maxEdge: VisionOCRService.defaultScanMaxEdge
         ) else {
             throw VisionWorkerError.invalidImageData
         }
 
         let header = VisionWorkerRequestHeader(
             op: .scanRedaction,
-            width: scanCGImage.width,
-            height: scanCGImage.height,
+            width: extracted.width,
+            height: extracted.height,
             scaleFactor: Double(backingStore.scaleFactor),
-            bytesPerRow: bytesPerRow,
+            bytesPerRow: extracted.bytesPerRow,
             config: config,
-            byteLength: rgbaData.count,
+            byteLength: extracted.data.count,
             originalWidth: backingStore.cgImage.width,
             originalHeight: backingStore.cgImage.height
         )
 
-        let response = try await sendRequest(header: header, payload: rgbaData)
+        let response = try await sendRequest(header: header, payload: extracted.data)
         guard response.ok, let dtos = response.candidates else {
             throw VisionWorkerError.workerFailed(response.error ?? "Missing redaction candidates.")
         }

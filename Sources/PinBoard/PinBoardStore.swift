@@ -167,8 +167,12 @@ public struct PinBoardStore: Sendable {
         let clampedZoom = min(PinItem.maxZoom, max(PinItem.minZoom, targetZoom))
         let minW = min(PinItem.minVisibleDimension, baseSize.width)
         let minH = min(PinItem.minVisibleDimension, baseSize.height)
-        let newWidth = max(minW, baseSize.width * clampedZoom)
-        let newHeight = max(minH, baseSize.height * clampedZoom)
+        let minZoomForWidth = minW / baseSize.width
+        let minZoomForHeight = minH / baseSize.height
+        let effectiveMinZoom = min(1.0, max(PinItem.minZoom, max(minZoomForWidth, minZoomForHeight)))
+        let effectiveZoom = min(PinItem.maxZoom, max(effectiveMinZoom, clampedZoom))
+        let newWidth = baseSize.width * effectiveZoom
+        let newHeight = baseSize.height * effectiveZoom
         guard newWidth.isFinite, newHeight.isFinite, newWidth > 0, newHeight > 0 else {
             return nil
         }
@@ -181,7 +185,7 @@ public struct PinBoardStore: Sendable {
             return nil
         }
 
-        activePins[index].zoom = clampedZoom
+        activePins[index].zoom = effectiveZoom
         activePins[index].lastFrameOnScreen = CGRect(
             x: newOriginX,
             y: newOriginY,
@@ -250,21 +254,40 @@ public struct PinBoardStore: Sendable {
 
     @discardableResult
     public mutating func closePin(id: UUID) -> PinItem? {
+        guard let removed = removeActivePin(id: id) else {
+            return nil
+        }
+
+        if maxClosedHistory > 0,
+           maxClosedHistoryBytes > 0,
+           let record = ClosedPinRecord.compress(from: removed) {
+            appendClosedRecord(record)
+        }
+        return removed
+    }
+
+    /// Removes an active pin without synchronously encoding its PNG history record,
+    /// allowing callers to compress `ClosedPinRecord` off `@MainActor` and append it later.
+    @discardableResult
+    public mutating func removeActivePin(id: UUID) -> PinItem? {
         guard let index = indexOfPin(id: id) else {
             return nil
         }
         var removed = activePins.remove(at: index)
         removed.isClickThrough = false
         removed.isEditing = false
-
-        if maxClosedHistory > 0,
-           maxClosedHistoryBytes > 0,
-           let record = ClosedPinRecord.compress(from: removed),
-           record.pngData.count <= maxClosedHistoryBytes {
-            closedHistory.append(record)
-            enforceClosedHistoryBounds()
-        }
         return removed
+    }
+
+    /// Appends a pre-compressed closed-pin record to the bounded LIFO memory history.
+    public mutating func appendClosedRecord(_ record: ClosedPinRecord) {
+        guard maxClosedHistory > 0,
+              maxClosedHistoryBytes > 0,
+              record.pngData.count <= maxClosedHistoryBytes else {
+            return
+        }
+        closedHistory.append(record)
+        enforceClosedHistoryBounds()
     }
 
     @discardableResult

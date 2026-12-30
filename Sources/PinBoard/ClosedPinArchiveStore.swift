@@ -114,7 +114,14 @@ public final class ClosedPinArchiveStore: Sendable {
     public let maxEntries: Int
     public let maxTotalBytes: Int
 
+    private struct CachedStats {
+        var isLoaded: Bool = false
+        var count: Int = 0
+        var totalBytes: Int = 0
+    }
+
     private let lock = OSAllocatedUnfairLock()
+    private let statsLock = OSAllocatedUnfairLock<CachedStats>(initialState: CachedStats())
     private let writeQueue: DispatchQueue
     private let writeQueueKey = DispatchSpecificKey<UInt8>()
 
@@ -174,14 +181,47 @@ public final class ClosedPinArchiveStore: Sendable {
     public func count() -> Int {
         drainPendingWrites()
         return lock.withLock {
-            scanEntriesLocked().entries.count
+            let entries = scanEntriesLocked().entries
+            let totalBytes = entries.reduce(0) { $0 + $1.totalBytes }
+            updateCachedStats(count: entries.count, totalBytes: totalBytes)
+            return entries.count
         }
     }
 
     public func totalStoredBytes() -> Int {
         drainPendingWrites()
         return lock.withLock {
-            scanEntriesLocked().entries.reduce(0) { $0 + $1.totalBytes }
+            let entries = scanEntriesLocked().entries
+            let totalBytes = entries.reduce(0) { $0 + $1.totalBytes }
+            updateCachedStats(count: entries.count, totalBytes: totalBytes)
+            return totalBytes
+        }
+    }
+
+    /// Non-blocking snapshot of archived entry count for UI state updates on `@MainActor`.
+    /// Never stalls on `writeQueue.sync` or repeated directory scans once initialized.
+    public func cachedCount() -> Int {
+        if let cached = statsLock.withLock({ $0.isLoaded ? $0.count : nil }) {
+            return cached
+        }
+        return lock.withLock {
+            let entries = scanEntriesLocked().entries
+            let totalBytes = entries.reduce(0) { $0 + $1.totalBytes }
+            updateCachedStats(count: entries.count, totalBytes: totalBytes)
+            return entries.count
+        }
+    }
+
+    /// Non-blocking snapshot of archived bytes for UI state queries.
+    public func cachedTotalStoredBytes() -> Int {
+        if let cached = statsLock.withLock({ $0.isLoaded ? $0.totalBytes : nil }) {
+            return cached
+        }
+        return lock.withLock {
+            let entries = scanEntriesLocked().entries
+            let totalBytes = entries.reduce(0) { $0 + $1.totalBytes }
+            updateCachedStats(count: entries.count, totalBytes: totalBytes)
+            return totalBytes
         }
     }
 
@@ -203,6 +243,15 @@ public final class ClosedPinArchiveStore: Sendable {
         drainPendingWrites()
         lock.withLock {
             try? FileManager.default.removeItem(at: directoryURL)
+            updateCachedStats(count: 0, totalBytes: 0)
+        }
+    }
+
+    private func updateCachedStats(count: Int, totalBytes: Int) {
+        statsLock.withLock { stats in
+            stats.isLoaded = true
+            stats.count = max(0, count)
+            stats.totalBytes = max(0, totalBytes)
         }
     }
 
@@ -274,16 +323,19 @@ public final class ClosedPinArchiveStore: Sendable {
         for orphan in scan.orphanFiles {
             try? FileManager.default.removeItem(at: orphan)
         }
+
+        updateCachedStats(count: entries.count, totalBytes: totalBytes)
     }
 
     private func popLatestLocked() -> ClosedPinRecord? {
-        let entries = scanEntriesLocked().entries
-        guard !entries.isEmpty else {
+        var remaining = scanEntriesLocked().entries
+        guard !remaining.isEmpty else {
+            updateCachedStats(count: 0, totalBytes: 0)
             return nil
         }
 
         let decoder = JSONDecoder()
-        for entry in entries.reversed() {
+        while let entry = remaining.popLast() {
             let pngData = try? Data(contentsOf: entry.pngURL)
             let jsonData = try? Data(contentsOf: entry.jsonURL)
 
@@ -296,6 +348,8 @@ public final class ClosedPinArchiveStore: Sendable {
                 continue
             }
 
+            let remainingBytes = remaining.reduce(0) { $0 + $1.totalBytes }
+            updateCachedStats(count: remaining.count, totalBytes: remainingBytes)
             return ClosedPinRecord(
                 id: metadata.id,
                 pngData: pngData,
@@ -308,6 +362,7 @@ public final class ClosedPinArchiveStore: Sendable {
                 isCollapsed: metadata.isCollapsed
             )
         }
+        updateCachedStats(count: 0, totalBytes: 0)
         return nil
     }
 

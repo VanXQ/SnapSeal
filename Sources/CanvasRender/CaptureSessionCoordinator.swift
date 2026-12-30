@@ -107,7 +107,15 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
                 self.pendingExcludedWindowIDs.removeAll()
                 self.finalizeProgressiveOverlays(fallbackSnapshot: snapshot)
             } catch is CancellationError {
-                // Cancelled or superseded capture session; no overlay should be presented.
+                // If cancellation originated inside the capture service rather than from a
+                // superseding cancel/restart, clean up in-flight state so idle reaping isn't blocked.
+                guard let self, self.sessionToken == token else { return }
+                self.captureTask = nil
+                self.pendingExcludedWindowIDs.removeAll()
+                self.pendingFallbackPreviousAppPID = nil
+                self.dismissOverlayWindows()
+                self.restorePreviousFrontmostAppIfNeeded()
+                self.onSessionStateChanged?()
             } catch CaptureError.screenRecordingDenied {
                 guard let self, !Task.isCancelled, self.sessionToken == token else { return }
                 self.captureTask = nil

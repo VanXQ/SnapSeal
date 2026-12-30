@@ -58,84 +58,114 @@ public enum BackgroundColorSampler {
             return nil
         }
 
-        let cropRect = CGRect(x: cropMinX, y: cropMinY, width: cropW, height: cropH)
-        guard let croppedImage = backingStore.cgImage.cropping(to: cropRect) else {
+        // Partition the exterior ring into at most 4 disjoint thin strips (O(W+H) pixels instead of O(W*H)).
+        var strips: [CGRect] = []
+        strips.reserveCapacity(4)
+        if rectMinY > cropMinY {
+            strips.append(CGRect(x: cropMinX, y: cropMinY, width: cropW, height: rectMinY - cropMinY))
+        }
+        if cropMaxY > rectMaxY {
+            strips.append(CGRect(x: cropMinX, y: rectMaxY, width: cropW, height: cropMaxY - rectMaxY))
+        }
+        let midH = rectMaxY - rectMinY
+        if midH > 0 {
+            if rectMinX > cropMinX {
+                strips.append(CGRect(x: cropMinX, y: rectMinY, width: rectMinX - cropMinX, height: midH))
+            }
+            if cropMaxX > rectMaxX {
+                strips.append(CGRect(x: rectMaxX, y: rectMinY, width: cropMaxX - rectMaxX, height: midH))
+            }
+        }
+
+        // Fallback: if pixelRect spans the full image (no exterior ring), sample its own outer edge strips.
+        if strips.isEmpty {
+            let innerMinY = min(rectMaxY, rectMinY + ring)
+            let innerMaxY = max(innerMinY, rectMaxY - ring)
+            let innerMinX = min(rectMaxX, rectMinX + ring)
+            let innerMaxX = max(innerMinX, rectMaxX - ring)
+            let rectW = rectMaxX - rectMinX
+
+            if innerMinY > rectMinY {
+                strips.append(CGRect(x: rectMinX, y: rectMinY, width: rectW, height: innerMinY - rectMinY))
+            }
+            if rectMaxY > innerMaxY {
+                strips.append(CGRect(x: rectMinX, y: innerMaxY, width: rectW, height: rectMaxY - innerMaxY))
+            }
+            let innerMidH = innerMaxY - innerMinY
+            if innerMidH > 0 {
+                if innerMinX > rectMinX {
+                    strips.append(CGRect(x: rectMinX, y: innerMinY, width: innerMinX - rectMinX, height: innerMidH))
+                }
+                if rectMaxX > innerMaxX {
+                    strips.append(CGRect(x: innerMaxX, y: innerMinY, width: rectMaxX - innerMaxX, height: innerMidH))
+                }
+            }
+        }
+
+        guard !strips.isEmpty else {
             return nil
         }
 
-        var bytes = [UInt8](repeating: 0, count: cropW * cropH * 4)
+        let maxStripBytes = strips.reduce(0) { best, strip in
+            max(best, Int(strip.width) * Int(strip.height) * 4)
+        }
+        guard maxStripBytes > 0 else {
+            return nil
+        }
+
+        var scratch = [UInt8](repeating: 0, count: maxStripBytes)
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
-        return bytes.withUnsafeMutableBytes { buffer in
-            guard let baseAddress = buffer.baseAddress,
-                  let context = CGContext(
-                      data: baseAddress,
-                      width: cropW,
-                      height: cropH,
-                      bitsPerComponent: 8,
-                      bytesPerRow: cropW * 4,
-                      space: colorSpace,
-                      bitmapInfo: bitmapInfo
-                  ) else {
-                return nil
-            }
+        var histR = [Int](repeating: 0, count: 256)
+        var histG = [Int](repeating: 0, count: 256)
+        var histB = [Int](repeating: 0, count: 256)
+        var sampleCount = 0
 
-            context.interpolationQuality = .none
-            context.draw(croppedImage, in: CGRect(x: 0, y: 0, width: cropW, height: cropH))
+        let cgImage = backingStore.cgImage
+        scratch.withUnsafeMutableBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            let pixels = baseAddress.assumingMemoryBound(to: UInt8.self)
 
-            var histR = [Int](repeating: 0, count: 256)
-            var histG = [Int](repeating: 0, count: 256)
-            var histB = [Int](repeating: 0, count: 256)
-            var sampleCount = 0
-
-            // Primary pass: sample strictly exterior border ring pixels around pixelRect.
-            for localY in 0..<cropH {
-                let globalY = cropMinY + localY
-                let rowBase = localY * cropW * 4
-                let yOutside = globalY < rectMinY || globalY >= rectMaxY
-                for localX in 0..<cropW {
-                    let globalX = cropMinX + localX
-                    let xOutside = globalX < rectMinX || globalX >= rectMaxX
-                    if xOutside || yOutside {
-                        let offset = rowBase + localX * 4
-                        histR[Int(buffer[offset])] += 1
-                        histG[Int(buffer[offset + 1])] += 1
-                        histB[Int(buffer[offset + 2])] += 1
-                        sampleCount += 1
-                    }
+            for strip in strips {
+                let sw = Int(strip.width)
+                let sh = Int(strip.height)
+                guard sw > 0, sh > 0,
+                      let stripImage = cgImage.cropping(to: strip),
+                      let context = CGContext(
+                          data: baseAddress,
+                          width: sw,
+                          height: sh,
+                          bitsPerComponent: 8,
+                          bytesPerRow: sw * 4,
+                          space: colorSpace,
+                          bitmapInfo: bitmapInfo
+                      ) else {
+                    continue
                 }
-            }
+                context.interpolationQuality = .none
+                context.draw(stripImage, in: CGRect(x: 0, y: 0, width: sw, height: sh))
 
-            // Fallback: if pixelRect spans the full image (no exterior ring), sample its own outer edge.
-            if sampleCount == 0 {
-                for localY in 0..<cropH {
-                    let globalY = cropMinY + localY
-                    let rowBase = localY * cropW * 4
-                    let onVerticalEdge = globalY < rectMinY + ring || globalY >= rectMaxY - ring
-                    for localX in 0..<cropW {
-                        let globalX = cropMinX + localX
-                        let onHorizontalEdge = globalX < rectMinX + ring || globalX >= rectMaxX - ring
-                        if onVerticalEdge || onHorizontalEdge {
-                            let offset = rowBase + localX * 4
-                            histR[Int(buffer[offset])] += 1
-                            histG[Int(buffer[offset + 1])] += 1
-                            histB[Int(buffer[offset + 2])] += 1
-                            sampleCount += 1
-                        }
-                    }
+                let pixelCount = sw * sh
+                var offset = 0
+                for _ in 0..<pixelCount {
+                    histR[Int(pixels[offset])] += 1
+                    histG[Int(pixels[offset + 1])] += 1
+                    histB[Int(pixels[offset + 2])] += 1
+                    offset += 4
                 }
+                sampleCount += pixelCount
             }
-
-            guard sampleCount > 0 else {
-                return nil
-            }
-
-            let medR = histogramMedian(histR, count: sampleCount)
-            let medG = histogramMedian(histG, count: sampleCount)
-            let medB = histogramMedian(histB, count: sampleCount)
-            return RGBAColor(red: medR / 255.0, green: medG / 255.0, blue: medB / 255.0, alpha: 1.0)
         }
+
+        guard sampleCount > 0 else {
+            return nil
+        }
+
+        let medR = histogramMedian(histR, count: sampleCount)
+        let medG = histogramMedian(histG, count: sampleCount)
+        let medB = histogramMedian(histB, count: sampleCount)
+        return RGBAColor(red: medR / 255.0, green: medG / 255.0, blue: medB / 255.0, alpha: 1.0)
     }
 
     private static func histogramMedian(_ histogram: [Int], count: Int) -> CGFloat {

@@ -30,6 +30,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
     private var inFlightSaveCount: Int = 0
     private var idleTask: Task<Void, Never>?
     private var hostExitSource: DispatchSourceProcess?
+    nonisolated(unsafe) private var wakeObserver: (any NSObjectProtocol)?
     private var lastSentSnapshot: SessionStateSnapshot?
     private var lastHandledCommandSeq: UInt64 = 0
     private var isShuttingDown = false
@@ -102,6 +103,13 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
         sendEvent(.ready(pid: Int32(getpid()), state: initialSnapshot))
 
         startIPCReaderLoop()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            DisplayCaptureService.invalidateDisplayCache()
+        }
         reevaluateIdleWatchdog()
     }
 
@@ -394,6 +402,10 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
         cancelIdleWatchdog()
         hostExitSource?.cancel()
         hostExitSource = nil
+        if let observer = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            wakeObserver = nil
+        }
 
         // Cancel all UI & OCR work BEFORE shutting down VisionWorker so no in-flight task
         // can respawn SnapSealVisionWorker during teardown.
@@ -488,7 +500,12 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
                     )
                 }
             } catch is CancellationError {
-                // Superseded or cancelled capture OCR request.
+                // If cancellation originated internally rather than from a superseding request,
+                // clear `captureOCRTask` so idle reaping is never permanently blocked.
+                if let self, self.captureOCRToken == token {
+                    self.captureOCRTask = nil
+                    self.reevaluateIdleWatchdog()
+                }
             } catch {
                 guard let self, !Task.isCancelled, self.captureOCRToken == token else { return }
                 self.captureOCRTask = nil

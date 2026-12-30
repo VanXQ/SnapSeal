@@ -32,9 +32,13 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     let maxZoomed = store.adjustZoom(id: item.id, factor: 10.0, anchorGlobalPoint: CGPoint(x: 200, y: 150))!
     #expect(maxZoomed.zoom == PinItem.maxZoom)
 
-    // Extreme lower clamp 0.05
-    let minZoomed = store.adjustZoom(id: item.id, factor: 0.001, anchorGlobalPoint: CGPoint(x: 200, y: 150))!
+    // Extreme lower clamp 0.05 on a pin large enough that 5% stays >= 16 pt on both axes (800x400 logical -> 40x20 pt)
+    let largeBacking = makePinBacking(width: 1600, height: 800, scale: 2.0)
+    let largeItem = store.addPin(backingStore: largeBacking, initialOrigin: CGPoint(x: 100, y: 100))
+    let minZoomed = store.adjustZoom(id: largeItem.id, factor: 0.001, anchorGlobalPoint: CGPoint(x: 500, y: 300))!
     #expect(minZoomed.zoom == PinItem.minZoom)
+    #expect(abs(minZoomed.lastFrameOnScreen.width - 40.0) < 1e-6)
+    #expect(abs(minZoomed.lastFrameOnScreen.height - 20.0) < 1e-6)
 }
 
 @Test func opacityClampsBetween15And100Percent() {
@@ -144,17 +148,22 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
 @Test func extremeZoomOutEnforces16PtFloorWithoutInflatingSmallPins() {
     var store = PinBoardStore()
 
-    // Normal 200x100 logical pin shrinks no smaller than 16x16 pt.
+    // Normal 200x100 logical pin shrinks proportionally to 32x16 pt (both axes >= 16 pt, 2:1 ratio preserved, zoom == 0.16).
     let normal = store.addPin(backingStore: makePinBacking(width: 400, height: 200, scale: 2.0), initialOrigin: CGPoint(x: 100, y: 100))
     let shrunkNormal = store.adjustZoom(id: normal.id, factor: 0.001, anchorGlobalPoint: CGPoint(x: 200, y: 150))!
-    #expect(shrunkNormal.zoom == PinItem.minZoom)
-    #expect(shrunkNormal.lastFrameOnScreen.width == 16.0)
-    #expect(shrunkNormal.lastFrameOnScreen.height == 16.0)
+    #expect(abs(shrunkNormal.zoom - 0.16) < 1e-6)
+    #expect(abs(shrunkNormal.lastFrameOnScreen.width - 32.0) < 1e-6)
+    #expect(abs(shrunkNormal.lastFrameOnScreen.height - 16.0) < 1e-6)
+
+    // Zooming back in immediately grows on the very first step (zero dead-zone).
+    let grownBack = store.adjustZoom(id: normal.id, factor: 1.1, anchorGlobalPoint: CGPoint(x: 200, y: 150))!
+    #expect(grownBack.lastFrameOnScreen.width > shrunkNormal.lastFrameOnScreen.width)
+    #expect(grownBack.lastFrameOnScreen.height > shrunkNormal.lastFrameOnScreen.height)
 
     // Tiny 10x10 logical pin (20x20 @ 2x) must NOT inflate to 16x16 pt on zoom-out.
     let tiny = store.addPin(backingStore: makePinBacking(width: 20, height: 20, scale: 2.0), initialOrigin: CGPoint(x: 50, y: 50))
     let shrunkTiny = store.adjustZoom(id: tiny.id, factor: 0.001, anchorGlobalPoint: CGPoint(x: 55, y: 55))!
-    #expect(shrunkTiny.zoom == PinItem.minZoom)
+    #expect(shrunkTiny.zoom == 1.0)
     #expect(shrunkTiny.lastFrameOnScreen.width == 10.0)
     #expect(shrunkTiny.lastFrameOnScreen.height == 10.0)
 }
@@ -632,4 +641,83 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
 
     // Non-gesture event type is ignored.
     #expect(PinBoardController.extractRawGestureMagnification(typeRawValue: 22, cgEvent: zoomEvent) == nil)
+}
+
+@Test func scrollMomentumFilterSuppressesLongTrackpadCoastsWithoutBlockingSmoothScrollMice() {
+    var filter = PinScrollMomentumFilter()
+
+    // Third-party smooth-scroll mouse sending momentumPhase without prior touch phase passes through.
+    #expect(
+        filter.shouldIgnoreMomentum(
+            hasPreciseScrollingDeltas: true,
+            hasTouchPhase: false,
+            hasMomentumPhase: true,
+            momentumEndedOrCancelled: false,
+            timestamp: 10.0
+        ) == false
+    )
+
+    // Real trackpad gesture ends at t=20.0, then coasts for 1.8s (well past 0.75s).
+    #expect(
+        filter.shouldIgnoreMomentum(
+            hasPreciseScrollingDeltas: true,
+            hasTouchPhase: true,
+            hasMomentumPhase: false,
+            momentumEndedOrCancelled: false,
+            timestamp: 20.0
+        ) == false
+    )
+    for t in [20.02, 20.25, 20.55, 20.85, 21.15, 21.45, 21.75] {
+        #expect(
+            filter.shouldIgnoreMomentum(
+                hasPreciseScrollingDeltas: true,
+                hasTouchPhase: false,
+                hasMomentumPhase: true,
+                momentumEndedOrCancelled: false,
+                timestamp: t
+            ) == true
+        )
+    }
+    // Final momentum .ended is also ignored and closes the coast session.
+    #expect(
+        filter.shouldIgnoreMomentum(
+            hasPreciseScrollingDeltas: true,
+            hasTouchPhase: false,
+            hasMomentumPhase: true,
+            momentumEndedOrCancelled: true,
+            timestamp: 21.80
+        ) == true
+    )
+
+    // Subsequent unrelated smooth-scroll mouse event after coast ends passes through.
+    #expect(
+        filter.shouldIgnoreMomentum(
+            hasPreciseScrollingDeltas: true,
+            hasTouchPhase: false,
+            hasMomentumPhase: true,
+            momentumEndedOrCancelled: false,
+            timestamp: 25.0
+        ) == false
+    )
+}
+
+@Test func zoomEventDeduplicatorTracksEventKindsIndependentlyAcrossInterleavedEvents() {
+    var dedup = ZoomEventDeduplicator()
+
+    // CGEventTap handles magnify at T1=100.0
+    #expect(dedup.isDuplicate(kind: .magnify, timestamp: 100.0) == false)
+    dedup.recordHandled(kind: .magnify, timestamp: 100.0)
+
+    // Interleaved scrollWheel arrives at T2=100.002 and is handled.
+    #expect(dedup.isDuplicate(kind: .scrollWheel, timestamp: 100.002) == false)
+    dedup.recordHandled(kind: .scrollWheel, timestamp: 100.002)
+
+    // AppKit delivers the same magnify event at T1=100.0 -> MUST still be recognized as duplicate!
+    #expect(dedup.isDuplicate(kind: .magnify, timestamp: 100.0) == true)
+    #expect(dedup.isDuplicate(kind: .magnify, timestamp: 100.008) == false)
+
+    // Reset clears all tracked kinds.
+    dedup.reset()
+    #expect(dedup.isDuplicate(kind: .magnify, timestamp: 100.0) == false)
+    #expect(dedup.isDuplicate(kind: .scrollWheel, timestamp: 100.002) == false)
 }

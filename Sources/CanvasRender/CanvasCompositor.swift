@@ -366,7 +366,7 @@ public enum CanvasCompositor {
         }
     }
 
-    private static func extractRGBA8888Buffer(from image: CGImage) -> (bytes: [UInt8], width: Int, height: Int)? {
+    private static func extractRGBA8888Buffer(from image: CGImage) -> (data: Data, width: Int, height: Int)? {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0 else { return nil }
@@ -376,8 +376,8 @@ public enum CanvasCompositor {
         let (totalBytes, totalOverflow) = rowBytes.multipliedReportingOverflow(by: height)
         guard !totalOverflow, totalBytes > 0 else { return nil }
 
-        var bytes = [UInt8](repeating: 0, count: totalBytes)
-        let drawn: Bool = bytes.withUnsafeMutableBytes { rawBuffer in
+        var data = Data(count: totalBytes)
+        let drawn: Bool = data.withUnsafeMutableBytes { rawBuffer in
             guard let baseAddress = rawBuffer.baseAddress,
                   let context = CGContext(
                       data: baseAddress,
@@ -395,14 +395,14 @@ public enum CanvasCompositor {
             return true
         }
         guard drawn else { return nil }
-        return (bytes, width, height)
+        return (data, width, height)
     }
 
-    private static func makeRGBA8888CGImage(from bytes: [UInt8], width: Int, height: Int) -> CGImage? {
+    private static func makeRGBA8888CGImage(from data: Data, width: Int, height: Int) -> CGImage? {
         guard width > 0, height > 0 else { return nil }
         let rowBytes = width * 4
-        guard bytes.count >= rowBytes * height,
-              let provider = CGDataProvider(data: Data(bytes) as CFData) else {
+        guard data.count >= rowBytes * height,
+              let provider = CGDataProvider(data: data as CFData) else {
             return nil
         }
         return CGImage(
@@ -434,52 +434,62 @@ public enum CanvasCompositor {
         let rowStride = w * 4
         let blockSize = max(6, min(18, Int((CGFloat(h) * 0.28).rounded())))
 
-        var by = 0
-        while by < h {
-            let yEnd = min(by + blockSize, h)
-            var bx = 0
-            while bx < w {
-                let xEnd = min(bx + blockSize, w)
-                let count = (yEnd - by) * (xEnd - bx)
-                var sumR = 0
-                var sumG = 0
-                var sumB = 0
-                var sumA = 0
-
-                for y in by..<yEnd {
-                    let rowStart = y * rowStride
-                    for x in bx..<xEnd {
-                        let i = rowStart + x * 4
-                        sumR += Int(buffer.bytes[i])
-                        sumG += Int(buffer.bytes[i + 1])
-                        sumB += Int(buffer.bytes[i + 2])
-                        sumA += Int(buffer.bytes[i + 3])
-                    }
-                }
-
-                let half = count / 2
-                let meanR = UInt8((sumR + half) / count)
-                let meanG = UInt8((sumG + half) / count)
-                let meanB = UInt8((sumB + half) / count)
-                let meanA = UInt8((sumA + half) / count)
-
-                for y in by..<yEnd {
-                    let rowStart = y * rowStride
-                    for x in bx..<xEnd {
-                        let i = rowStart + x * 4
-                        buffer.bytes[i] = meanR
-                        buffer.bytes[i + 1] = meanG
-                        buffer.bytes[i + 2] = meanB
-                        buffer.bytes[i + 3] = meanA
-                    }
-                }
-
-                bx = xEnd
+        buffer.data.withUnsafeMutableBytes { rawBuffer in
+            guard let basePtr = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return
             }
-            by = yEnd
+
+            var by = 0
+            while by < h {
+                let yEnd = min(by + blockSize, h)
+                var bx = 0
+                while bx < w {
+                    let xEnd = min(bx + blockSize, w)
+                    let count = (yEnd - by) * (xEnd - bx)
+                    var sumR = 0
+                    var sumG = 0
+                    var sumB = 0
+                    var sumA = 0
+
+                    for y in by..<yEnd {
+                        let rowStart = y * rowStride
+                        var i = rowStart + bx * 4
+                        let rowEnd = rowStart + xEnd * 4
+                        while i < rowEnd {
+                            sumR += Int(basePtr[i])
+                            sumG += Int(basePtr[i + 1])
+                            sumB += Int(basePtr[i + 2])
+                            sumA += Int(basePtr[i + 3])
+                            i += 4
+                        }
+                    }
+
+                    let half = count / 2
+                    let meanR = UInt8((sumR + half) / count)
+                    let meanG = UInt8((sumG + half) / count)
+                    let meanB = UInt8((sumB + half) / count)
+                    let meanA = UInt8((sumA + half) / count)
+
+                    for y in by..<yEnd {
+                        let rowStart = y * rowStride
+                        var i = rowStart + bx * 4
+                        let rowEnd = rowStart + xEnd * 4
+                        while i < rowEnd {
+                            basePtr[i] = meanR
+                            basePtr[i + 1] = meanG
+                            basePtr[i + 2] = meanB
+                            basePtr[i + 3] = meanA
+                            i += 4
+                        }
+                    }
+
+                    bx = xEnd
+                }
+                by = yEnd
+            }
         }
 
-        return makeRGBA8888CGImage(from: buffer.bytes, width: w, height: h)
+        return makeRGBA8888CGImage(from: buffer.data, width: w, height: h)
     }
 
     private static func makeBlurredImage(
@@ -505,6 +515,12 @@ public enum CanvasCompositor {
         let expH = expMaxY - expMinY
         guard expW >= 1, expH >= 1 else { return nil }
 
+        let offsetX = clampedX - expMinX
+        let offsetY = clampedY - expMinY
+        guard offsetX >= 0, offsetY >= 0, offsetX + targetW <= expW, offsetY + targetH <= expH else {
+            return nil
+        }
+
         let expandedRect = CGRect(x: expMinX, y: expMinY, width: expW, height: expH)
         guard let expandedCrop = backingStore.cgImage.cropping(to: expandedRect),
               var bufA = extractRGBA8888Buffer(from: expandedCrop),
@@ -513,91 +529,161 @@ public enum CanvasCompositor {
         }
 
         let rowBytes = expW * 4
-        var bufB = [UInt8](repeating: 0, count: bufA.bytes.count)
+        var bufB = Data(count: bufA.data.count)
         let kernelSize = UInt32(max(3, Int((blurRadius * 2.828).rounded()) | 1))
         let flags = vImage_Flags(kvImageEdgeExtend)
+        let isFullMatch = (offsetX == 0 && offsetY == 0 && targetW == expW && targetH == expH)
 
-        let convolveOK: Bool = bufA.bytes.withUnsafeMutableBytes { rawA in
-            bufB.withUnsafeMutableBytes { rawB in
-                guard let ptrA = rawA.baseAddress, let ptrB = rawB.baseAddress else {
-                    return false
-                }
-                var imgA = vImage_Buffer(
-                    data: ptrA,
-                    height: vImagePixelCount(expH),
-                    width: vImagePixelCount(expW),
-                    rowBytes: rowBytes
-                )
-                var imgB = vImage_Buffer(
-                    data: ptrB,
-                    height: vImagePixelCount(expH),
-                    width: vImagePixelCount(expW),
-                    rowBytes: rowBytes
-                )
-
-                let tempSize = vImageTentConvolve_ARGB8888(
-                    &imgA,
-                    &imgB,
-                    nil,
-                    0,
-                    0,
-                    kernelSize,
-                    kernelSize,
-                    nil,
-                    flags | vImage_Flags(kvImageGetTempBufferSize)
-                )
-                guard tempSize >= 0 else { return false }
-
-                func runThreePasses(tempPtr: UnsafeMutableRawPointer?) -> Bool {
-                    guard vImageTentConvolve_ARGB8888(
-                        &imgA, &imgB, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
-                    ) == kvImageNoError else { return false }
-                    guard vImageTentConvolve_ARGB8888(
-                        &imgB, &imgA, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
-                    ) == kvImageNoError else { return false }
-                    guard vImageTentConvolve_ARGB8888(
-                        &imgA, &imgB, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
-                    ) == kvImageNoError else { return false }
-                    return true
-                }
-
-                if tempSize > 0 {
-                    var temp = [UInt8](repeating: 0, count: tempSize)
-                    return temp.withUnsafeMutableBytes { rawTemp in
-                        runThreePasses(tempPtr: rawTemp.baseAddress)
+        if isFullMatch {
+            let convolveOK: Bool = bufA.data.withUnsafeMutableBytes { rawA in
+                bufB.withUnsafeMutableBytes { rawB in
+                    guard let ptrA = rawA.baseAddress, let ptrB = rawB.baseAddress else {
+                        return false
                     }
-                } else {
-                    return runThreePasses(tempPtr: nil)
+                    var imgA = vImage_Buffer(
+                        data: ptrA,
+                        height: vImagePixelCount(expH),
+                        width: vImagePixelCount(expW),
+                        rowBytes: rowBytes
+                    )
+                    var imgB = vImage_Buffer(
+                        data: ptrB,
+                        height: vImagePixelCount(expH),
+                        width: vImagePixelCount(expW),
+                        rowBytes: rowBytes
+                    )
+
+                    let tempSize = vImageTentConvolve_ARGB8888(
+                        &imgA,
+                        &imgB,
+                        nil,
+                        0,
+                        0,
+                        kernelSize,
+                        kernelSize,
+                        nil,
+                        flags | vImage_Flags(kvImageGetTempBufferSize)
+                    )
+                    guard tempSize >= 0 else { return false }
+
+                    func runThreePasses(tempPtr: UnsafeMutableRawPointer?) -> Bool {
+                        guard vImageTentConvolve_ARGB8888(
+                            &imgA, &imgB, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                        ) == kvImageNoError else { return false }
+                        guard vImageTentConvolve_ARGB8888(
+                            &imgB, &imgA, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                        ) == kvImageNoError else { return false }
+                        guard vImageTentConvolve_ARGB8888(
+                            &imgA, &imgB, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                        ) == kvImageNoError else { return false }
+                        return true
+                    }
+
+                    if tempSize > 0 {
+                        var temp = [UInt8](repeating: 0, count: tempSize)
+                        return temp.withUnsafeMutableBytes { rawTemp in
+                            runThreePasses(tempPtr: rawTemp.baseAddress)
+                        }
+                    } else {
+                        return runThreePasses(tempPtr: nil)
+                    }
+                }
+            }
+            guard convolveOK else { return nil }
+            return makeRGBA8888CGImage(from: bufB, width: targetW, height: targetH)
+        }
+
+        // Write Pass 3 directly into the exact target ROI buffer using native vImage ROI offsets,
+        // skipping padded border convolution on Pass 3 and avoiding an extra row-copy + Data copy.
+        let targetRowBytes = targetW * 4
+        var outData = Data(count: targetRowBytes * targetH)
+        let convolveOK: Bool = bufA.data.withUnsafeMutableBytes { rawA in
+            bufB.withUnsafeMutableBytes { rawB in
+                outData.withUnsafeMutableBytes { rawOut in
+                    guard let ptrA = rawA.baseAddress,
+                          let ptrB = rawB.baseAddress,
+                          let ptrOut = rawOut.baseAddress else {
+                        return false
+                    }
+                    var imgA = vImage_Buffer(
+                        data: ptrA,
+                        height: vImagePixelCount(expH),
+                        width: vImagePixelCount(expW),
+                        rowBytes: rowBytes
+                    )
+                    var imgB = vImage_Buffer(
+                        data: ptrB,
+                        height: vImagePixelCount(expH),
+                        width: vImagePixelCount(expW),
+                        rowBytes: rowBytes
+                    )
+                    var imgOut = vImage_Buffer(
+                        data: ptrOut,
+                        height: vImagePixelCount(targetH),
+                        width: vImagePixelCount(targetW),
+                        rowBytes: targetRowBytes
+                    )
+
+                    let tempSizeFull = vImageTentConvolve_ARGB8888(
+                        &imgA,
+                        &imgB,
+                        nil,
+                        0,
+                        0,
+                        kernelSize,
+                        kernelSize,
+                        nil,
+                        flags | vImage_Flags(kvImageGetTempBufferSize)
+                    )
+                    let tempSizeROI = vImageTentConvolve_ARGB8888(
+                        &imgA,
+                        &imgOut,
+                        nil,
+                        vImagePixelCount(offsetX),
+                        vImagePixelCount(offsetY),
+                        kernelSize,
+                        kernelSize,
+                        nil,
+                        flags | vImage_Flags(kvImageGetTempBufferSize)
+                    )
+                    guard tempSizeFull >= 0, tempSizeROI >= 0 else { return false }
+                    let tempSize = max(tempSizeFull, tempSizeROI)
+
+                    func runThreePasses(tempPtr: UnsafeMutableRawPointer?) -> Bool {
+                        guard vImageTentConvolve_ARGB8888(
+                            &imgA, &imgB, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                        ) == kvImageNoError else { return false }
+                        guard vImageTentConvolve_ARGB8888(
+                            &imgB, &imgA, tempPtr, 0, 0, kernelSize, kernelSize, nil, flags
+                        ) == kvImageNoError else { return false }
+                        guard vImageTentConvolve_ARGB8888(
+                            &imgA,
+                            &imgOut,
+                            tempPtr,
+                            vImagePixelCount(offsetX),
+                            vImagePixelCount(offsetY),
+                            kernelSize,
+                            kernelSize,
+                            nil,
+                            flags
+                        ) == kvImageNoError else { return false }
+                        return true
+                    }
+
+                    if tempSize > 0 {
+                        var temp = [UInt8](repeating: 0, count: tempSize)
+                        return temp.withUnsafeMutableBytes { rawTemp in
+                            runThreePasses(tempPtr: rawTemp.baseAddress)
+                        }
+                    } else {
+                        return runThreePasses(tempPtr: nil)
+                    }
                 }
             }
         }
 
         guard convolveOK else { return nil }
-
-        let offsetX = clampedX - expMinX
-        let offsetY = clampedY - expMinY
-        guard offsetX >= 0, offsetY >= 0, offsetX + targetW <= expW, offsetY + targetH <= expH else {
-            return nil
-        }
-
-        if offsetX == 0, offsetY == 0, targetW == expW, targetH == expH {
-            return makeRGBA8888CGImage(from: bufB, width: targetW, height: targetH)
-        }
-
-        let targetRowBytes = targetW * 4
-        var outBytes = [UInt8](repeating: 0, count: targetRowBytes * targetH)
-        let srcByteOffsetX = offsetX * 4
-        outBytes.withUnsafeMutableBytes { dstRaw in
-            bufB.withUnsafeBytes { srcRaw in
-                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
-                for y in 0..<targetH {
-                    let srcPtr = srcBase.advanced(by: (offsetY + y) * rowBytes + srcByteOffsetX)
-                    let dstPtr = dstBase.advanced(by: y * targetRowBytes)
-                    dstPtr.copyMemory(from: srcPtr, byteCount: targetRowBytes)
-                }
-            }
-        }
-        return makeRGBA8888CGImage(from: outBytes, width: targetW, height: targetH)
+        return makeRGBA8888CGImage(from: outData, width: targetW, height: targetH)
     }
 
     // MARK: - Pass 2: Highlighters

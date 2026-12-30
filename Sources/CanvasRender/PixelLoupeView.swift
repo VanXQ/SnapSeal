@@ -13,6 +13,8 @@ final class DimensionBadgeView: NSView {
 
     private var labelText: String = ""
     private var attributedText = NSAttributedString()
+    private var cachedTextSize: CGSize = .zero
+    private var lastAppliedFrame: CGRect = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -45,13 +47,13 @@ final class DimensionBadgeView: NSView {
                     .foregroundColor: NSColor.white
                 ]
             )
+            cachedTextSize = attributedText.size()
             needsDisplay = true
         }
 
-        let textSize = attributedText.size()
         let badgeSize = CGSize(
-            width: ceil(textSize.width) + Self.horizontalPadding * 2,
-            height: ceil(textSize.height) + Self.verticalPadding * 2
+            width: ceil(cachedTextSize.width) + Self.horizontalPadding * 2,
+            height: ceil(cachedTextSize.height) + Self.verticalPadding * 2
         )
 
         let margin = Self.edgeMargin
@@ -67,7 +69,11 @@ final class DimensionBadgeView: NSView {
         originX = min(max(originX, containerBounds.minX + margin), maxX)
         originY = min(max(originY, containerBounds.minY + margin), maxY)
 
-        frame = CGRect(origin: CGPoint(x: round(originX), y: round(originY)), size: badgeSize)
+        let nextFrame = CGRect(origin: CGPoint(x: round(originX), y: round(originY)), size: badgeSize)
+        if lastAppliedFrame != nextFrame {
+            lastAppliedFrame = nextFrame
+            frame = nextFrame
+        }
         isHidden = false
     }
 

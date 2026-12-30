@@ -75,6 +75,16 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
     private let dimensionBadgeView = DimensionBadgeView(frame: .zero)
     private let loupeView: PixelLoupeView
     private var pixelSampler: FastPixelSampler?
+    private var lastVisualBounds: CGRect = .zero
+    private var lastVisualActiveRect: CGRect?
+    private var lastVisualPhase: SelectionPhase?
+    private var lastHasAnnotationCanvas: Bool = false
+
+    internal var shapeLayerContentsScaleForTesting: CGFloat {
+        dimMaskLayer.contentsScale
+    }
+
+    internal private(set) var shapePathRebuildCountForTesting: Int = 0
 
     init(
         frameData: CapturedDisplayFrame,
@@ -110,14 +120,30 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         true
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncShapeLayerContentsScale()
+    }
+
+    private func syncShapeLayerContentsScale() {
+        let scale = max(1.0, window?.backingScaleFactor ?? frameData.backingStore.scaleFactor)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dimMaskLayer.contentsScale = scale
+        borderLayer.contentsScale = scale
+        handlesLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
     private func configureLayerHierarchy(bounds: CGRect) {
         guard let hostLayer = layer else { return }
         hostLayer.isOpaque = true
+        let scale = max(1.0, frameData.backingStore.scaleFactor)
 
         backgroundLayer.frame = bounds
         backgroundLayer.isOpaque = true
         backgroundLayer.contents = frameData.backingStore.cgImage
-        backgroundLayer.contentsScale = frameData.backingStore.scaleFactor
+        backgroundLayer.contentsScale = scale
         backgroundLayer.contentsGravity = .resize
         backgroundLayer.magnificationFilter = .nearest
         backgroundLayer.minificationFilter = .nearest
@@ -125,17 +151,20 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         hostLayer.addSublayer(backgroundLayer)
 
         dimMaskLayer.frame = bounds
+        dimMaskLayer.contentsScale = scale
         dimMaskLayer.fillRule = .evenOdd
         dimMaskLayer.fillColor = NSColor.black.withAlphaComponent(0.38).cgColor
         dimMaskLayer.zPosition = -3
         hostLayer.addSublayer(dimMaskLayer)
 
         borderLayer.frame = bounds
+        borderLayer.contentsScale = scale
         borderLayer.fillColor = nil
         borderLayer.zPosition = -2
         hostLayer.addSublayer(borderLayer)
 
         handlesLayer.frame = bounds
+        handlesLayer.contentsScale = scale
         handlesLayer.fillColor = NSColor.white.cgColor
         handlesLayer.strokeColor = NSColor.systemBlue.cgColor
         handlesLayer.lineWidth = 1.25
@@ -151,6 +180,10 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         cancelAXHoverTask()
         exitAnnotationEditing()
         delegate = nil
+        lastVisualBounds = .zero
+        lastVisualActiveRect = nil
+        lastVisualPhase = nil
+        lastHasAnnotationCanvas = false
         if let existing = trackingAreaRef {
             removeTrackingArea(existing)
             trackingAreaRef = nil
@@ -340,55 +373,68 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         CATransaction.setDisableActions(true)
 
         let activeRect = state.activeHighlightRect
+        let hasCanvas = (annotationCanvasView != nil)
+        let selectionVisualChanged = (lastVisualBounds != bounds)
+            || (lastVisualActiveRect != activeRect)
+            || (lastVisualPhase != state.phase)
+            || (lastHasAnnotationCanvas != hasCanvas)
 
-        // 1. Even-odd dim mask
-        let maskPath = CGMutablePath()
-        maskPath.addRect(bounds)
-        if let activeRect, !activeRect.isEmpty {
-            maskPath.addRect(activeRect)
-        }
-        dimMaskLayer.path = maskPath
+        if selectionVisualChanged {
+            lastVisualBounds = bounds
+            lastVisualActiveRect = activeRect
+            lastVisualPhase = state.phase
+            lastHasAnnotationCanvas = hasCanvas
+            shapePathRebuildCountForTesting += 1
 
-        // 2. Highlight border, handles, and dimension badge
-        if let activeRect, !activeRect.isEmpty {
-            let isHovering = (state.phase == .hovering)
-            let lineWidth: CGFloat = isHovering ? 2.5 : 1.5
-            let inset = min(lineWidth * 0.5, activeRect.width * 0.5, activeRect.height * 0.5)
-            borderLayer.strokeColor = (isHovering ? NSColor.cyan : NSColor.systemBlue).cgColor
-            borderLayer.lineWidth = lineWidth
-            borderLayer.path = CGPath(rect: activeRect.insetBy(dx: inset, dy: inset), transform: nil)
-
-            switch state.phase {
-            case .selected, .movingSelection, .resizingHandle:
-                if annotationCanvasView != nil {
-                    handlesLayer.path = nil
-                } else {
-                    let half = Self.handleSize * 0.5
-                    let handlePath = CGMutablePath()
-                    for handle in SelectionHandle.allCases {
-                        let center = state.handleCenter(for: handle, in: activeRect)
-                        handlePath.addRect(CGRect(
-                            x: center.x - half,
-                            y: center.y - half,
-                            width: Self.handleSize,
-                            height: Self.handleSize
-                        ))
-                    }
-                    handlesLayer.path = handlePath
-                }
-            case .hovering, .draggingFreeform:
-                handlesLayer.path = nil
+            // 1. Even-odd dim mask
+            let maskPath = CGMutablePath()
+            maskPath.addRect(bounds)
+            if let activeRect, !activeRect.isEmpty {
+                maskPath.addRect(activeRect)
             }
+            dimMaskLayer.path = maskPath
 
-            dimensionBadgeView.update(
-                for: activeRect,
-                geometry: frameData.geometry,
-                containerBounds: bounds
-            )
-        } else {
-            borderLayer.path = nil
-            handlesLayer.path = nil
-            dimensionBadgeView.isHidden = true
+            // 2. Highlight border, handles, and dimension badge
+            if let activeRect, !activeRect.isEmpty {
+                let isHovering = (state.phase == .hovering)
+                let lineWidth: CGFloat = isHovering ? 2.5 : 1.5
+                let inset = min(lineWidth * 0.5, activeRect.width * 0.5, activeRect.height * 0.5)
+                borderLayer.strokeColor = (isHovering ? NSColor.cyan : NSColor.systemBlue).cgColor
+                borderLayer.lineWidth = lineWidth
+                borderLayer.path = CGPath(rect: activeRect.insetBy(dx: inset, dy: inset), transform: nil)
+
+                switch state.phase {
+                case .selected, .movingSelection, .resizingHandle:
+                    if hasCanvas {
+                        handlesLayer.path = nil
+                    } else {
+                        let half = Self.handleSize * 0.5
+                        let handlePath = CGMutablePath()
+                        for handle in SelectionHandle.allCases {
+                            let center = state.handleCenter(for: handle, in: activeRect)
+                            handlePath.addRect(CGRect(
+                                x: center.x - half,
+                                y: center.y - half,
+                                width: Self.handleSize,
+                                height: Self.handleSize
+                            ))
+                        }
+                        handlesLayer.path = handlePath
+                    }
+                case .hovering, .draggingFreeform:
+                    handlesLayer.path = nil
+                }
+
+                dimensionBadgeView.update(
+                    for: activeRect,
+                    geometry: frameData.geometry,
+                    containerBounds: bounds
+                )
+            } else {
+                borderLayer.path = nil
+                handlesLayer.path = nil
+                dimensionBadgeView.isHidden = true
+            }
         }
 
         // 3. Lightweight 136x132 pixel loupe on active display only

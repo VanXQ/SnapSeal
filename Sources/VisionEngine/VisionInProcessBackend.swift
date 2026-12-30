@@ -78,9 +78,8 @@ public struct VisionInProcessBackend: VisionOCRBackend {
                 recognizedLines.append(OCRRecognizedLine(text: trimmedText, pixelRect: pixelRect))
             }
 
-            let sortedLines = VisionOCRService.sortLinesInReadingOrder(recognizedLines)
-            let fullText = VisionOCRService.formatReadingOrderText(from: sortedLines)
-            return OCRResult(fullText: fullText, lines: sortedLines)
+            let formatted = VisionOCRService.sortAndFormatReadingOrderLines(recognizedLines)
+            return OCRResult(fullText: formatted.fullText, lines: formatted.lines)
         }
     }
 

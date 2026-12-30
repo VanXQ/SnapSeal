@@ -271,13 +271,40 @@ public enum VisionWorkerCodec {
     // MARK: - Premultiplied RGBA8888 Pixel Serialization
 
     public static func extractPremultipliedRGBABytes(from cgImage: CGImage) -> (Data, bytesPerRow: Int)? {
-        let width = cgImage.width
-        let height = cgImage.height
-        guard width > 0, height > 0 else { return nil }
+        guard let extracted = extractPremultipliedRGBABytes(from: cgImage, maxEdge: nil) else {
+            return nil
+        }
+        return (extracted.data, extracted.bytesPerRow)
+    }
 
-        let (bytesPerRow, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+    /// Extracts premultiplied sRGB RGBA8888 bytes in a single `CGContext` pass, optionally
+    /// downscaling proportionally so the longest edge is at most `maxEdge` pixels.
+    public static func extractPremultipliedRGBABytes(
+        from cgImage: CGImage,
+        maxEdge: CGFloat?
+    ) -> (data: Data, width: Int, height: Int, bytesPerRow: Int)? {
+        let srcWidth = cgImage.width
+        let srcHeight = cgImage.height
+        guard srcWidth > 0, srcHeight > 0 else { return nil }
+
+        let targetWidth: Int
+        let targetHeight: Int
+        let needsDownscale: Bool
+        let longest = max(srcWidth, srcHeight)
+        if let maxEdge, maxEdge.isFinite, maxEdge > 0, CGFloat(longest) > maxEdge {
+            let scale = maxEdge / CGFloat(longest)
+            targetWidth = max(1, Int((CGFloat(srcWidth) * scale).rounded()))
+            targetHeight = max(1, Int((CGFloat(srcHeight) * scale).rounded()))
+            needsDownscale = (targetWidth != srcWidth || targetHeight != srcHeight)
+        } else {
+            targetWidth = srcWidth
+            targetHeight = srcHeight
+            needsDownscale = false
+        }
+
+        let (bytesPerRow, rowOverflow) = targetWidth.multipliedReportingOverflow(by: 4)
         guard !rowOverflow, bytesPerRow > 0 else { return nil }
-        let (totalBytes, totalOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        let (totalBytes, totalOverflow) = bytesPerRow.multipliedReportingOverflow(by: targetHeight)
         guard !totalOverflow, totalBytes > 0, totalBytes <= maxPayloadBytes else { return nil }
 
         var data = Data(count: totalBytes)
@@ -288,8 +315,8 @@ public enum VisionWorkerCodec {
             guard let baseAddress = rawBuffer.baseAddress,
                   let context = CGContext(
                       data: baseAddress,
-                      width: width,
-                      height: height,
+                      width: targetWidth,
+                      height: targetHeight,
                       bitsPerComponent: 8,
                       bytesPerRow: bytesPerRow,
                       space: colorSpace,
@@ -297,13 +324,13 @@ public enum VisionWorkerCodec {
                   ) else {
                 return false
             }
-            context.interpolationQuality = .none
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            context.interpolationQuality = needsDownscale ? .high : .none
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
             return true
         }
 
         guard rendered else { return nil }
-        return (data, bytesPerRow)
+        return (data, targetWidth, targetHeight, bytesPerRow)
     }
 
     public static func makeCGImage(

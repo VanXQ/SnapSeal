@@ -176,18 +176,27 @@ public enum VisionOCRService {
     }
 
     public static func formatReadingOrderText(from lines: [OCRRecognizedLine]) -> String {
+        sortAndFormatReadingOrderLines(lines).fullText
+    }
+
+    /// Groups, sorts, and joins OCR lines in visual reading order in a single pass.
+    public static func sortAndFormatReadingOrderLines(
+        _ lines: [OCRRecognizedLine]
+    ) -> (lines: [OCRRecognizedLine], fullText: String) {
         let cleaned: [OCRRecognizedLine] = lines.compactMap { line in
             let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
             return OCRRecognizedLine(text: trimmed, pixelRect: line.pixelRect)
         }
-        guard !cleaned.isEmpty else { return "" }
+        guard !cleaned.isEmpty else { return ([], "") }
         let rows = groupIntoVisualRows(cleaned, rect: \.pixelRect) { lhs, rhs in
             lhs.text < rhs.text
         }
-        return rows
+        let sortedLines = rows.flatMap { $0 }
+        let fullText = rows
             .map { row in row.map(\.text).joined(separator: " ") }
             .joined(separator: "\n")
+        return (sortedLines, fullText)
     }
 
     public static func sortCandidatesInReadingOrder(

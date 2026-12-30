@@ -1,5 +1,6 @@
 import AppKit
 import CanvasModel
+import CaptureCore
 import CoreGraphics
 import Foundation
 import Testing
@@ -348,4 +349,122 @@ private func makeMouseEvent(
     canvas.teardown()
     #expect(canvas.redactionCache.cachedFilteredImageCount == 0)
     #expect(canvas.redactionCache.cachedSmartFillCount == 0)
+}
+
+@Test func redactionRenderCacheEnforcesFilteredImageByteBudgetAndReadOnlyMode() throws {
+    let base = makeDetailedBackingStore(width: 200, height: 160, scaleFactor: 1.0)
+    // Each 50x40 RGBA8888 filtered image is ~8000 bytes; cap at 20000 bytes -> max 2 images retained.
+    let cache = RedactionRenderCache(maxEntries: 64, maxFilteredImageBytes: 20_000)
+
+    for step in 0..<5 {
+        let blur = AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: CGFloat(step * 20), y: 20, width: 50, height: 40),
+                style: .blur,
+                source: .manual,
+                severity: .user
+            ),
+            style: .defaultAnnotation
+        )
+        let doc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: [blur])
+        _ = try CanvasCompositor.render(document: doc, backingStore: base, redactionCache: cache)
+    }
+
+    #expect(cache.cachedFilteredImageBytes <= 20_000)
+    #expect(cache.cachedFilteredImageCount <= 2)
+
+    let countBeforeReadOnly = cache.cachedFilteredImageCount
+    let bytesBeforeReadOnly = cache.cachedFilteredImageBytes
+
+    // Transient drag renders inside `performReadOnly` must NOT pollute or evict committed entries.
+    let transientBlur = AnnotationItem(
+        payload: .redaction(
+            rect: CGRect(x: 110, y: 80, width: 50, height: 40),
+            style: .blur,
+            source: .manual,
+            severity: .user
+        ),
+        style: .defaultAnnotation
+    )
+    let transientDoc = CanvasDocument(baseImageSize: base.pixelSize, baseScaleFactor: 1.0, items: [transientBlur])
+    _ = try cache.performReadOnly {
+        try CanvasCompositor.render(document: transientDoc, backingStore: base, redactionCache: cache)
+    }
+    #expect(cache.cachedFilteredImageCount == countBeforeReadOnly)
+    #expect(cache.cachedFilteredImageBytes == bytesBeforeReadOnly)
+}
+
+@MainActor
+@Test func captureOverlayViewUsesRetinaContentsScaleAndSkipsRedundantShapeRebuilds() throws {
+    let backing = makeDetailedBackingStore(width: 800, height: 600, scaleFactor: 2.0)
+    let geometry = DisplayGeometry(
+        displayID: 1,
+        appKitFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
+        scaleFactor: 2.0,
+        primaryDisplayHeight: 300
+    )
+    let windowCandidate = WindowCandidate(
+        windowID: 42,
+        ownerPID: 99999,
+        ownerName: "TestApp",
+        title: "Main",
+        cgBounds: CGRect(x: 40, y: 40, width: 200, height: 150),
+        layer: 0,
+        alpha: 1.0
+    )
+    let snapEngine = WindowSnapEngine(windows: [windowCandidate], excludedWindowIDs: [])
+    let frameData = CapturedDisplayFrame(geometry: geometry, backingStore: backing)
+    let overlay = CaptureOverlayView(
+        frameData: frameData,
+        snapEngine: snapEngine,
+        accessibilityEnabled: false,
+        autoCopyOnSelection: true
+    )
+    defer { overlay.teardown() }
+
+    #expect(overlay.shapeLayerContentsScaleForTesting == 2.0)
+
+    overlay.setActive(true, initialGlobalMouseLocation: CGPoint(x: 100, y: 180))
+    let rebuildsAfterFirstHover = overlay.shapePathRebuildCountForTesting
+
+    // Moving cursor repeatedly within the exact same hovered window rect must NOT rebuild shape paths.
+    for dx in 1...20 {
+        let pt = CGPoint(x: 100 + CGFloat(dx * 2), y: 180)
+        overlay.mouseMoved(with: try makeMouseEvent(type: .mouseMoved, location: pt))
+    }
+    #expect(overlay.shapePathRebuildCountForTesting == rebuildsAfterFirstHover)
+}
+
+@MainActor
+@Test func inlineTextCommitAtBottomRightEdgePreservesClampedOriginInsideBounds() throws {
+    let backing = makeDetailedBackingStore(width: 400, height: 300, scaleFactor: 2.0)
+    let doc = CanvasDocument(baseImageSize: backing.pixelSize, baseScaleFactor: backing.scaleFactor)
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 200, height: 150),
+        backingStore: backing,
+        document: doc,
+        mode: .captureSelection,
+        autoStartRedactionScan: false
+    )
+    defer { canvas.teardown() }
+
+    canvas.selectTool(.text)
+    // Click 4 pt from bottom-right corner (view coords x=196, y=4 -> pixel x=392, y=292).
+    canvas.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, location: CGPoint(x: 196, y: 4)))
+    #expect(canvas.isEditingText == true)
+
+    let textView = try #require(canvas.subviews.compactMap { $0 as? NSTextView }.first)
+    textView.string = "EdgeText"
+    textView.didChangeText()
+    canvas.commitActiveTextIfNeeded()
+
+    #expect(canvas.document.items.count == 1)
+    guard case .text(let origin, let content, _, _) = canvas.document.items[0].payload else {
+        Issue.record("Expected committed .text item")
+        return
+    }
+    #expect(content == "EdgeText")
+    // Origin must have been clamped inward from (392, 292) so text stays inside image bounds.
+    #expect(origin.x < 360)
+    #expect(origin.y < 280)
 }

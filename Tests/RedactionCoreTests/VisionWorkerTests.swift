@@ -150,6 +150,18 @@ private func makePipe() throws -> (readFD: Int32, writeFD: Int32) {
     #expect(downscaled !== large5K.cgImage)
     #expect(downscaled.width == 2560)
     #expect(downscaled.height == 1440)
+
+    // 3. Single-pass VisionWorkerCodec downscale+RGBA extraction produces exact target dimensions & RGBA bytes.
+    let singlePass = try #require(
+        VisionWorkerCodec.extractPremultipliedRGBABytes(
+            from: large5K.cgImage,
+            maxEdge: VisionOCRService.defaultScanMaxEdge
+        )
+    )
+    #expect(singlePass.width == 2560)
+    #expect(singlePass.height == 1440)
+    #expect(singlePass.bytesPerRow == 2560 * 4)
+    #expect(singlePass.data.count == 2560 * 1440 * 4)
 }
 
 // MARK: - VisionWorkerServer Idle Timeout & EOF Exit Tests

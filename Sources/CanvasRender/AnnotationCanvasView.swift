@@ -215,7 +215,7 @@ public final class AnnotationCanvasView: NSView {
         baseImageLayer.frame = bounds
         CATransaction.commit()
         foregroundView.frame = bounds
-        foregroundView.needsDisplay = true
+        foregroundView.invalidateForBoundsChange()
         if activeTextSession != nil {
             updateActiveTextEditorGeometryAndStyle()
         }
@@ -580,6 +580,27 @@ public final class AnnotationCanvasView: NSView {
         let rawText = session.textView.string
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // When placing a brand-new text item near the right/bottom edge, `updateActiveTextEditorGeometryAndStyle`
+        // clamps `textView.frame` inside `bounds` so the user sees it cleanly. Commit using that clamped top-left
+        // origin so the rendered text does not jump off-edge on Return.
+        var committedOriginPixel = session.originPixel
+        if session.editingItemID == nil,
+           bounds.width > 0,
+           bounds.height > 0,
+           session.textView.frame.width > 0,
+           session.textView.frame.height > 0 {
+            let viewport = ViewportTransform(imagePixelSize: backingStore.pixelSize, viewBounds: bounds)
+            let rawTopLeftView = viewport.pixelPointToViewPoint(session.originPixel)
+            let clampedTopLeftView = CGPoint(
+                x: session.textView.frame.minX,
+                y: session.textView.frame.maxY
+            )
+            if abs(clampedTopLeftView.x - rawTopLeftView.x) > 0.5
+                || abs(clampedTopLeftView.y - rawTopLeftView.y) > 0.5 {
+                committedOriginPixel = viewport.viewPointToPixelPoint(clampedTopLeftView)
+            }
+        }
+
         teardownTextSession(restoreFirstResponder: true)
 
         if let editingID = session.editingItemID {
@@ -604,7 +625,7 @@ public final class AnnotationCanvasView: NSView {
         } else if !trimmed.isEmpty {
             let newItem = AnnotationItem(
                 payload: .text(
-                    origin: session.originPixel,
+                    origin: committedOriginPixel,
                     content: rawText,
                     fontSize: session.fontSizePx,
                     capsuleBackground: textCapsuleBackground
@@ -775,7 +796,29 @@ public final class AnnotationCanvasView: NSView {
             }
         }
 
-        let compositeImage = resolveCompositeImage(for: baseItems)
+        let isTransientRedactionDrag: Bool
+        switch interaction {
+        case .creatingDraft(_, _, let draftItem):
+            if case .redaction = draftItem.payload {
+                isTransientRedactionDrag = true
+            } else {
+                isTransientRedactionDrag = false
+            }
+        case .draggingItem(_, _, _, let currentItem, let moved),
+             .draggingHandle(_, _, _, let currentItem, let moved):
+            if moved, case .redaction = currentItem.payload {
+                isTransientRedactionDrag = true
+            } else {
+                isTransientRedactionDrag = false
+            }
+        case .idle:
+            isTransientRedactionDrag = false
+        }
+
+        let compositeImage = resolveCompositeImage(
+            for: baseItems,
+            readOnlyRedactionCache: isTransientRedactionDrag
+        )
         if baseImageLayer.contents as AnyObject? !== compositeImage as AnyObject? {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -797,7 +840,10 @@ public final class AnnotationCanvasView: NSView {
         foregroundView.update(state: foregroundState)
     }
 
-    private func resolveCompositeImage(for items: [AnnotationItem]) -> CGImage? {
+    private func resolveCompositeImage(
+        for items: [AnnotationItem],
+        readOnlyRedactionCache: Bool = false
+    ) -> CGImage? {
         if items.isEmpty {
             cachedCompositeImage = nil
             cachedRenderedItems = []
@@ -816,7 +862,14 @@ public final class AnnotationCanvasView: NSView {
         )
         baseCompositeRenderCount += 1
         do {
-            let rendered = try compositor(transientDocument, backingStore, redactionCache)
+            let rendered: ImageBackingStore
+            if readOnlyRedactionCache {
+                rendered = try redactionCache.performReadOnly {
+                    try compositor(transientDocument, backingStore, redactionCache)
+                }
+            } else {
+                rendered = try compositor(transientDocument, backingStore, redactionCache)
+            }
             cachedCompositeImage = rendered.cgImage
             cachedRenderedItems = items
             return rendered.cgImage
@@ -1656,7 +1709,7 @@ public final class AnnotationCanvasView: NSView {
 
 // MARK: - Lightweight Dynamic Foreground Overlay
 
-private struct ForegroundRenderState {
+private struct ForegroundRenderState: Equatable {
     static let empty = ForegroundRenderState(
         imagePixelSize: .zero,
         scaleFactor: 1.0,
@@ -1670,6 +1723,10 @@ private struct ForegroundRenderState {
     let overlayItem: AnnotationItem?
     let chromeItem: AnnotationItem?
     let uncoveredCandidates: [RedactionCandidate]
+
+    var isEmpty: Bool {
+        overlayItem == nil && chromeItem == nil && uncoveredCandidates.isEmpty
+    }
 }
 
 @MainActor
@@ -1677,10 +1734,12 @@ private final class AnnotationForegroundView: NSView {
     private static let handleDiameterPt: CGFloat = 8.0
 
     private var state: ForegroundRenderState = .empty
+    private var lastDirtyRect: CGRect = .null
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        isHidden = true
     }
 
     @available(*, unavailable)
@@ -1694,9 +1753,118 @@ private final class AnnotationForegroundView: NSView {
         nil
     }
 
-    func update(state: ForegroundRenderState) {
-        self.state = state
+    func invalidateForBoundsChange() {
+        guard !state.isEmpty else {
+            lastDirtyRect = .null
+            isHidden = true
+            return
+        }
+        isHidden = false
+        lastDirtyRect = computeDirtyRect(for: state)
         needsDisplay = true
+    }
+
+    func update(state nextState: ForegroundRenderState) {
+        if nextState.isEmpty {
+            let wasEmpty = state.isEmpty
+            state = nextState
+            lastDirtyRect = .null
+            isHidden = true
+            if !wasEmpty {
+                needsDisplay = false
+            }
+            return
+        }
+
+        if !isHidden && state == nextState {
+            return
+        }
+
+        let previousDirty = lastDirtyRect
+        state = nextState
+        let nextDirty = computeDirtyRect(for: nextState)
+        lastDirtyRect = nextDirty
+
+        if isHidden {
+            isHidden = false
+            // Force one full redraw on hidden -> visible so any stale pixels left in
+            // the retained layer backing store from before hiding are cleanly cleared.
+            needsDisplay = true
+            return
+        }
+
+        let combined: CGRect
+        if previousDirty.isNull || previousDirty.isEmpty {
+            combined = nextDirty
+        } else if nextDirty.isNull || nextDirty.isEmpty {
+            combined = previousDirty
+        } else {
+            combined = previousDirty.union(nextDirty)
+        }
+
+        let clipped = combined.intersection(bounds)
+        if clipped.isNull || clipped.isEmpty {
+            needsDisplay = true
+        } else {
+            setNeedsDisplay(clipped)
+        }
+    }
+
+    private func computeDirtyRect(for renderState: ForegroundRenderState) -> CGRect {
+        guard bounds.width > 0,
+              bounds.height > 0,
+              renderState.imagePixelSize.width > 0,
+              renderState.imagePixelSize.height > 0 else {
+            return bounds
+        }
+
+        let viewport = ViewportTransform(
+            imagePixelSize: renderState.imagePixelSize,
+            viewBounds: bounds
+        )
+        let viewZoom = max(
+            1.0,
+            max(
+                bounds.width / renderState.imagePixelSize.width,
+                bounds.height / renderState.imagePixelSize.height
+            ) * max(1.0, renderState.scaleFactor)
+        )
+        var dirty = CGRect.null
+
+        func includeItem(_ item: AnnotationItem) {
+            let pixelBounds = CanvasHitTesting.boundingPixelRect(
+                of: item,
+                scaleFactor: renderState.scaleFactor
+            )
+            let viewRect = viewport.pixelRectToViewRect(pixelBounds).standardized
+            let basePad = max(24.0, item.style.lineWidth * 4.5 * viewZoom + Self.handleDiameterPt * 2.0)
+            let extraX: CGFloat
+            let extraY: CGFloat
+            if case .text = item.payload {
+                // `textBoundingRect` uses a character-count heuristic; expand generously for wide glyphs (e.g. bold W/M/emoji).
+                extraX = max(basePad, viewRect.width * 0.5)
+                extraY = max(basePad, viewRect.height * 0.3)
+            } else {
+                extraX = basePad
+                extraY = basePad
+            }
+            let expanded = viewRect.insetBy(dx: -extraX, dy: -extraY)
+            dirty = dirty.isNull ? expanded : dirty.union(expanded)
+        }
+
+        if let overlayItem = renderState.overlayItem {
+            includeItem(overlayItem)
+        }
+        if let chromeItem = renderState.chromeItem {
+            includeItem(chromeItem)
+        }
+        for candidate in renderState.uncoveredCandidates {
+            let viewRect = viewport.pixelRectToViewRect(candidate.pixelRect).standardized
+            let expanded = viewRect.insetBy(dx: -6.0, dy: -6.0)
+            dirty = dirty.isNull ? expanded : dirty.union(expanded)
+        }
+
+        return dirty.isNull ? .null : dirty.intersection(bounds)
     }
 
     override func draw(_ dirtyRect: NSRect) {

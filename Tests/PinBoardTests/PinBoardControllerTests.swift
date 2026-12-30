@@ -612,3 +612,150 @@ private func makeTestImage(
     #expect(bounded.pin(for: createdIDs[4]) != nil)
     #expect(bounded.closedHistoryCount == 2)
 }
+
+@MainActor
+@Test func pinContentViewBlocksKeyDownAndCancelOperationWhileEditing() throws {
+    final class RecordingPinPanelDelegate: PinPanelDelegate {
+        var saveCount = 0
+        var copyCount = 0
+        var closeCount = 0
+        var clickThroughCount = 0
+        var zoomCount = 0
+        var resetZoomCount = 0
+
+        func pinPanelDidMove(_ panel: PinPanel, to frame: CGRect) {}
+        func pinPanel(_ panel: PinPanel, didScrollZoomBy factor: CGFloat, anchorGlobalPoint: CGPoint) { zoomCount += 1 }
+        func pinPanelDidResetZoom(_ panel: PinPanel, anchorGlobalPoint: CGPoint) { resetZoomCount += 1 }
+        func pinPanel(_ panel: PinPanel, didAdjustOpacityBy delta: CGFloat) {}
+        func pinPanelDidToggleCollapse(_ panel: PinPanel) {}
+        func pinPanelDidToggleClickThrough(_ panel: PinPanel) { clickThroughCount += 1 }
+        func pinPanelDidToggleEditing(_ panel: PinPanel) {}
+        func pinPanel(_ panel: PinPanel, didUpdateDocument document: CanvasDocument) {}
+        func pinPanelDidRequestCopy(_ panel: PinPanel) { copyCount += 1 }
+        func pinPanelDidRequestSave(_ panel: PinPanel) { saveCount += 1 }
+        func pinPanelDidRequestOCR(_ panel: PinPanel) {}
+        func pinPanelDidRequestClose(_ panel: PinPanel) { closeCount += 1 }
+    }
+
+    let backing = makeTestImage(width: 240, height: 140, scale: 2.0)
+    let highRiskCandidate = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Credential",
+        matchedText: "secret-fixture-value",
+        pixelRect: CGRect(x: 20, y: 20, width: 120, height: 24),
+        severity: .high
+    )
+    let doc = CanvasDocument(
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor,
+        redactionCandidates: [highRiskCandidate]
+    )
+    let editingItem = PinItem(
+        backingStore: backing,
+        document: doc,
+        isEditing: true,
+        lastFrameOnScreen: CGRect(x: 50, y: 50, width: 120, height: 70)
+    )
+
+    let panel = PinPanel(item: editingItem)
+    let delegate = RecordingPinPanelDelegate()
+    panel.pinDelegate = delegate
+    defer { panel.invalidate() }
+
+    let contentView = try #require(panel.contentView as? PinContentView)
+
+    let cmdS = try #require(NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command],
+        timestamp: 0, windowNumber: 0, context: nil,
+        characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1
+    ))
+    let keyX = try #require(NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 0, windowNumber: 0, context: nil,
+        characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7
+    ))
+    let keyPlus = try #require(NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 0, windowNumber: 0, context: nil,
+        characters: "=", charactersIgnoringModifiers: "=", isARepeat: false, keyCode: 24
+    ))
+    let keyEsc = try #require(NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 0, windowNumber: 0, context: nil,
+        characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53
+    ))
+
+    contentView.keyDown(with: cmdS)
+    contentView.keyDown(with: keyX)
+    contentView.keyDown(with: keyPlus)
+    contentView.keyDown(with: keyEsc)
+    contentView.cancelOperation(nil)
+
+    #expect(delegate.saveCount == 0)
+    #expect(delegate.copyCount == 0)
+    #expect(delegate.clickThroughCount == 0)
+    #expect(delegate.zoomCount == 0)
+    #expect(delegate.resetZoomCount == 0)
+    #expect(delegate.closeCount == 0)
+}
+
+@MainActor
+@Test func asyncBackgroundPinCloseSupportsImmediateReopenAndDrainsCleanly() async throws {
+    let controller = PinBoardController()
+    var stateChangeCount = 0
+    controller.onStateDidChange = { stateChangeCount += 1 }
+
+    let id1 = controller.pin(backingStore: makeTestImage(width: 200, height: 120, scale: 2.0))
+    let id2 = controller.pin(backingStore: makeTestImage(width: 220, height: 130, scale: 2.0))
+    let changesBeforeClose = stateChangeCount
+
+    // Close id1 in background -> immediately updates counts & notifies state change.
+    #expect(controller.closePin(id: id1, compressInBackground: true)?.id == id1)
+    #expect(controller.activePinCount == 1)
+    #expect(controller.closedHistoryCount == 1)
+    #expect(stateChangeCount > changesBeforeClose)
+
+    // Drain background compression -> stored compressed bytes in memory, zero disk writes.
+    await controller.waitForInFlightArchives()
+    #expect(controller.hasInFlightBackgroundWork == false)
+    #expect(controller.closedHistoryCount == 1)
+    #expect(controller.closedHistoryBytes > 0)
+
+    // Close id2 in background and reopen immediately (before waiting for background encode).
+    #expect(controller.closePin(id: id2, compressInBackground: true)?.id == id2)
+    #expect(controller.closedHistoryCount == 2)
+    #expect(controller.reopenLastClosed() == true)
+    #expect(controller.pin(for: id2) != nil)
+    #expect(controller.closedHistoryCount == 1)
+
+    await controller.waitForInFlightArchives()
+    // Reopened id2 must not be re-added when its background compression finishes.
+    #expect(controller.closedHistoryCount == 1)
+    #expect(controller.reopenLastClosed() == true)
+    #expect(controller.pin(for: id1) != nil)
+    #expect(controller.closedHistoryCount == 0)
+}
+
+@MainActor
+@Test func runOCRForPinClearsInFlightStateOnUnsupersededCancellationError() async throws {
+    let controller = PinBoardController()
+    let pinID = controller.pin(backingStore: makeTestImage(width: 120, height: 80, scale: 2.0))
+    let item = try #require(controller.pin(for: pinID))
+
+    var completionResult: Bool?
+    await withCheckedContinuation { continuation in
+        controller.runOCRForPin(
+            item,
+            ocrRecognizer: { _ in
+                throw CancellationError()
+            },
+            onComplete: { succeeded in
+                completionResult = succeeded
+                continuation.resume()
+            }
+        )
+    }
+
+    #expect(completionResult == false)
+    #expect(controller.hasInFlightBackgroundWork == false)
+}
