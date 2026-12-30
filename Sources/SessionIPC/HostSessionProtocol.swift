@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// Compact state summary mirrored from the ephemeral `SnapSealSession` back to the thin Host.
 public struct SessionStateSnapshot: Codable, Sendable, Equatable {
@@ -236,6 +237,8 @@ public enum SessionIPCCodec {
 /// archives and startup cleanup of stale temporary directories left by prior abnormal exits.
 public enum ClosedPinDirectoryHelper {
     public static let directoryPrefix = "com.vanxq.SnapSeal-closed-pins-"
+    public static let pendingDeletesSuffix = ".pending-deletes.json"
+    private static let logger = Logger(subsystem: "com.vanxq.SnapSeal", category: "ClosedPinDirectoryHelper")
 
     public static func directoryURL(
         hostPID: pid_t = ProcessInfo.processInfo.processIdentifier
@@ -246,8 +249,8 @@ public enum ClosedPinDirectoryHelper {
         )
     }
 
-    /// Removes stale `com.vanxq.SnapSeal-closed-pins-<pid>` directories whose owning host process
-    /// is no longer alive (and also removes the current host's directory if `preservingHostPID` is nil).
+    /// Removes stale `com.vanxq.SnapSeal-closed-pins-<pid>` directories (and their paired
+    /// `.pending-deletes.json` sidecar manifests) whose owning host process is no longer alive.
     @discardableResult
     public static func cleanupStaleDirectories(
         in baseDirectory: URL = FileManager.default.temporaryDirectory,
@@ -264,37 +267,63 @@ public enum ClosedPinDirectoryHelper {
 
         let currentPID = getpid()
         var removedCount = 0
+        var staleSidecars: [(pid: pid_t, url: URL)] = []
 
         for url in urls {
             let name = url.lastPathComponent
             guard name.hasPrefix(directoryPrefix) else { continue }
-            let pidString = String(name.dropFirst(directoryPrefix.count))
-            guard !pidString.isEmpty,
-                  pidString.allSatisfy({ $0 >= "0" && $0 <= "9" }),
-                  let ownerPID = Int32(pidString),
-                  ownerPID > 0 else {
+            let remainder = String(name.dropFirst(directoryPrefix.count))
+
+            if remainder.hasSuffix(pendingDeletesSuffix) {
+                let pidString = String(remainder.dropLast(pendingDeletesSuffix.count))
+                guard let pid = parseOwnerPID(pidString) else { continue }
+                staleSidecars.append((pid: pid, url: url))
                 continue
             }
 
-            let pid = pid_t(ownerPID)
+            guard let pid = parseOwnerPID(remainder) else { continue }
             if let preservingHostPID, pid == preservingHostPID {
                 continue
             }
 
-            let shouldRemove: Bool
-            if pid == currentPID {
-                shouldRemove = true
-            } else {
-                shouldRemove = (Darwin.kill(pid, 0) != 0 && errno == ESRCH)
-            }
-
+            let shouldRemove = (pid == currentPID) || (Darwin.kill(pid, 0) != 0 && errno == ESRCH)
             if shouldRemove {
                 do {
                     try fileManager.removeItem(at: url)
                     removedCount += 1
+                } catch where isFileNotFoundError(error) {
+                    // Already removed concurrently.
                 } catch {
-                    // Best-effort cleanup of stale directories.
+                    logger.error(
+                        "Failed to remove stale closed-pin directory \(name, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
                 }
+            }
+        }
+
+        for sidecar in staleSidecars {
+            if let preservingHostPID, sidecar.pid == preservingHostPID {
+                continue
+            }
+            let shouldRemove = (sidecar.pid == currentPID)
+                || (Darwin.kill(sidecar.pid, 0) != 0 && errno == ESRCH)
+            guard shouldRemove else { continue }
+
+            let matchingDir = baseDirectory.appendingPathComponent(
+                "\(directoryPrefix)\(sidecar.pid)",
+                isDirectory: true
+            )
+            // Keep the pending-deletes manifest intact if its directory still exists on disk.
+            guard !fileManager.fileExists(atPath: matchingDir.path) else { continue }
+
+            do {
+                try fileManager.removeItem(at: sidecar.url)
+            } catch where isFileNotFoundError(error) {
+                // Already removed.
+            } catch {
+                logger.error(
+                    "Failed to remove stale pending-deletes manifest \(sidecar.url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
             }
         }
 
@@ -336,7 +365,64 @@ public enum ClosedPinDirectoryHelper {
     }
 
     public static func removeDirectory(_ directoryURL: URL) {
-        try? FileManager.default.removeItem(at: directoryURL)
+        let fileManager = FileManager.default
+        var directoryRemoved = false
+        do {
+            try fileManager.removeItem(at: directoryURL)
+            directoryRemoved = true
+        } catch where isFileNotFoundError(error) {
+            directoryRemoved = true
+        } catch {
+            logger.error(
+                "Failed to remove closed-pin directory \(directoryURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+        }
+
+        guard directoryRemoved else { return }
+
+        let standardized = directoryURL.standardizedFileURL
+        let sidecarURL = standardized.deletingLastPathComponent().appendingPathComponent(
+            "\(standardized.lastPathComponent)\(pendingDeletesSuffix)",
+            isDirectory: false
+        )
+        do {
+            try fileManager.removeItem(at: sidecarURL)
+        } catch where isFileNotFoundError(error) {
+            // Sidecar already absent.
+        } catch {
+            logger.error(
+                "Failed to remove closed-pin pending-deletes manifest \(sidecarURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+        }
+    }
+
+    private static func parseOwnerPID(_ pidString: String) -> pid_t? {
+        guard !pidString.isEmpty,
+              pidString.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let ownerPID = Int32(pidString),
+              ownerPID > 0 else {
+            return nil
+        }
+        return pid_t(ownerPID)
+    }
+
+    private static func isFileNotFoundError(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            if underlying.domain == NSCocoaErrorDomain && underlying.code == NSFileNoSuchFileError {
+                return true
+            }
+            if underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func hasValidSequencePrefix(_ stem: String) -> Bool {

@@ -66,9 +66,13 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit")
             ]
         ),
+        .target(
+            name: "SnapSealVersion",
+            path: "Sources/SnapSealVersion"
+        ),
         .executableTarget(
             name: "SnapSealApp",
-            dependencies: ["SessionIPC"],
+            dependencies: ["SessionIPC", "SnapSealVersion"],
             path: "Sources/SnapSealApp",
             linkerSettings: [
                 .linkedFramework("Carbon"),

@@ -523,9 +523,17 @@ private final class SessionTestObserver {
         "\(ClosedPinDirectoryHelper.directoryPrefix)\(deadPID)",
         isDirectory: true
     )
+    let deadSidecar = baseDir.appendingPathComponent(
+        "\(ClosedPinDirectoryHelper.directoryPrefix)\(deadPID)\(ClosedPinDirectoryHelper.pendingDeletesSuffix)",
+        isDirectory: false
+    )
     let liveDir = baseDir.appendingPathComponent(
         "\(ClosedPinDirectoryHelper.directoryPrefix)\(livePID)",
         isDirectory: true
+    )
+    let liveSidecar = baseDir.appendingPathComponent(
+        "\(ClosedPinDirectoryHelper.directoryPrefix)\(livePID)\(ClosedPinDirectoryHelper.pendingDeletesSuffix)",
+        isDirectory: false
     )
     let unrelatedDir = baseDir.appendingPathComponent("unrelated-temp-dir", isDirectory: true)
 
@@ -533,24 +541,29 @@ private final class SessionTestObserver {
     try fm.createDirectory(at: liveDir, withIntermediateDirectories: true)
     try fm.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
     try Data("stale".utf8).write(to: deadDir.appendingPathComponent("00000000000000000001-a.png"))
+    try Data("[]".utf8).write(to: deadSidecar)
+    try Data("[]".utf8).write(to: liveSidecar)
 
-    // 1. When preserving livePID (opt-in disk mode), dead PID residue is removed and livePID + unrelated stay.
+    // 1. When preserving livePID (opt-in disk mode), dead PID dir + sidecar are removed while livePID + unrelated stay.
     let removedWithPreserve = ClosedPinDirectoryHelper.cleanupStaleDirectories(
         in: baseDir,
         preservingHostPID: livePID
     )
     #expect(removedWithPreserve == 1)
     #expect(!fm.fileExists(atPath: deadDir.path))
+    #expect(!fm.fileExists(atPath: deadSidecar.path))
     #expect(fm.fileExists(atPath: liveDir.path))
+    #expect(fm.fileExists(atPath: liveSidecar.path))
     #expect(fm.fileExists(atPath: unrelatedDir.path))
 
-    // 2. When preservingHostPID == nil (default zero-disk mode), current PID dir is also cleaned while unrelated stays.
+    // 2. When preservingHostPID == nil (default zero-disk mode), current PID dir + sidecar are also cleaned while unrelated stays.
     let removedWithoutPreserve = ClosedPinDirectoryHelper.cleanupStaleDirectories(
         in: baseDir,
         preservingHostPID: nil
     )
     #expect(removedWithoutPreserve == 1)
     #expect(!fm.fileExists(atPath: liveDir.path))
+    #expect(!fm.fileExists(atPath: liveSidecar.path))
     #expect(fm.fileExists(atPath: unrelatedDir.path))
 }
 

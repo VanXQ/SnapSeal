@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
+import os
 import Testing
 @testable import CanvasModel
 @testable import PinBoard
@@ -720,4 +722,188 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     dedup.reset()
     #expect(dedup.isDuplicate(kind: .magnify, timestamp: 100.0) == false)
     #expect(dedup.isDuplicate(kind: .scrollWheel, timestamp: 100.002) == false)
+}
+
+@Test func closedPinArchiveStorePersistsAndRetriesFailedDeletionsAcrossPermissionLockedDirectory() throws {
+    let fm = FileManager.default
+    let parentDir = fm.temporaryDirectory
+        .appendingPathComponent("SnapSealArchiveRetryPerm-\(UUID().uuidString)", isDirectory: true)
+    let archiveDir = parentDir.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        _ = archiveDir.withUnsafeFileSystemRepresentation { path in
+            path.map { chmod($0, 0o700) } ?? 0
+        }
+        try? fm.removeItem(at: parentDir)
+    }
+
+    let recordedFailures = OSAllocatedUnfairLock<[(url: URL, context: String)]>(initialState: [])
+    let recordFailure: ClosedPinArchiveStore.DeletionFailureHandler = { url, context, _ in
+        recordedFailures.withLock { $0.append((url, context)) }
+    }
+
+    // 1. Push a closed pin, then lock archiveDir to 0500 so reads succeed while unlinks fail with EACCES.
+    let store1 = ClosedPinArchiveStore(directoryURL: archiveDir, onDeletionFailure: recordFailure)
+    let pin1 = PinItem(
+        backingStore: makePinBacking(width: 64, height: 64, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 10, y: 10, width: 32, height: 32)
+    )
+    store1.push(try #require(ClosedPinRecord.compress(from: pin1)))
+    #expect(try fm.contentsOfDirectory(at: archiveDir, includingPropertiesForKeys: nil).count == 2)
+
+    let lockStatus = archiveDir.withUnsafeFileSystemRepresentation { path in
+        path.map { chmod($0, 0o500) } ?? -1
+    }
+    #expect(lockStatus == 0)
+
+    let popped = try #require(store1.popLatest())
+    #expect(popped.id == pin1.id)
+
+    let popContexts = recordedFailures.withLock { Set($0.map(\.context)) }
+    #expect(popContexts.contains("popPNG"))
+    #expect(popContexts.contains("popJSON"))
+    #expect(store1.pendingDeletionPaths().count == 2)
+    #expect(store1.count() == 0)
+    #expect(fm.fileExists(atPath: store1.pendingDeletionsURL.path))
+
+    let manifestAttrs = try fm.attributesOfItem(atPath: store1.pendingDeletionsURL.path)
+    let manifestMode = try #require((manifestAttrs[.posixPermissions] as? NSNumber)?.intValue)
+    #expect((manifestMode & 0o777) == 0o600)
+
+    // 2. Restart while still 0500: startup retry explicitly records failure and retains pending queue.
+    recordedFailures.withLock { $0.removeAll() }
+    let storeWhileLocked = ClosedPinArchiveStore(directoryURL: archiveDir, onDeletionFailure: recordFailure)
+    let lockedRetryContexts = recordedFailures.withLock { $0.map(\.context) }
+    #expect(lockedRetryContexts.count == 2)
+    #expect(lockedRetryContexts.allSatisfy { $0 == "retryPendingDelete" })
+    #expect(storeWhileLocked.pendingDeletionPaths().count == 2)
+    #expect(storeWhileLocked.count() == 0)
+    #expect(storeWhileLocked.popLatest() == nil)
+
+    // 3. Restore 0700 permissions and re-initialize: startup drains pending queue with zero residue.
+    let unlockStatus = archiveDir.withUnsafeFileSystemRepresentation { path in
+        path.map { chmod($0, 0o700) } ?? -1
+    }
+    #expect(unlockStatus == 0)
+
+    recordedFailures.withLock { $0.removeAll() }
+    let storeAfterUnlock = ClosedPinArchiveStore(directoryURL: archiveDir, onDeletionFailure: recordFailure)
+    #expect(recordedFailures.withLock { $0.isEmpty })
+    #expect(storeAfterUnlock.pendingDeletionPaths().isEmpty)
+    #expect(!fm.fileExists(atPath: storeAfterUnlock.pendingDeletionsURL.path))
+    #expect(try fm.contentsOfDirectory(at: archiveDir, includingPropertiesForKeys: nil).isEmpty)
+
+    // 4. Repeat with clearAll() while locked at 0500, then verify next startup removes archiveDir completely.
+    let pin2 = PinItem(
+        backingStore: makePinBacking(width: 64, height: 64, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 20, y: 20, width: 32, height: 32)
+    )
+    storeAfterUnlock.push(try #require(ClosedPinRecord.compress(from: pin2)))
+    #expect(archiveDir.withUnsafeFileSystemRepresentation { $0.map { chmod($0, 0o500) } ?? -1 } == 0)
+
+    storeAfterUnlock.clearAll()
+    let clearContexts = recordedFailures.withLock { Set($0.map(\.context)) }
+    #expect(clearContexts.contains("clearAll"))
+    #expect(storeAfterUnlock.pendingDeletionPaths().count == 1)
+    #expect(storeAfterUnlock.count() == 0)
+    #expect(fm.fileExists(atPath: storeAfterUnlock.pendingDeletionsURL.path))
+
+    #expect(archiveDir.withUnsafeFileSystemRepresentation { $0.map { chmod($0, 0o700) } ?? -1 } == 0)
+    recordedFailures.withLock { $0.removeAll() }
+    let storeAfterClearRetry = ClosedPinArchiveStore(directoryURL: archiveDir, onDeletionFailure: recordFailure)
+    #expect(recordedFailures.withLock { $0.isEmpty })
+    #expect(storeAfterClearRetry.pendingDeletionPaths().isEmpty)
+    #expect(!fm.fileExists(atPath: archiveDir.path))
+    #expect(!fm.fileExists(atPath: storeAfterClearRetry.pendingDeletionsURL.path))
+}
+
+@Test func closedPinArchiveStoreTracksEvictionFailuresIgnoresNoSuchFileAndPrunesOutOfScopeManifestPaths() throws {
+    let fm = FileManager.default
+    let parentDir = fm.temporaryDirectory
+        .appendingPathComponent("SnapSealArchiveInjected-\(UUID().uuidString)", isDirectory: true)
+    let archiveDir = parentDir.appendingPathComponent("archive", isDirectory: true)
+    let externalDecoy = parentDir.appendingPathComponent("outside-decoy.txt", isDirectory: false)
+    try fm.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try Data("keep-me".utf8).write(to: externalDecoy)
+    defer { try? fm.removeItem(at: parentDir) }
+
+    let pin1 = PinItem(
+        backingStore: makePinBacking(width: 48, height: 48, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 24, height: 24)
+    )
+    let pin2 = PinItem(
+        backingStore: makePinBacking(width: 48, height: 48, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 4, y: 4, width: 24, height: 24)
+    )
+    let pin1ID = pin1.id.uuidString
+
+    let removerMode = OSAllocatedUnfairLock<String>(initialState: "fail-pin1")
+    let failures = OSAllocatedUnfairLock<[(url: URL, context: String)]>(initialState: [])
+
+    let injectedRemover: ClosedPinArchiveStore.ItemRemover = { url in
+        let mode = removerMode.withLock { $0 }
+        if mode == "fail-pin1", url.lastPathComponent.contains(pin1ID) {
+            throw POSIXError(.EACCES)
+        }
+        if mode == "no-such-file" {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError)
+        }
+        try FileManager.default.removeItem(at: url)
+    }
+
+    let store = ClosedPinArchiveStore(
+        directoryURL: archiveDir,
+        maxEntries: 1,
+        itemRemover: injectedRemover,
+        onDeletionFailure: { url, context, _ in
+            failures.withLock { $0.append((url, context)) }
+        }
+    )
+
+    store.push(try #require(ClosedPinRecord.compress(from: pin1)))
+    store.push(try #require(ClosedPinRecord.compress(from: pin2)))
+
+    let evictionContexts = failures.withLock { Set($0.map(\.context)) }
+    #expect(evictionContexts == Set(["evictPNG", "evictJSON"]))
+    #expect(store.pendingDeletionPaths().count == 2)
+    #expect(store.count() == 1)
+
+    // Inject an out-of-scope path into the persisted manifest and verify it is pruned without touching it.
+    let existingPending = store.pendingDeletionPaths()
+    let tamperedManifest = existingPending + [externalDecoy.path]
+    try JSONEncoder().encode(tamperedManifest).write(to: store.pendingDeletionsURL, options: .atomic)
+
+    // Restart with normal removal enabled: pin1 residue is purged, pin2 remains, decoy is untouched.
+    failures.withLock { $0.removeAll() }
+    let recovered = ClosedPinArchiveStore(
+        directoryURL: archiveDir,
+        maxEntries: 1,
+        onDeletionFailure: { url, context, _ in
+            failures.withLock { $0.append((url, context)) }
+        }
+    )
+    #expect(failures.withLock { $0.isEmpty })
+    #expect(recovered.pendingDeletionPaths().isEmpty)
+    #expect(!fm.fileExists(atPath: recovered.pendingDeletionsURL.path))
+    #expect(fm.fileExists(atPath: externalDecoy.path))
+    #expect(recovered.count() == 1)
+
+    let remainingFiles = try fm.contentsOfDirectory(at: archiveDir, includingPropertiesForKeys: nil)
+    #expect(remainingFiles.count == 2)
+    #expect(remainingFiles.allSatisfy { !$0.lastPathComponent.contains(pin1ID) })
+
+    // Verify NSFileNoSuchFileError is ignored silently (not recorded as a deletion failure).
+    removerMode.withLock { $0 = "no-such-file" }
+    let noSuchFileStore = ClosedPinArchiveStore(
+        directoryURL: archiveDir,
+        maxEntries: 1,
+        itemRemover: injectedRemover,
+        onDeletionFailure: { url, context, _ in
+            failures.withLock { $0.append((url, context)) }
+        }
+    )
+    let poppedPin2 = try #require(noSuchFileStore.popLatest())
+    #expect(poppedPin2.id == pin2.id)
+    #expect(failures.withLock { $0.isEmpty })
+    #expect(noSuchFileStore.pendingDeletionPaths().isEmpty)
 }
