@@ -46,7 +46,18 @@ fi
 
 cd "$ROOT_DIR"
 
-BUILD_FLAGS=(-c release -Xswiftc -warnings-as-errors -Xlinker -dead_strip)
+GIT_DESC="$(git describe --always --dirty --abbrev=8)"
+if [[ -z "$GIT_DESC" ]]; then
+    echo "Error: Failed to determine GIT_DESC via git describe." >&2
+    exit 1
+fi
+
+BUILD_FLAGS=(
+    -c release
+    -Xswiftc -warnings-as-errors
+    -Xcc "-DGIT_DESC=\"${GIT_DESC}\""
+    -Xlinker -dead_strip
+)
 swift build "${BUILD_FLAGS[@]}" --product "$APP_NAME"
 swift build "${BUILD_FLAGS[@]}" --product "$SESSION_NAME"
 swift build "${BUILD_FLAGS[@]}" --product "$VISION_WORKER_NAME"
@@ -140,6 +151,12 @@ fi
 
 codesign --verify --deep --strict --verbose=2 "$DIST_APP"
 "${ROOT_DIR}/scripts/verify-architecture.sh" "$DIST_APP"
+BUILT_VERSION="$("${DIST_APP}/Contents/MacOS/${APP_NAME}" --version)"
+if [[ "$BUILT_VERSION" != "$GIT_DESC" ]]; then
+    echo "Error: Built binary --version mismatch (got '${BUILT_VERSION}', expected '${GIT_DESC}')." >&2
+    exit 1
+fi
+echo "Version: ${BUILT_VERSION}"
 echo "Bundle size: $(du -sh "$DIST_APP" | awk '{print $1}')"
 
 if [[ "$DO_INSTALL" == true ]]; then

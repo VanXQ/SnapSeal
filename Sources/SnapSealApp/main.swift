@@ -1,6 +1,12 @@
 import AppKit
 import Darwin
 import Foundation
+import SnapSealVersion
+
+if CommandLine.arguments.contains("--version") {
+    print(String(cString: snapseal_git_desc()))
+    Darwin.exit(0)
+}
 
 if CommandLine.arguments.contains("--launch-at-login-status") {
     print(LaunchAtLoginManager.currentState().rawValue)
