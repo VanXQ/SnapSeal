@@ -1008,14 +1008,19 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     let readErrorCount = OSAllocatedUnfairLock<Int>(initialState: 0)
     let jsonCorruptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
     let successfulManifestReads = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let inFlightManifestReads = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let writesFinished = OSAllocatedUnfairLock<Bool>(initialState: false)
     let stopReader = OSAllocatedUnfairLock<Bool>(initialState: false)
     let manifestURL = storeA.pendingDeletionsURL
 
-    // Synchronization barriers ensure workerA, workerB, and concurrent reader/retry truly interleave.
+    // Synchronization barriers ensure workerA, workerB, and concurrent reader/retry truly interleave,
+    // and guarantee at least one valid manifest read occurs DURING active concurrent writes.
     let readyGroup = DispatchGroup()
     let startSignalA = DispatchSemaphore(value: 0)
     let startSignalB = DispatchSemaphore(value: 0)
     let startSignalReader = DispatchSemaphore(value: 0)
+    let observedInFlightRead = DispatchSemaphore(value: 0)
+    let signaledInFlightRead = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     readyGroup.enter()
     group.enter()
@@ -1029,6 +1034,17 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
                 do {
                     _ = try JSONDecoder().decode([String].self, from: data)
                     successfulManifestReads.withLock { $0 += 1 }
+                    if !writesFinished.withLock({ $0 }) {
+                        inFlightManifestReads.withLock { $0 += 1 }
+                        let shouldSignal = signaledInFlightRead.withLock { already -> Bool in
+                            guard !already else { return false }
+                            already = true
+                            return true
+                        }
+                        if shouldSignal {
+                            observedInFlightRead.signal()
+                        }
+                    }
                 } catch {
                     jsonCorruptCount.withLock { $0 += 1 }
                 }
@@ -1052,8 +1068,13 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
         defer { batchGroup.leave() }
         readyGroup.leave()
         startSignalA.wait()
-        for record in batchRecordsA {
+        for (index, record) in batchRecordsA.enumerated() {
             storeA.push(record)
+            // After triggering the first eviction, synchronize with the concurrent reader so
+            // at least one valid manifest read deterministically happens while writes are in flight.
+            if index == 1 {
+                _ = observedInFlightRead.wait(timeout: .now() + 2.0)
+            }
         }
     }
 
@@ -1077,18 +1098,15 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     batchGroup.wait()
     // Push one unprotected final record so all 20 protected records from both instances have been evicted.
     storeA.push(finalSurvivorRecord)
-    // Ensure at least one concurrent reader pass observes the populated manifest before stopping.
-    let readDeadline = Date().addingTimeInterval(2.0)
-    while successfulManifestReads.withLock({ $0 }) == 0 && Date() < readDeadline {
-        Thread.sleep(forTimeInterval: 0.002)
-    }
+    writesFinished.withLock { $0 = true }
     stopReader.withLock { $0 = true }
     group.wait()
 
-    // Zero read errors, zero torn/corrupt JSON decodes, and verified concurrent manifest sampling > 0.
+    // Zero read errors, zero torn/corrupt JSON decodes, and verified concurrent manifest sampling > 0 during active writes.
     #expect(readErrorCount.withLock { $0 } == 0)
     #expect(jsonCorruptCount.withLock { $0 } == 0)
     #expect(successfulManifestReads.withLock { $0 } > 0)
+    #expect(inFlightManifestReads.withLock { $0 } > 0)
 
     // All 20 protected records (2 files each = 40 paths) MUST be tracked in the shared sidecar with zero loss.
     let expectedProtectedCount = perInstanceCount * 2 * 2
@@ -1243,4 +1261,41 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     #expect(badEntryFailures.withLock { $0.contains("popDecodeJSON") })
     #expect(fm.fileExists(atPath: pngFile.path))
     #expect(fm.fileExists(atPath: jsonFile.path))
+
+    // 5. `popLatest` MUST decode and validate PNG via ImageIO BEFORE deleting PNG/JSON:
+    //    both truncated PNG bytes AND non-empty bogus bytes with valid JSON MUST preserve both files byte-for-byte.
+    let badPNGParent = rootDir.appendingPathComponent("bad-png-entry", isDirectory: true)
+    let badPNGArchive = badPNGParent.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: badPNGParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+    let badPNGFailures = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let badPNGStore = ClosedPinArchiveStore(
+        directoryURL: badPNGArchive,
+        onDeletionFailure: { _, context, _ in
+            badPNGFailures.withLock { $0.append(context) }
+        }
+    )
+    badPNGStore.push(sampleRecord)
+    let badPNGFiles = try fm.contentsOfDirectory(at: badPNGArchive, includingPropertiesForKeys: nil)
+    let validJSONFile = try #require(badPNGFiles.first { $0.pathExtension == "json" })
+    let targetPNGFile = try #require(badPNGFiles.first { $0.pathExtension == "png" })
+    let originalJSONBytes = try Data(contentsOf: validJSONFile)
+    let originalPNGBytes = try Data(contentsOf: targetPNGFile)
+
+    // 5a. Truncated real PNG + valid JSON -> rejected via ImageIO, both files preserved byte-for-byte.
+    let truncatedPNGBytes = Data(originalPNGBytes.prefix(max(16, originalPNGBytes.count / 2)))
+    try truncatedPNGBytes.write(to: targetPNGFile, options: .atomic)
+    #expect(badPNGStore.popLatest() == nil)
+    #expect(badPNGFailures.withLock { $0.contains("popInvalidPNG") })
+    #expect(try Data(contentsOf: targetPNGFile) == truncatedPNGBytes)
+    #expect(try Data(contentsOf: validJSONFile) == originalJSONBytes)
+
+    // 5b. Non-empty non-PNG bytes + valid JSON -> rejected via ImageIO, both files preserved byte-for-byte.
+    badPNGFailures.withLock { $0.removeAll() }
+    let bogusPNGBytes = Data("not-a-valid-png-payload-12345".utf8)
+    try bogusPNGBytes.write(to: targetPNGFile, options: .atomic)
+    #expect(badPNGStore.popLatest() == nil)
+    #expect(badPNGFailures.withLock { $0.contains("popInvalidPNG") })
+    #expect(try Data(contentsOf: targetPNGFile) == bogusPNGBytes)
+    #expect(try Data(contentsOf: validJSONFile) == originalJSONBytes)
 }

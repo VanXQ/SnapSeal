@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import ImageIO
 import os
+import UniformTypeIdentifiers
 
 /// Compressed, disk-serializable snapshot of a recently closed pin.
 /// Retains only compressed PNG bytes plus the unflattened vector `CanvasDocument` — never an uncompressed `CGImage`.
@@ -627,7 +628,7 @@ public final class ClosedPinArchiveStore: Sendable {
                 preservedUnreadableEntries.append(entry)
                 continue
             }
-            guard !pngData.isEmpty else {
+            guard Self.isValidDecodablePNG(pngData) else {
                 recordFailure(
                     url: entry.pngURL,
                     context: "popInvalidPNG",
@@ -678,6 +679,28 @@ public final class ClosedPinArchiveStore: Sendable {
         let remainingBytes = preservedUnreadableEntries.reduce(0) { $0 + $1.totalBytes }
         updateCachedStats(count: preservedUnreadableEntries.count, totalBytes: remainingBytes)
         return nil
+    }
+
+    private static func isValidDecodablePNG(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let sourceType = CGImageSourceGetType(source) as String?,
+              sourceType == UTType.png.identifier,
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetCount(source) > 0 else {
+            return false
+        }
+        let decodeOptions: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false
+        ]
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary),
+              cgImage.width > 0,
+              cgImage.height > 0,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+            return false
+        }
+        return true
     }
 
     // MARK: - Deletion Tracking & Persistence
