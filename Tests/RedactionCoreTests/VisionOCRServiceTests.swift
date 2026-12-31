@@ -515,8 +515,12 @@ private func expectRectApproximatelyEqual(
 }
 
 @Test func deduplicateTiledCandidatesTakesUnionForSeamTruncatedDuplicatesAndPreservesDistinctTexts() {
-    // 1. Seam-truncated box arrives BEFORE fuller box (different heights, partial intersection, substring text):
-    //    merged box MUST cover 100% of BOTH original boxes and retain the fuller matched text.
+    let tiles = VisionOCRService.verticalTileRects(forPixelSize: CGSize(width: 1000, height: 4000))
+    // Expect 3 bands: [0..1600], [1440..3040], [2400..4000]
+    #expect(tiles.count == 3)
+
+    // 1. Adjacent bands (0 & 1), genuine seam-truncated box touching band 0 bottom cut (y=1600)
+    //    arrives BEFORE fuller box in band 1: merged union box MUST cover 100% of BOTH and keep fuller text.
     let truncatedTop = RedactionCandidate(
         ruleID: "github-token",
         label: "GitHub Token",
@@ -532,49 +536,105 @@ private func expectRectApproximatelyEqual(
         severity: .high
     )
 
-    // 2. Same ruleID, overlapping/partially intersecting boxes, DIFFERENT matched texts:
-    //    BOTH MUST be retained (never silently dropped!).
+    // 2. Same band (band 0), same ruleID, substring texts, horizontally staggered by 60 px
+    //    (each width 100 -> x=[100..200] & x=[160..260]): MUST NOT merge (prevents coverage dilution!).
+    let sameBandLeft = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret Value",
+        matchedText: "token_alpha_123456",
+        pixelRect: CGRect(x: 100, y: 300, width: 100, height: 28),
+        severity: .high
+    )
+    let sameBandRight = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret Value",
+        matchedText: "token_alpha_123456_ext",
+        pixelRect: CGRect(x: 160, y: 304, width: 100, height: 28),
+        severity: .high
+    )
+
+    // 3. Adjacent bands (0 & 1), inside overlap seam [1440..1600], substring texts WITHOUT
+    //    seam-truncation evidence (center of seam, 76 px from both cut edges) & staggered: MUST NOT merge.
+    let midSeamA = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret Value",
+        matchedText: "mid_seam_key",
+        pixelRect: CGRect(x: 400, y: 1500, width: 100, height: 24),
+        severity: .high
+    )
+    let midSeamB = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret Value",
+        matchedText: "mid_seam_key_longer",
+        pixelRect: CGRect(x: 460, y: 1502, width: 100, height: 24),
+        severity: .high
+    )
+
+    // 4. Same ruleID, overlapping boxes, DIFFERENT matched texts across adjacent seam: BOTH retained.
     let distinctEmailA = RedactionCandidate(
         ruleID: "email-address",
         label: "Email",
         matchedText: "alice@corp.net",
-        pixelRect: CGRect(x: 50, y: 2000, width: 180, height: 30),
+        pixelRect: CGRect(x: 50, y: 1500, width: 180, height: 30),
         severity: .medium
     )
     let distinctEmailB = RedactionCandidate(
         ruleID: "email-address",
         label: "Email",
         matchedText: "bob@corp.net",
-        pixelRect: CGRect(x: 70, y: 2012, width: 160, height: 30),
+        pixelRect: CGRect(x: 70, y: 1512, width: 160, height: 30),
         severity: .medium
     )
 
-    // 3. Exact duplicate text with different heights and partial intersection -> union covers both.
+    // 5. Adjacent bands (1 & 2) exact duplicate inside seam [2400..3040] with aligned X -> union merges.
     let dupHeightA = RedactionCandidate(
         ruleID: "aws-access-key",
         label: "AWS Access Key",
         matchedText: "\("AKIA")IOSFODNN7EXAMPLE",
-        pixelRect: CGRect(x: 40, y: 3100, width: 220, height: 24),
+        pixelRect: CGRect(x: 40, y: 2500, width: 220, height: 24),
         severity: .high
     )
     let dupHeightB = RedactionCandidate(
         ruleID: "aws-access-key",
         label: "AWS Access Key",
         matchedText: "\("AKIA")IOSFODNN7EXAMPLE",
-        pixelRect: CGRect(x: 44, y: 3108, width: 228, height: 32),
+        pixelRect: CGRect(x: 44, y: 2508, width: 228, height: 32),
         severity: .high
     )
 
-    let raw = [truncatedTop, fullBottom, distinctEmailA, distinctEmailB, dupHeightA, dupHeightB]
-    let deduped = VisionOCRService.deduplicateTiledCandidates(raw)
+    let tiledInputs: [VisionOCRService.TiledRedactionCandidate] = [
+        .init(bandIndex: 0, candidate: truncatedTop),
+        .init(bandIndex: 1, candidate: fullBottom),
+        .init(bandIndex: 0, candidate: sameBandLeft),
+        .init(bandIndex: 0, candidate: sameBandRight),
+        .init(bandIndex: 0, candidate: midSeamA),
+        .init(bandIndex: 1, candidate: midSeamB),
+        .init(bandIndex: 0, candidate: distinctEmailA),
+        .init(bandIndex: 1, candidate: distinctEmailB),
+        .init(bandIndex: 1, candidate: dupHeightA),
+        .init(bandIndex: 2, candidate: dupHeightB)
+    ]
 
-    // Expect 4 candidates: 1 merged github-token + 2 distinct emails + 1 merged aws-access-key.
-    #expect(deduped.count == 4)
+    let deduped = VisionOCRService.deduplicateTiledCandidates(tiledInputs, tiles: tiles)
+
+    // Expect 8 candidates:
+    // 1 merged github-token + 2 unmerged same-band kv-secret + 2 unmerged mid-seam kv-secret
+    // + 2 distinct emails + 1 merged aws-access-key.
+    #expect(deduped.count == 8)
 
     let mergedGitHub = deduped.filter { $0.ruleID == "github-token" }
     #expect(mergedGitHub.count == 1)
     #expect(mergedGitHub.first?.matchedText == fullBottom.matchedText)
     #expect(mergedGitHub.first?.pixelRect == truncatedTop.pixelRect.union(fullBottom.pixelRect))
+
+    let keptKV = deduped.filter { $0.ruleID == "kv-secret" }
+    #expect(keptKV.count == 4)
+    #expect(Set(keptKV.map(\.matchedText)) == Set([
+        sameBandLeft.matchedText,
+        sameBandRight.matchedText,
+        midSeamA.matchedText,
+        midSeamB.matchedText
+    ]))
 
     let keptEmails = deduped.filter { $0.ruleID == "email-address" }
     #expect(keptEmails.count == 2)
@@ -584,16 +644,38 @@ private func expectRectApproximatelyEqual(
     #expect(mergedAWS.count == 1)
     #expect(mergedAWS.first?.pixelRect == dupHeightA.pixelRect.union(dupHeightB.pixelRect))
 
-    // Verify 100% coverage of EVERY input original candidate rect by applying every deduped candidate
-    // (using threshold: 1.0 so distinct emails intentionally synthesized with 60% vertical overlap to
-    // stress-test the 40% tile-merge gate each emit their own mask).
+    // Guard anti-dilution check: masking ONLY sameBandLeft leaves sameBandRight at 40% coverage (< 60%),
+    // so `evaluateRedactionExportGuard` MUST stay strictly blocked.
+    let sameBandOnly = keptKV.filter { $0.pixelRect.minY < 500 }
+    #expect(sameBandOnly.count == 2)
+    let guardDocID = UUID()
+    let guardDoc = CanvasDocument(
+        id: guardDocID,
+        baseImageSize: CGSize(width: 1000, height: 4000),
+        baseScaleFactor: 2.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: sameBandLeft.pixelRect,
+                    style: .smartFill,
+                    source: .manual,
+                    severity: nil
+                )
+            )
+        ],
+        redactionCandidates: sameBandOnly,
+        redactionScanState: .succeeded(documentID: guardDocID, generation: 1)
+    )
+    #expect(guardDoc.evaluateRedactionExportGuard(guardEnabled: true) == .block(.uncoveredHighRisk(count: 1)))
+
+    // Verify 100% coverage of EVERY input original candidate rect by applying every deduped candidate.
     var doc = CanvasDocument(
         baseImageSize: CGSize(width: 1000, height: 4000),
         baseScaleFactor: 2.0,
         redactionCandidates: deduped
     )
     _ = doc.applyRedactionCandidates(style: .smartFill, threshold: 1.0)
-    for original in raw {
-        #expect(doc.coverageRatio(of: original) >= 0.999)
+    for item in tiledInputs {
+        #expect(doc.coverageRatio(of: item.candidate) >= 0.999)
     }
 }

@@ -28,13 +28,23 @@ public final class ScrollFrameBackpressureQueue<Element: Sendable>: @unchecked S
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
     private let workerQueue: DispatchQueue
     private let consumer: @Sendable (Element) -> Void
+    private let afterConsumeForTesting: (@Sendable () -> Void)?
 
-    public init(
+    public convenience init(
         workerQueue: DispatchQueue,
         consumer: @escaping @Sendable (Element) -> Void
     ) {
+        self.init(workerQueue: workerQueue, consumer: consumer, afterConsumeForTesting: nil)
+    }
+
+    internal init(
+        workerQueue: DispatchQueue,
+        consumer: @escaping @Sendable (Element) -> Void,
+        afterConsumeForTesting: (@Sendable () -> Void)?
+    ) {
         self.workerQueue = workerQueue
         self.consumer = consumer
+        self.afterConsumeForTesting = afterConsumeForTesting
     }
 
     public var isCancelled: Bool {
@@ -73,8 +83,8 @@ public final class ScrollFrameBackpressureQueue<Element: Sendable>: @unchecked S
         return result
     }
 
-    /// Preemptively and irreversibly cancels the queue, discarding any pending frame immediately
-    /// without waiting behind an in-flight consumer.
+    /// Preemptively and irreversibly cancels the queue, discarding any unstarted pending frame
+    /// immediately without waiting behind an in-flight consumer.
     public func cancel() {
         let waiters: [@Sendable () -> Void] = lock.withLock { state in
             state.isCancelled = true
@@ -87,17 +97,24 @@ public final class ScrollFrameBackpressureQueue<Element: Sendable>: @unchecked S
             }
             return []
         }
-        for waiter in waiters {
-            waiter()
+        if !waiters.isEmpty {
+            workerQueue.async {
+                for waiter in waiters {
+                    waiter()
+                }
+            }
         }
     }
 
-    /// Stops accepting new frames, drops any unstarted pending frame, and invokes `completion`
-    /// on `workerQueue` immediately after any single currently-executing frame completes.
+    /// Stops accepting new frames, drains both any in-flight frame and (unless cancelled) the
+    /// final queued pending frame so normal completion never silently truncates the capture tail,
+    /// then invokes `completion` on `workerQueue`.
     public func finishAndDrain(completion: @escaping @Sendable () -> Void) {
         let runImmediately: Bool = lock.withLock { state in
             state.isAccepting = false
-            state.pending = nil
+            if state.isCancelled {
+                state.pending = nil
+            }
             if !state.isProcessing {
                 return true
             }
@@ -112,34 +129,58 @@ public final class ScrollFrameBackpressureQueue<Element: Sendable>: @unchecked S
     }
 
     private func drainLoop(startingWith initial: Element) {
-        var current: Element? = initial
-        while let element = current {
-            let cancelledBeforeStep = lock.withLock { $0.isCancelled }
-            if cancelledBeforeStep {
-                break
-            }
-            consumer(element)
-
-            current = lock.withLock { state -> Element? in
-                guard !state.isCancelled else {
-                    state.pending = nil
-                    return nil
-                }
-                let next = state.pending
-                state.pending = nil
-                return next
-            }
-        }
-
-        let waiters: [@Sendable () -> Void] = lock.withLock { state in
+        // Atomically check cancellation before starting the initial element.
+        let preCancelWaiters: [@Sendable () -> Void]? = lock.withLock { state in
+            guard state.isCancelled else { return nil }
             state.isProcessing = false
             state.pending = nil
             let pendingWaiters = state.drainWaiters
             state.drainWaiters.removeAll()
             return pendingWaiters
         }
-        for waiter in waiters {
-            waiter()
+        if let waiters = preCancelWaiters {
+            for waiter in waiters {
+                waiter()
+            }
+            return
+        }
+
+        var current: Element = initial
+        while true {
+            consumer(current)
+            afterConsumeForTesting?()
+
+            // Single-lock atomic transition: either pop the next pending element while staying
+            // `isProcessing = true`, or atomically transition `isProcessing = false` and detach
+            // all drain waiters in the exact same critical section so no producer enqueue can
+            // slip between checking `pending == nil` and clearing `isProcessing`.
+            let step: (next: Element?, waiters: [@Sendable () -> Void]) = lock.withLock { state in
+                if state.isCancelled {
+                    state.isProcessing = false
+                    state.pending = nil
+                    let pendingWaiters = state.drainWaiters
+                    state.drainWaiters.removeAll()
+                    return (nil, pendingWaiters)
+                }
+                if let next = state.pending {
+                    state.pending = nil
+                    return (next, [])
+                }
+                state.isProcessing = false
+                let pendingWaiters = state.drainWaiters
+                state.drainWaiters.removeAll()
+                return (nil, pendingWaiters)
+            }
+
+            if let next = step.next {
+                current = next
+                continue
+            }
+
+            for waiter in step.waiters {
+                waiter()
+            }
+            return
         }
     }
 }

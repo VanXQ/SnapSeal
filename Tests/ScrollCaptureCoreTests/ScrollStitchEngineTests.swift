@@ -526,6 +526,81 @@ private func meanPixelDifference(
     #expect(snapshot2 == [100])
 }
 
+@Test func backpressureQueueIdleTransitionNeverLosesConcurrentEnqueueAndNormalFinishDrainsTailFrame() throws {
+    let workerQueue = DispatchQueue(label: "com.snapseal.test.backpressure.atomicity")
+
+    // Case A: Deterministically pause `drainLoop` RIGHT after `consumer(1)` returns and before
+    // the single-lock idle transition; enqueue frame `2` at that exact boundary and assert frame `2`
+    // is NEVER silently lost.
+    let enteredBoundary = DispatchSemaphore(value: 0)
+    let releaseBoundary = DispatchSemaphore(value: 0)
+    let boundaryPausedOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let processedA = OSAllocatedUnfairLock<[Int]>(initialState: [])
+
+    let atomicQueue = ScrollFrameBackpressureQueue<Int>(
+        workerQueue: workerQueue,
+        consumer: { value in
+            processedA.withLock { $0.append(value) }
+        },
+        afterConsumeForTesting: {
+            let shouldPause = boundaryPausedOnce.withLock { paused -> Bool in
+                guard !paused else { return false }
+                paused = true
+                return true
+            }
+            if shouldPause {
+                enteredBoundary.signal()
+                releaseBoundary.wait()
+            }
+        }
+    )
+
+    #expect(atomicQueue.enqueue(1) == .accepted)
+    #expect(enteredBoundary.wait(timeout: .now() + 2.0) == .success)
+
+    // Consumer has finished element 1 and is poised to transition idle.
+    #expect(atomicQueue.enqueue(2) == .queuedPending)
+    releaseBoundary.signal()
+
+    let drainedA = DispatchSemaphore(value: 0)
+    atomicQueue.finishAndDrain {
+        drainedA.signal()
+    }
+    #expect(drainedA.wait(timeout: .now() + 2.0) == .success)
+    #expect(processedA.withLock { $0 } == [1, 2])
+    #expect(atomicQueue.droppedFrameCount == 0)
+
+    // Case B: Normal `finishAndDrain` MUST drain and process the final queued pending frame
+    // before invoking completion (no tail truncation!), whereas `cancel()` discards pending immediately.
+    let startedB = DispatchSemaphore(value: 0)
+    let releaseB = DispatchSemaphore(value: 0)
+    let drainedB = DispatchSemaphore(value: 0)
+    let processedB = OSAllocatedUnfairLock<[Int]>(initialState: [])
+
+    let finishQueue = ScrollFrameBackpressureQueue<Int>(workerQueue: workerQueue) { value in
+        processedB.withLock { $0.append(value) }
+        if value == 10 {
+            startedB.signal()
+            releaseB.wait()
+        }
+    }
+
+    #expect(finishQueue.enqueue(10) == .accepted)
+    #expect(startedB.wait(timeout: .now() + 2.0) == .success)
+    #expect(finishQueue.enqueue(20) == .queuedPending)
+    #expect(finishQueue.enqueue(30) == .droppedOlder(totalDropped: 1))
+
+    // Normal finish stops accepting new frames, preserves latest pending tail frame `30`.
+    finishQueue.finishAndDrain {
+        drainedB.signal()
+    }
+    #expect(finishQueue.enqueue(40) == .closed)
+
+    releaseB.signal()
+    #expect(drainedB.wait(timeout: .now() + 2.0) == .success)
+    #expect(processedB.withLock { $0 } == [10, 30])
+}
+
 @Test func adaptsDynamicallyWhenStickyFooterAppearsAndDisappearsMidScroll() throws {
     let width = 520
     let viewportH = 640

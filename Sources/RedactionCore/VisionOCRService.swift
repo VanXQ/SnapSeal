@@ -313,9 +313,9 @@ public enum VisionOCRService {
         }
 
         let fullBounds = CGRect(origin: .zero, size: imageSize)
-        var aggregatedLines: [OCRRecognizedLine] = []
+        var aggregatedLines: [TiledOCRLine] = []
 
-        for tileRect in tiles {
+        for (bandIndex, tileRect) in tiles.enumerated() {
             try Task.checkCancellation()
             guard let tileImage = backingStore.cgImage.cropping(to: tileRect) else {
                 throw VisionWorkerError.invalidImageData
@@ -332,11 +332,16 @@ public enum VisionOCRService {
                     .offsetBy(dx: 0, dy: offsetY)
                     .intersection(fullBounds)
                 guard !shifted.isNull, shifted.width > 0, shifted.height > 0 else { continue }
-                aggregatedLines.append(OCRRecognizedLine(text: line.text, pixelRect: shifted))
+                aggregatedLines.append(
+                    TiledOCRLine(
+                        bandIndex: bandIndex,
+                        line: OCRRecognizedLine(text: line.text, pixelRect: shifted)
+                    )
+                )
             }
         }
 
-        let deduped = deduplicateTiledOCRLines(aggregatedLines)
+        let deduped = deduplicateTiledOCRLines(aggregatedLines, tiles: tiles)
         let formatted = sortAndFormatReadingOrderLines(deduped)
         return OCRResult(fullText: formatted.fullText, lines: formatted.lines)
     }
@@ -393,9 +398,9 @@ public enum VisionOCRService {
         }
 
         let fullBounds = CGRect(origin: .zero, size: imageSize)
-        var aggregated: [RedactionCandidate] = []
+        var aggregated: [TiledRedactionCandidate] = []
 
-        for tileRect in tiles {
+        for (bandIndex, tileRect) in tiles.enumerated() {
             try Task.checkCancellation()
             guard let tileImage = backingStore.cgImage.cropping(to: tileRect) else {
                 throw VisionWorkerError.invalidImageData
@@ -414,19 +419,22 @@ public enum VisionOCRService {
                     .intersection(fullBounds)
                 guard !shifted.isNull, shifted.width > 0, shifted.height > 0 else { continue }
                 aggregated.append(
-                    RedactionCandidate(
-                        id: candidate.id,
-                        ruleID: candidate.ruleID,
-                        label: candidate.label,
-                        matchedText: candidate.matchedText,
-                        pixelRect: shifted,
-                        severity: candidate.severity
+                    TiledRedactionCandidate(
+                        bandIndex: bandIndex,
+                        candidate: RedactionCandidate(
+                            id: candidate.id,
+                            ruleID: candidate.ruleID,
+                            label: candidate.label,
+                            matchedText: candidate.matchedText,
+                            pixelRect: shifted,
+                            severity: candidate.severity
+                        )
                     )
                 )
             }
         }
 
-        return deduplicateTiledCandidates(aggregated)
+        return deduplicateTiledCandidates(aggregated, tiles: tiles)
     }
 
     private static func scanRedactionCandidatesSingleTile(
@@ -469,87 +477,147 @@ public enum VisionOCRService {
         )
     }
 
-    /// Merges only trusted duplicates across overlapping vertical tiles (same `ruleID`,
-    /// spatially overlapping seam boxes, and identical or substring-compatible matched text)
-    /// into their **union bounding box** (preserving full coverage and the longer matched text).
-    /// Distinct texts are NEVER dropped, even when they share a `ruleID` and partially intersect.
+    internal struct TiledRedactionCandidate: Sendable, Equatable {
+        let bandIndex: Int
+        let candidate: RedactionCandidate
+    }
+
+    internal struct TiledOCRLine: Sendable, Equatable {
+        let bandIndex: Int
+        let line: OCRRecognizedLine
+    }
+
+    private struct MergedTiledCandidate {
+        var candidate: RedactionCandidate
+        var members: [(bandIndex: Int, rect: CGRect, matchedText: String)]
+    }
+
+    private struct MergedTiledOCRLine {
+        var line: OCRRecognizedLine
+        var members: [(bandIndex: Int, rect: CGRect, text: String)]
+    }
+
+    /// Merges ONLY trusted cross-band seam duplicates between adjacent vertical tiles
+    /// (`abs(bandA - bandB) == 1`) inside their shared overlap interval:
+    /// - Never merges candidates originating from the same tile band (preventing independent
+    ///   horizontally offset high-risk secrets from collapsing into a wider box that dilutes
+    ///   per-secret coverage checks).
+    /// - For non-equal substring pairs across adjacent bands, requires explicit seam-truncation
+    ///   evidence (shorter box sits at/near its tile cut edge and is horizontally contained
+    ///   within the fuller box without expanding coverage width).
+    /// - Distinct texts are NEVER merged or dropped.
     internal static func deduplicateTiledCandidates(
-        _ candidates: [RedactionCandidate]
+        _ items: [TiledRedactionCandidate],
+        tiles: [CGRect]
     ) -> [RedactionCandidate] {
-        guard candidates.count > 1 else {
-            return sortCandidatesInReadingOrder(candidates)
+        guard items.count > 1 else {
+            return sortCandidatesInReadingOrder(items.map(\.candidate))
         }
 
-        let sorted = candidates.sorted { lhs, rhs in
-            if lhs.severity != rhs.severity {
-                return severityRank(lhs.severity) > severityRank(rhs.severity)
+        let sorted = items.sorted { lhs, rhs in
+            if lhs.candidate.severity != rhs.candidate.severity {
+                return severityRank(lhs.candidate.severity) > severityRank(rhs.candidate.severity)
             }
-            let a = lhs.pixelRect.standardized
-            let b = rhs.pixelRect.standardized
+            let a = lhs.candidate.pixelRect.standardized
+            let b = rhs.candidate.pixelRect.standardized
             if a.minY != b.minY { return a.minY < b.minY }
             if a.minX != b.minX { return a.minX < b.minX }
-            if lhs.matchedText.count != rhs.matchedText.count {
-                return lhs.matchedText.count > rhs.matchedText.count
+            if lhs.bandIndex != rhs.bandIndex { return lhs.bandIndex < rhs.bandIndex }
+            if lhs.candidate.matchedText.count != rhs.candidate.matchedText.count {
+                return lhs.candidate.matchedText.count > rhs.candidate.matchedText.count
             }
             return (a.width * a.height) > (b.width * b.height)
         }
 
-        var kept: [RedactionCandidate] = []
+        var kept: [MergedTiledCandidate] = []
         kept.reserveCapacity(sorted.count)
 
-        for candidate in sorted {
-            let rect = candidate.pixelRect.standardized
+        for item in sorted {
+            let rect = item.candidate.pixelRect.standardized
             if let matchIndex = kept.firstIndex(where: { existing in
-                shouldMergeTiledCandidate(existing, with: candidate)
+                shouldMergeTiledEntry(existing, with: item, tiles: tiles)
             }) {
-                let existing = kept[matchIndex]
-                let mergedRect = existing.pixelRect.standardized.union(rect)
-                let mergedText = candidate.matchedText.count > existing.matchedText.count
-                    ? candidate.matchedText
-                    : existing.matchedText
-                let mergedSeverity = severityRank(candidate.severity) > severityRank(existing.severity)
-                    ? candidate.severity
-                    : existing.severity
-                let mergedLabel = candidate.matchedText.count > existing.matchedText.count
-                    ? candidate.label
-                    : existing.label
-                kept[matchIndex] = RedactionCandidate(
-                    id: existing.id,
-                    ruleID: existing.ruleID,
+                var existing = kept[matchIndex]
+                let mergedRect = existing.candidate.pixelRect.standardized.union(rect)
+                let useIncomingText = item.candidate.matchedText.count > existing.candidate.matchedText.count
+                let mergedText = useIncomingText
+                    ? item.candidate.matchedText
+                    : existing.candidate.matchedText
+                let mergedSeverity = severityRank(item.candidate.severity) > severityRank(existing.candidate.severity)
+                    ? item.candidate.severity
+                    : existing.candidate.severity
+                let mergedLabel = useIncomingText
+                    ? item.candidate.label
+                    : existing.candidate.label
+                existing.candidate = RedactionCandidate(
+                    id: existing.candidate.id,
+                    ruleID: existing.candidate.ruleID,
                     label: mergedLabel,
                     matchedText: mergedText,
                     pixelRect: mergedRect,
                     severity: mergedSeverity
                 )
+                existing.members.append((bandIndex: item.bandIndex, rect: rect, matchedText: item.candidate.matchedText))
+                kept[matchIndex] = existing
             } else {
-                kept.append(candidate)
+                kept.append(
+                    MergedTiledCandidate(
+                        candidate: item.candidate,
+                        members: [(bandIndex: item.bandIndex, rect: rect, matchedText: item.candidate.matchedText)]
+                    )
+                )
             }
         }
 
-        return sortCandidatesInReadingOrder(kept)
+        return sortCandidatesInReadingOrder(kept.map(\.candidate))
     }
 
-    private static func shouldMergeTiledCandidate(
-        _ existing: RedactionCandidate,
-        with incoming: RedactionCandidate
+    private static func adjacentSeamInterval(
+        bandA: Int,
+        bandB: Int,
+        tiles: [CGRect]
+    ) -> (minY: CGFloat, maxY: CGFloat, upperBand: Int, lowerBand: Int)? {
+        guard abs(bandA - bandB) == 1 else { return nil }
+        let upperBand = min(bandA, bandB)
+        let lowerBand = max(bandA, bandB)
+        guard upperBand >= 0, lowerBand < tiles.count else { return nil }
+        let seamMinY = tiles[lowerBand].minY
+        let seamMaxY = tiles[upperBand].maxY
+        guard seamMaxY > seamMinY else { return nil }
+        return (minY: seamMinY, maxY: seamMaxY, upperBand: upperBand, lowerBand: lowerBand)
+    }
+
+    private static func intersectsVerticalInterval(_ rect: CGRect, minY: CGFloat, maxY: CGFloat) -> Bool {
+        rect.maxY > minY && rect.minY < maxY
+    }
+
+    private static func shouldMergeCrossBandBoxes(
+        bandA: Int,
+        rectA: CGRect,
+        textA: String,
+        bandB: Int,
+        rectB: CGRect,
+        textB: String,
+        tiles: [CGRect]
     ) -> Bool {
-        guard existing.ruleID == incoming.ruleID else {
+        guard let seam = adjacentSeamInterval(bandA: bandA, bandB: bandB, tiles: tiles) else {
             return false
         }
 
-        // Strict text-compatibility gate: distinct secrets/values must NEVER be merged or dropped.
-        let tA = existing.matchedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tB = incoming.matchedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rA = rectA.standardized
+        let rB = rectB.standardized
+        // Both detections MUST intersect the shared overlap seam between adjacent bands.
+        guard intersectsVerticalInterval(rA, minY: seam.minY, maxY: seam.maxY),
+              intersectsVerticalInterval(rB, minY: seam.minY, maxY: seam.maxY) else {
+            return false
+        }
+
+        let tA = textA.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tB = textB.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tA.isEmpty, !tB.isEmpty else {
             return false
         }
-        let textCompatible = (tA == tB) || tA.contains(tB) || tB.contains(tA)
-        guard textCompatible else {
-            return false
-        }
 
-        let rA = existing.pixelRect.standardized
-        let rB = incoming.pixelRect.standardized
         let intersection = rA.intersection(rB)
         guard !intersection.isNull, intersection.width > 0, intersection.height > 0 else {
             return false
@@ -561,49 +629,137 @@ public enum VisionOCRService {
             return false
         }
         let verticalOverlapRatio = intersection.height / minH
-        let horizontalOverlapRatio = intersection.width / minW
+        guard verticalOverlapRatio >= 0.40 else {
+            return false
+        }
 
-        // Require substantial vertical alignment (same line across tile overlap) and horizontal overlap.
-        return verticalOverlapRatio >= 0.40 && horizontalOverlapRatio >= 0.20
+        let unionRect = rA.union(rB)
+
+        // Exact equal text across an adjacent overlap seam: require tight horizontal alignment
+        // so horizontally offset identical secrets are never merged.
+        if tA == tB {
+            let hOverlapMin = intersection.width / minW
+            let hIoU = unionRect.width > 0 ? (intersection.width / unionRect.width) : 0
+            return hOverlapMin >= 0.75 && hIoU >= 0.65
+        }
+
+        // Strict substring across an adjacent overlap seam: require explicit seam-truncation
+        // evidence on the shorter box AND horizontal containment inside the fuller box so
+        // independent boxes can never collapse and dilute coverage checks.
+        let shorterBand: Int
+        let shorterRect: CGRect
+        let longerRect: CGRect
+        if tA.contains(tB) {
+            shorterBand = bandB
+            shorterRect = rB
+            longerRect = rA
+        } else if tB.contains(tA) {
+            shorterBand = bandA
+            shorterRect = rA
+            longerRect = rB
+        } else {
+            return false
+        }
+
+        let seamEdgeTolerance = max(16.0, 0.75 * max(rA.height, rB.height))
+        let hasSeamTruncationEvidence: Bool
+        if shorterBand == seam.upperBand {
+            // Clipped near bottom cut edge of the upper tile (`seam.maxY`).
+            hasSeamTruncationEvidence = (seam.maxY - shorterRect.maxY) <= seamEdgeTolerance
+                && shorterRect.maxY <= seam.maxY + 1.0
+        } else {
+            // Clipped near top cut edge of the lower tile (`seam.minY`).
+            hasSeamTruncationEvidence = (shorterRect.minY - seam.minY) <= seamEdgeTolerance
+                && shorterRect.minY >= seam.minY - 1.0
+        }
+        guard hasSeamTruncationEvidence else {
+            return false
+        }
+
+        let shorterContainedHorizontally = (intersection.width / shorterRect.width) >= 0.75
+        let noHorizontalExpansion = unionRect.width <= (longerRect.width * 1.15 + 8.0)
+        return shorterContainedHorizontally && noHorizontalExpansion
+    }
+
+    private static func shouldMergeTiledEntry(
+        _ existing: MergedTiledCandidate,
+        with incoming: TiledRedactionCandidate,
+        tiles: [CGRect]
+    ) -> Bool {
+        guard existing.candidate.ruleID == incoming.candidate.ruleID else {
+            return false
+        }
+        // Strictly forbid merging any two candidates from the same tile band (even transitively).
+        guard !existing.members.contains(where: { $0.bandIndex == incoming.bandIndex }) else {
+            return false
+        }
+
+        let incomingRect = incoming.candidate.pixelRect.standardized
+        return existing.members.contains { member in
+            shouldMergeCrossBandBoxes(
+                bandA: member.bandIndex,
+                rectA: member.rect,
+                textA: member.matchedText,
+                bandB: incoming.bandIndex,
+                rectB: incomingRect,
+                textB: incoming.candidate.matchedText,
+                tiles: tiles
+            )
+        }
     }
 
     internal static func deduplicateTiledOCRLines(
-        _ lines: [OCRRecognizedLine]
+        _ items: [TiledOCRLine],
+        tiles: [CGRect]
     ) -> [OCRRecognizedLine] {
-        guard lines.count > 1 else { return lines }
-
-        var kept: [OCRRecognizedLine] = []
-        kept.reserveCapacity(lines.count)
-
-        for line in lines {
-            let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let rect = line.pixelRect.standardized
-
-            if let matchIndex = kept.firstIndex(where: { existing in
-                let sameOrSubstring = (existing.text == trimmed)
-                    || existing.text.contains(trimmed)
-                    || trimmed.contains(existing.text)
-                guard sameOrSubstring else { return false }
-                let er = existing.pixelRect.standardized
-                let minH = min(er.height, rect.height)
-                let minW = min(er.width, rect.width)
-                let vOverlap = min(er.maxY, rect.maxY) - max(er.minY, rect.minY)
-                let hOverlap = min(er.maxX, rect.maxX) - max(er.minX, rect.minX)
-                guard minH > 0, minW > 0 else {
-                    return abs(er.midY - rect.midY) <= 2.0 && abs(er.midX - rect.midX) <= 2.0
-                }
-                return (vOverlap >= 0.5 * minH) && (hOverlap >= 0.5 * minW)
-            }) {
-                let existing = kept[matchIndex]
-                let mergedRect = existing.pixelRect.standardized.union(rect)
-                let mergedText = trimmed.count > existing.text.count ? trimmed : existing.text
-                kept[matchIndex] = OCRRecognizedLine(text: mergedText, pixelRect: mergedRect)
-            } else {
-                kept.append(OCRRecognizedLine(text: trimmed, pixelRect: rect))
+        guard items.count > 1 else {
+            return items.compactMap { item in
+                let trimmed = item.line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                return OCRRecognizedLine(text: trimmed, pixelRect: item.line.pixelRect.standardized)
             }
         }
-        return kept
+
+        var kept: [MergedTiledOCRLine] = []
+        kept.reserveCapacity(items.count)
+
+        for item in items {
+            let trimmed = item.line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let rect = item.line.pixelRect.standardized
+
+            if let matchIndex = kept.firstIndex(where: { existing in
+                guard !existing.members.contains(where: { $0.bandIndex == item.bandIndex }) else {
+                    return false
+                }
+                return existing.members.contains { member in
+                    shouldMergeCrossBandBoxes(
+                        bandA: member.bandIndex,
+                        rectA: member.rect,
+                        textA: member.text,
+                        bandB: item.bandIndex,
+                        rectB: rect,
+                        textB: trimmed,
+                        tiles: tiles
+                    )
+                }
+            }) {
+                var existing = kept[matchIndex]
+                let mergedRect = existing.line.pixelRect.standardized.union(rect)
+                let mergedText = trimmed.count > existing.line.text.count ? trimmed : existing.line.text
+                existing.line = OCRRecognizedLine(text: mergedText, pixelRect: mergedRect)
+                existing.members.append((bandIndex: item.bandIndex, rect: rect, text: trimmed))
+                kept[matchIndex] = existing
+            } else {
+                kept.append(
+                    MergedTiledOCRLine(
+                        line: OCRRecognizedLine(text: trimmed, pixelRect: rect),
+                        members: [(bandIndex: item.bandIndex, rect: rect, text: trimmed)]
+                    )
+                )
+            }
+        }
+        return kept.map(\.line)
     }
 
     private static func severityRank(_ severity: RedactionSeverity) -> Int {

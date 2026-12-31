@@ -64,10 +64,14 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         }
     }
 
+    private static let overloadAlertMinDisplayDuration: CFAbsoluteTime = 1.2
+
     public weak var delegate: (any ScrollCaptureCoordinatorDelegate)?
     public var onSessionStateChanged: (@MainActor () -> Void)?
+    internal var onChromeUpdatedForTesting: (@MainActor (ScrollStitchProgress, ScrollCaptureHUDAlert) -> Void)?
 
     private let limits: ScrollCaptureLimits
+    private let nowProvider: @MainActor () -> CFAbsoluteTime
     private let stitchQueue = DispatchQueue(label: "com.snapseal.scroll-stitch", qos: .userInitiated)
 
     public private(set) var phase: Phase = .idle
@@ -83,10 +87,19 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
     private var targetDisplayVisibleFrame: CGRect = .zero
     private var previousAppPID: pid_t?
     private var lastHUDUpdateTime: CFAbsoluteTime = 0
+    private var overloadAlertStickyUntil: CFAbsoluteTime = 0
     private var activeAlert: ScrollCaptureHUDAlert = .none
 
-    public init(limits: ScrollCaptureLimits = .default) {
+    public convenience init(limits: ScrollCaptureLimits = .default) {
+        self.init(limits: limits, nowProvider: { CFAbsoluteTimeGetCurrent() })
+    }
+
+    internal init(
+        limits: ScrollCaptureLimits = .default,
+        nowProvider: @escaping @MainActor () -> CFAbsoluteTime
+    ) {
         self.limits = limits
+        self.nowProvider = nowProvider
     }
 
     public var isScrollCapturing: Bool {
@@ -161,6 +174,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         self.previousAppPID = previousAppPID
         self.activeAlert = .none
         self.lastHUDUpdateTime = 0
+        self.overloadAlertStickyUntil = 0
 
         sessionToken &+= 1
         let token = sessionToken
@@ -266,6 +280,8 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         stitchBox = nil
         finishingBox = box
         dismissCaptureChrome()
+        overloadAlertStickyUntil = 0
+        lastHUDUpdateTime = 0
         onSessionStateChanged?()
 
         startTask?.cancel()
@@ -357,6 +373,8 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         }
 
         dismissCaptureChrome()
+        overloadAlertStickyUntil = 0
+        lastHUDUpdateTime = 0
 
         if let editor = editorWindow {
             editorWindow = nil
@@ -374,13 +392,28 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
 
     // MARK: - Live Frame & Error Handling
 
-    private func handleBackpressureOverload(token: UInt64) {
-        guard sessionToken == token, phase == .capturing, let progress = latestProgress else { return }
-        activeAlert = .tooFast
-        updateChrome(progress: progress, alert: .tooFast, force: false)
+    internal func beginTestingCaptureSession(initialProgress: ScrollStitchProgress) -> UInt64 {
+        phase = .capturing
+        sessionToken &+= 1
+        latestProgress = initialProgress
+        activeAlert = .none
+        lastHUDUpdateTime = 0
+        overloadAlertStickyUntil = 0
+        return sessionToken
     }
 
-    private func handleFrameOutcome(
+    internal func handleBackpressureOverload(token: UInt64) {
+        guard sessionToken == token, phase == .capturing, let progress = latestProgress else { return }
+        overloadAlertStickyUntil = max(
+            overloadAlertStickyUntil,
+            nowProvider() + Self.overloadAlertMinDisplayDuration
+        )
+        activeAlert = .tooFast
+        // Bypass regular 50 ms HUD throttle unconditionally so overload drop alerts are never swallowed.
+        updateChrome(progress: progress, alert: .tooFast, force: true)
+    }
+
+    internal func handleFrameOutcome(
         _ outcome: ScrollFrameOutcome,
         progress: ScrollStitchProgress,
         token: UInt64
@@ -400,7 +433,10 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
                 finishCapture(reachedLimit: true)
                 return
             }
-            let nextAlert: ScrollCaptureHUDAlert = progress.isNearLimit ? .nearLimit : .none
+            let baseAlert: ScrollCaptureHUDAlert = progress.isNearLimit ? .nearLimit : .none
+            let nextAlert: ScrollCaptureHUDAlert = (nowProvider() < overloadAlertStickyUntil)
+                ? .tooFast
+                : baseAlert
             activeAlert = nextAlert
             updateChrome(progress: progress, alert: nextAlert, force: false)
 
@@ -439,13 +475,14 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         alert: ScrollCaptureHUDAlert,
         force: Bool
     ) {
-        let now = CFAbsoluteTimeGetCurrent()
+        let now = nowProvider()
         if !force && (now - lastHUDUpdateTime) < 0.05 {
             return
         }
         lastHUDUpdateTime = now
         borderWindow?.updateAlert(alert)
         hudPanel?.update(progress: progress, alert: alert)
+        onChromeUpdatedForTesting?(progress, alert)
     }
 
     private func dismissCaptureChrome() {

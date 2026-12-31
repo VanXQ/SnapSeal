@@ -5,6 +5,7 @@ import CoreGraphics
 import Foundation
 import os
 import RedactionCore
+import ScrollCaptureCore
 import Testing
 @testable import CanvasRender
 
@@ -919,4 +920,85 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
     #expect(delegate.saveCount == 1)
 
     canvas.teardown()
+}
+
+@MainActor
+@Test func scrollCoordinatorOverloadDropAlertBypassesThrottleAndRemainsStickyDuringHighFrequencyUpdates() {
+    let virtualClock = OSAllocatedUnfairLock<CFAbsoluteTime>(initialState: 100.0)
+    let coordinator = ScrollCaptureCoordinator(
+        limits: .default,
+        nowProvider: { virtualClock.withLock { $0 } }
+    )
+
+    var observedAlerts: [ScrollCaptureHUDAlert] = []
+    coordinator.onChromeUpdatedForTesting = { _, alert in
+        observedAlerts.append(alert)
+    }
+
+    let initialProgress = ScrollStitchProgress(
+        widthPx: 800,
+        totalHeightPx: 600,
+        maxHeightPx: 16_384,
+        framesAccepted: 1,
+        topStickyPx: 0,
+        bottomStickyPx: 0,
+        reachedLimit: false,
+        isNearLimit: false
+    )
+    let token = coordinator.beginTestingCaptureSession(initialProgress: initialProgress)
+
+    // 1. Regular append at t = 100.000 updates HUD and arms the 50 ms throttle window.
+    let progress2 = ScrollStitchProgress(
+        widthPx: 800,
+        totalHeightPx: 720,
+        maxHeightPx: 16_384,
+        framesAccepted: 2,
+        topStickyPx: 0,
+        bottomStickyPx: 0,
+        reachedLimit: false,
+        isNearLimit: false
+    )
+    coordinator.handleFrameOutcome(
+        .appended(deltaY: 120, totalHeightPx: 720, reachedLimit: false),
+        progress: progress2,
+        token: token
+    )
+    #expect(observedAlerts == [.none])
+
+    // 2. Backpressure drop arrives ONLY 10 ms later (deep inside the 50 ms regular throttle window):
+    //    MUST bypass throttle and immediately emit `.tooFast`!
+    virtualClock.withLock { $0 = 100.010 }
+    coordinator.handleBackpressureOverload(token: token)
+    #expect(observedAlerts == [.none, .tooFast])
+
+    // 3. Subsequent normal append at t = 100.080 (past 50 ms throttle, still inside sticky window):
+    //    MUST keep `.tooFast` sticky rather than immediately clearing it back to `.none`.
+    virtualClock.withLock { $0 = 100.080 }
+    let progress3 = ScrollStitchProgress(
+        widthPx: 800,
+        totalHeightPx: 840,
+        maxHeightPx: 16_384,
+        framesAccepted: 3,
+        topStickyPx: 0,
+        bottomStickyPx: 0,
+        reachedLimit: false,
+        isNearLimit: false
+    )
+    coordinator.handleFrameOutcome(
+        .appended(deltaY: 120, totalHeightPx: 840, reachedLimit: false),
+        progress: progress3,
+        token: token
+    )
+    #expect(observedAlerts == [.none, .tooFast, .tooFast])
+
+    // 4. Once sticky window expires (t = 101.500), regular append cleanly clears alert to `.none`.
+    virtualClock.withLock { $0 = 101.500 }
+    coordinator.handleFrameOutcome(
+        .appended(deltaY: 120, totalHeightPx: 960, reachedLimit: false),
+        progress: progress3,
+        token: token
+    )
+    #expect(observedAlerts == [.none, .tooFast, .tooFast, .none])
+
+    coordinator.cancelActiveSession(restorePreviousApp: false)
 }

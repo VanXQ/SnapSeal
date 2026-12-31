@@ -555,3 +555,86 @@ import Testing
     doc.redactionCandidates = [infiniteCandidate, nullCandidate, overflowCandidate]
     #expect(doc.applyRedactionCandidates(style: .smartFill) == 0)
 }
+
+@Test func independentHorizontallyOffsetHighRiskCandidatesAreGuardedIndividually() {
+    let docID = UUID()
+    let leftSecret = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "secret_token_a",
+        pixelRect: CGRect(x: 0, y: 100, width: 100, height: 24),
+        severity: .high
+    )
+    let rightSecret = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "secret_token_a_longer",
+        pixelRect: CGRect(x: 60, y: 100, width: 100, height: 24),
+        severity: .high
+    )
+
+    var doc = CanvasDocument(
+        id: docID,
+        baseImageSize: CGSize(width: 400, height: 300),
+        baseScaleFactor: 2.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: leftSecret.pixelRect,
+                    style: .smartFill,
+                    source: .manual,
+                    severity: nil
+                )
+            )
+        ],
+        redactionCandidates: [leftSecret, rightSecret],
+        redactionScanState: .succeeded(documentID: docID, generation: 1)
+    )
+
+    // Left box is 100% covered, right box is only 40% covered (< 60%): export MUST remain blocked.
+    #expect(doc.coverageRatio(of: leftSecret) >= 0.999)
+    #expect(abs(doc.coverageRatio(of: rightSecret) - 0.4) < 1e-6)
+    #expect(doc.evaluateRedactionExportGuard(guardEnabled: true) == .block(.uncoveredHighRisk(count: 1)))
+
+    // Covering the second box as well allows export cleanly.
+    doc.items.append(
+        AnnotationItem(
+            payload: .redaction(
+                rect: rightSecret.pixelRect,
+                style: .smartFill,
+                source: .manual,
+                severity: nil
+            )
+        )
+    )
+    #expect(doc.evaluateRedactionExportGuard(guardEnabled: true) == .allow)
+}
+
+@Test func legacyCanvasDocumentJSONWithoutScanStateDecodesFailClosedAsUnverified() throws {
+    let candidate = RedactionCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")LegacyArchiveToken123456",
+        pixelRect: CGRect(x: 20, y: 30, width: 180, height: 24),
+        severity: .high
+    )
+    let modernDoc = CanvasDocument(
+        baseImageSize: CGSize(width: 600, height: 400),
+        baseScaleFactor: 2.0,
+        redactionCandidates: [candidate]
+    )
+
+    // Strip `redactionScanState` to simulate a legacy archive persisted before PR #2.
+    let encoded = try JSONEncoder().encode(modernDoc)
+    var jsonObject = try #require(
+        try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    )
+    jsonObject.removeValue(forKey: "redactionScanState")
+    let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+
+    let decoded = try JSONDecoder().decode(CanvasDocument.self, from: legacyData)
+    #expect(decoded.id == modernDoc.id)
+    #expect(decoded.redactionCandidates == [candidate])
+    #expect(decoded.redactionScanState == .unverified)
+    #expect(decoded.evaluateRedactionExportGuard(guardEnabled: true) == .block(.scanUnverified))
+}

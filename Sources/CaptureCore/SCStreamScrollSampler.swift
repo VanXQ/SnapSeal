@@ -229,8 +229,9 @@ public final class SCStreamScrollSampler: NSObject, @unchecked Sendable {
         width: Int,
         height: Int,
         srcBytesPerRow: Int,
+        srcBufferDataSize: Int? = nil,
         maxBytes: Int = maxSingleFrameBytes
-    ) -> (dstBytesPerRow: Int, totalBytes: Int)? {
+    ) -> (dstBytesPerRow: Int, totalBytes: Int, requiredSrcBytes: Int)? {
         guard width > 0, height > 0 else { return nil }
         let (dstBytesPerRow, rowOverflow) = width.multipliedReportingOverflow(by: 4)
         guard !rowOverflow, dstBytesPerRow > 0, srcBytesPerRow >= dstBytesPerRow else {
@@ -240,7 +241,22 @@ public final class SCStreamScrollSampler: NSObject, @unchecked Sendable {
         guard !totalOverflow, totalBytes > 0, totalBytes <= maxBytes else {
             return nil
         }
-        return (dstBytesPerRow, totalBytes)
+        // Verify source row-stride addressing `(height - 1) * srcBytesPerRow + width * 4`
+        // cannot overflow and fits strictly within the source buffer's allocated byte extent.
+        let (lastRowOffset, lastRowOverflow) = (height - 1).multipliedReportingOverflow(by: srcBytesPerRow)
+        guard !lastRowOverflow else {
+            return nil
+        }
+        let (requiredSrcBytes, requiredOverflow) = lastRowOffset.addingReportingOverflow(dstBytesPerRow)
+        guard !requiredOverflow, requiredSrcBytes > 0 else {
+            return nil
+        }
+        if let srcBufferDataSize {
+            guard srcBufferDataSize >= requiredSrcBytes else {
+                return nil
+            }
+        }
+        return (dstBytesPerRow, totalBytes, requiredSrcBytes)
     }
 
     private static func makeOwnedCGImage(from sampleBuffer: CMSampleBuffer) -> CGImage? {
@@ -262,6 +278,9 @@ public final class SCStreamScrollSampler: NSObject, @unchecked Sendable {
             return nil
         }
 
+        guard !CVPixelBufferIsPlanar(pixelBuffer) else {
+            return nil
+        }
         let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         guard lockResult == kCVReturnSuccess else {
             return nil
@@ -274,10 +293,12 @@ public final class SCStreamScrollSampler: NSObject, @unchecked Sendable {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let srcBufferDataSize = CVPixelBufferGetDataSize(pixelBuffer)
         guard let layout = validatedFrameByteLayout(
             width: width,
             height: height,
-            srcBytesPerRow: srcBytesPerRow
+            srcBytesPerRow: srcBytesPerRow,
+            srcBufferDataSize: srcBufferDataSize
         ) else {
             return nil
         }

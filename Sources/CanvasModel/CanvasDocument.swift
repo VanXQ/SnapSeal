@@ -151,7 +151,9 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let id = try container.decode(UUID.self, forKey: .id)
         let candidates = try container.decode([RedactionCandidate].self, forKey: .redactionCandidates)
-        let decodedScanState = try container.decodeIfPresent(RedactionScanState.self, forKey: .redactionScanState)
+        // Legacy archives predating `redactionScanState` cannot prove scan completeness even when
+        // prior `redactionCandidates` are present, so decode missing scan state fail-closed as `.unverified`.
+        let decodedScanState = try container.decodeIfPresent(RedactionScanState.self, forKey: .redactionScanState) ?? .unverified
         self.init(
             id: id,
             baseImageSize: try container.decode(CGSize.self, forKey: .baseImageSize),

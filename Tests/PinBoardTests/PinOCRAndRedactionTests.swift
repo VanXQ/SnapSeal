@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CoreText
 import Foundation
+import os
 import Testing
 import VisionEngine
 @testable import CanvasModel
@@ -608,4 +609,109 @@ private func makeSyntheticColorBlockBacking(width: Int = 160, height: Int = 100)
     if let savedURL {
         #expect(FileManager.default.fileExists(atPath: savedURL.path))
     }
+}
+
+@MainActor
+@Test func legacyDiskArchiveWithoutScanStateReopensAsUnverifiedAndBlocksExportUntilScanned() async throws {
+    let backing = makeSolidBacking(width: 320, height: 200)
+    let legacyCandidate = RedactionCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")LegacyDiskArchiveSecret1234",
+        pixelRect: CGRect(x: 20, y: 20, width: 180, height: 28),
+        severity: .high
+    )
+    let originalDoc = CanvasDocument(
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor,
+        redactionCandidates: [legacyCandidate]
+    )
+    let pin = PinItem(
+        backingStore: backing,
+        document: originalDoc,
+        lastFrameOnScreen: CGRect(x: 10, y: 10, width: 160, height: 100)
+    )
+
+    let archiveDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealLegacyArchiveDecode-\(UUID().uuidString)", isDirectory: true)
+    let exportDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealLegacyArchiveExport-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer {
+        PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+        try? FileManager.default.removeItem(at: archiveDir)
+        try? FileManager.default.removeItem(at: exportDir)
+    }
+
+    let archiveStore = ClosedPinArchiveStore(directoryURL: archiveDir)
+    let record = try #require(ClosedPinRecord.compress(from: pin))
+    archiveStore.push(record)
+
+    // Strip `redactionScanState` from the persisted metadata JSON to simulate a legacy archive.
+    let entries = try FileManager.default.contentsOfDirectory(at: archiveDir, includingPropertiesForKeys: nil)
+    let jsonURL = try #require(entries.first { $0.pathExtension == "json" })
+    let rawJSON = try Data(contentsOf: jsonURL)
+    var rootObj = try #require(try JSONSerialization.jsonObject(with: rawJSON) as? [String: Any])
+    var docObj = try #require(rootObj["document"] as? [String: Any])
+    docObj.removeValue(forKey: "redactionScanState")
+    rootObj["document"] = docObj
+    let strippedJSON = try JSONSerialization.data(withJSONObject: rootObj)
+    try strippedJSON.write(to: jsonURL, options: .atomic)
+
+    // Reopen through ClosedPinArchiveStore -> MUST decode as `.unverified` (NOT `.succeeded`)!
+    let popped = try #require(archiveStore.popLatest())
+    let reopened = try #require(popped.materializePinItem())
+    #expect(reopened.document.redactionCandidates == [legacyCandidate])
+    #expect(reopened.document.redactionScanState == .unverified)
+
+    let controller = PinBoardController(
+        compositor: { document, backingStore in
+            try CanvasCompositor.render(document: document, backingStore: backingStore)
+        },
+        redactionConfigProvider: {
+            RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true)
+        }
+    )
+
+    // Immediate copy & save on reopened legacy pin MUST be strictly blocked (even with allowConfirmedUncovered=true).
+    #expect(
+        controller.copyCompositedPin(
+            reopened,
+            pasteboard: pasteboard,
+            allowConfirmedUncoveredSecrets: true
+        ) == false
+    )
+    let savedURL: URL? = await withCheckedContinuation { continuation in
+        controller.saveCompositedPin(
+            reopened,
+            directory: exportDir,
+            allowConfirmedUncoveredSecrets: true
+        ) { url in
+            continuation.resume(returning: url)
+        }
+    }
+    #expect(savedURL == nil)
+
+    // Opening the reopened legacy pin in `AnnotationCanvasView` MUST automatically trigger a full scan.
+    let scanCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 160, height: 100),
+        backingStore: reopened.backingStore,
+        document: reopened.document,
+        mode: .pinEditing,
+        redactionConfigProvider: { RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true) },
+        redactionScanner: { _, _ in
+            scanCount.withLock { $0 += 1 }
+            return [legacyCandidate]
+        },
+        autoStartRedactionScan: true
+    )
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(scanCount.withLock { $0 } == 1)
+    #expect(canvas.redactionScanState.isVerifiedSucceeded(forDocumentID: reopened.document.id) == true)
+    canvas.teardown()
 }
