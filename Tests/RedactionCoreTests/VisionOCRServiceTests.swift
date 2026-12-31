@@ -679,3 +679,131 @@ private func expectRectApproximatelyEqual(
         #expect(doc.coverageRatio(of: item.candidate) >= 0.999)
     }
 }
+
+@Test func deduplicateTiledCandidatesPreventsThreeBandTransitiveChainAndGuardsMergedMembersIndependently() {
+    // 1. Exact 3-band counterexample: 1000x3180 produces [0,1600), [1440,3040), [1580,3180).
+    let tiles = VisionOCRService.verticalTileRects(forPixelSize: CGSize(width: 1000, height: 3180))
+    #expect(tiles == [
+        CGRect(x: 0, y: 0, width: 1000, height: 1600),
+        CGRect(x: 0, y: 1440, width: 1000, height: 1600),
+        CGRect(x: 0, y: 1580, width: 1000, height: 1600)
+    ])
+
+    let band0 = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "alpha_mid_part",
+        pixelRect: CGRect(x: 100, y: 1580, width: 100, height: 20),
+        severity: .high
+    )
+    let band1 = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "alpha_mid_part_beta_tail",
+        pixelRect: CGRect(x: 120, y: 1580, width: 102, height: 20),
+        severity: .high
+    )
+    let band2 = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "mid_part_beta_tail",
+        pixelRect: CGRect(x: 142, y: 1580, width: 100, height: 20),
+        severity: .high
+    )
+
+    let deduped = VisionOCRService.deduplicateTiledCandidates(
+        [
+            .init(bandIndex: 0, candidate: band0),
+            .init(bandIndex: 1, candidate: band1),
+            .init(bandIndex: 2, candidate: band2)
+        ],
+        tiles: tiles
+    )
+
+    // `allSatisfy` MUST forbid 0 -> 1 -> 2 transitive merging: band 0 and band 2 cannot share a group.
+    #expect(deduped.count == 2)
+    #expect(deduped.allSatisfy { $0.pixelRect.width < 140 })
+
+    // Masking ONLY band 0 `[100, 200)` leaves band 2 `[142, 242)` at 58% (< 60%) -> guard MUST block.
+    let chainDocID = UUID()
+    let chainDoc = CanvasDocument(
+        id: chainDocID,
+        baseImageSize: CGSize(width: 1000, height: 3180),
+        baseScaleFactor: 2.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: band0.pixelRect,
+                    style: .smartFill,
+                    source: .manual,
+                    severity: nil
+                )
+            )
+        ],
+        redactionCandidates: deduped,
+        redactionScanState: .succeeded(documentID: chainDocID, generation: 1)
+    )
+    #expect(chainDoc.evaluateRedactionExportGuard(guardEnabled: true) == .block(.uncoveredHighRisk(count: 1)))
+
+    // OCR line deduplication MUST also forbid 0 -> 1 -> 2 transitive chaining.
+    let dedupedLines = VisionOCRService.deduplicateTiledOCRLines(
+        [
+            .init(bandIndex: 0, line: OCRRecognizedLine(text: band0.matchedText, pixelRect: band0.pixelRect)),
+            .init(bandIndex: 1, line: OCRRecognizedLine(text: band1.matchedText, pixelRect: band1.pixelRect)),
+            .init(bandIndex: 2, line: OCRRecognizedLine(text: band2.matchedText, pixelRect: band2.pixelRect))
+        ],
+        tiles: tiles
+    )
+    #expect(dedupedLines.count == 2)
+
+    // 2. Adjacent 2-band slight horizontal offset merge (`[100,200)` + `[120,222)` -> union `[100,222)`):
+    //    merged candidate retains both original member rects; masking `[100,175)` achieves 61.5% on
+    //    the union (>= 60%) and 75% on member 0, yet only 53.9% on member 1 (< 60%) -> MUST block.
+    let twoBandDeduped = VisionOCRService.deduplicateTiledCandidates(
+        [
+            .init(bandIndex: 0, candidate: band0),
+            .init(bandIndex: 1, candidate: band1)
+        ],
+        tiles: tiles
+    )
+    #expect(twoBandDeduped.count == 1)
+    let merged = twoBandDeduped[0]
+    #expect(merged.pixelRect == CGRect(x: 100, y: 1580, width: 122, height: 20))
+    #expect(merged.memberRects == [band0.pixelRect, band1.pixelRect])
+
+    let offsetDocID = UUID()
+    var offsetDoc = CanvasDocument(
+        id: offsetDocID,
+        baseImageSize: CGSize(width: 1000, height: 3180),
+        baseScaleFactor: 2.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: CGRect(x: 100, y: 1580, width: 75, height: 20),
+                    style: .smartFill,
+                    source: .manual,
+                    severity: nil
+                )
+            )
+        ],
+        redactionCandidates: twoBandDeduped,
+        redactionScanState: .succeeded(documentID: offsetDocID, generation: 1)
+    )
+    #expect(offsetDoc.coverageRatio(ofRect: merged.pixelRect) >= 0.60)
+    #expect(offsetDoc.coverageRatio(ofRect: band0.pixelRect) >= 0.60)
+    #expect(offsetDoc.coverageRatio(ofRect: band1.pixelRect) < 0.60)
+    #expect(offsetDoc.evaluateRedactionExportGuard(guardEnabled: true) == .block(.uncoveredHighRisk(count: 1)))
+
+    // Expanding mask to `[100, 182)` brings member 1 to 62/102 = 60.8% (>= 60%) -> guard allows.
+    offsetDoc.items = [
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 100, y: 1580, width: 82, height: 20),
+                style: .smartFill,
+                source: .manual,
+                severity: nil
+            )
+        )
+    ]
+    #expect(offsetDoc.evaluateRedactionExportGuard(guardEnabled: true) == .allow)
+}

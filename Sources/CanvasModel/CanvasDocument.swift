@@ -9,6 +9,14 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
     public let matchedText: String
     public let pixelRect: CGRect
     public let severity: RedactionSeverity
+    /// Original per-tile bounding boxes merged into `pixelRect` during cross-band deduplication.
+    /// Empty for unmerged candidates; when non-empty, export coverage checks validate each original
+    /// member rect independently so slight cross-band horizontal offsets cannot dilute coverage.
+    public let memberRects: [CGRect]
+
+    public var requiredCoverageRects: [CGRect] {
+        memberRects.isEmpty ? [pixelRect] : memberRects
+    }
 
     public init(
         id: UUID = UUID(),
@@ -16,7 +24,8 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
         label: String,
         matchedText: String,
         pixelRect: CGRect,
-        severity: RedactionSeverity
+        severity: RedactionSeverity,
+        memberRects: [CGRect] = []
     ) {
         self.id = id
         self.ruleID = ruleID
@@ -24,10 +33,11 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
         self.matchedText = matchedText
         self.pixelRect = pixelRect.standardized
         self.severity = severity
+        self.memberRects = memberRects.map(\.standardized)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, ruleID, label, matchedText, pixelRect, severity
+        case id, ruleID, label, matchedText, pixelRect, severity, memberRects
     }
 
     public init(from decoder: any Decoder) throws {
@@ -38,8 +48,22 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
             label: try container.decode(String.self, forKey: .label),
             matchedText: try container.decode(String.self, forKey: .matchedText),
             pixelRect: try container.decode(CGRect.self, forKey: .pixelRect),
-            severity: try container.decode(RedactionSeverity.self, forKey: .severity)
+            severity: try container.decode(RedactionSeverity.self, forKey: .severity),
+            memberRects: try container.decodeIfPresent([CGRect].self, forKey: .memberRects) ?? []
         )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(ruleID, forKey: .ruleID)
+        try container.encode(label, forKey: .label)
+        try container.encode(matchedText, forKey: .matchedText)
+        try container.encode(pixelRect, forKey: .pixelRect)
+        try container.encode(severity, forKey: .severity)
+        if !memberRects.isEmpty {
+            try container.encode(memberRects, forKey: .memberRects)
+        }
     }
 }
 
@@ -258,9 +282,24 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
 
     public static let defaultRedactionCoverageThreshold: CGFloat = 0.60
 
-    /// Exact 2D union coverage ratio (0...1) of `.redaction` items over `candidate.pixelRect`.
+    /// Conservative 2D union coverage ratio (0...1) of `.redaction` items over `candidate`.
+    /// For cross-band merged candidates retaining `memberRects`, returns the minimum coverage
+    /// across all original member rects so partial masking cannot dilute per-member protection.
     public func coverageRatio(of candidate: RedactionCandidate) -> CGFloat {
-        let target = candidate.pixelRect.standardized
+        let targets = candidate.requiredCoverageRects
+        var minimumRatio: CGFloat = 1
+        for targetRect in targets {
+            let ratio = coverageRatio(ofRect: targetRect)
+            if ratio < minimumRatio {
+                minimumRatio = ratio
+            }
+        }
+        return minimumRatio
+    }
+
+    /// Exact 2D union coverage ratio (0...1) of `.redaction` items over a single pixel rect.
+    public func coverageRatio(ofRect rawTarget: CGRect) -> CGFloat {
+        let target = rawTarget.standardized
         guard Self.isValidFinitePositiveRect(target) else { return 0 }
         let targetArea = (target.maxX - target.minX) * (target.maxY - target.minY)
         guard targetArea.isFinite, targetArea > 0 else { return 0 }
@@ -346,13 +385,15 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
         threshold: CGFloat = defaultRedactionCoverageThreshold
     ) -> Bool {
         guard threshold.isFinite else { return false }
-        let ratio = coverageRatio(of: candidate)
-        if threshold <= 0 {
-            return ratio >= 0
+        let tolerance = threshold > 0 ? min(CGFloat(1e-9), threshold * 1e-9) : 0
+        return candidate.requiredCoverageRects.allSatisfy { targetRect in
+            let ratio = coverageRatio(ofRect: targetRect)
+            if threshold <= 0 {
+                return ratio >= 0
+            }
+            guard ratio > 0 else { return false }
+            return ratio + tolerance >= threshold
         }
-        guard ratio > 0 else { return false }
-        let tolerance = min(CGFloat(1e-9), threshold * 1e-9)
-        return ratio + tolerance >= threshold
     }
 
     public func uncoveredCandidates(

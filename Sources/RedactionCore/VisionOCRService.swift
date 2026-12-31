@@ -549,13 +549,16 @@ public enum VisionOCRService {
                 let mergedLabel = useIncomingText
                     ? item.candidate.label
                     : existing.candidate.label
+                let mergedMemberRects = existing.candidate.requiredCoverageRects
+                    + item.candidate.requiredCoverageRects
                 existing.candidate = RedactionCandidate(
                     id: existing.candidate.id,
                     ruleID: existing.candidate.ruleID,
                     label: mergedLabel,
                     matchedText: mergedText,
                     pixelRect: mergedRect,
-                    severity: mergedSeverity
+                    severity: mergedSeverity,
+                    memberRects: mergedMemberRects
                 )
                 existing.members.append((bandIndex: item.bandIndex, rect: rect, matchedText: item.candidate.matchedText))
                 kept[matchIndex] = existing
@@ -689,13 +692,16 @@ public enum VisionOCRService {
         guard existing.candidate.ruleID == incoming.candidate.ruleID else {
             return false
         }
-        // Strictly forbid merging any two candidates from the same tile band (even transitively).
-        guard !existing.members.contains(where: { $0.bandIndex == incoming.bandIndex }) else {
+        // Strictly forbid merging any two candidates from the same tile band and require
+        // compatibility with ALL existing members (`allSatisfy`), mathematically eliminating
+        // 0 -> 1 -> 2 transitive multi-band chains.
+        guard !existing.members.isEmpty,
+              !existing.members.contains(where: { $0.bandIndex == incoming.bandIndex }) else {
             return false
         }
 
         let incomingRect = incoming.candidate.pixelRect.standardized
-        return existing.members.contains { member in
+        return existing.members.allSatisfy { member in
             shouldMergeCrossBandBoxes(
                 bandA: member.bandIndex,
                 rectA: member.rect,
@@ -729,10 +735,11 @@ public enum VisionOCRService {
             let rect = item.line.pixelRect.standardized
 
             if let matchIndex = kept.firstIndex(where: { existing in
-                guard !existing.members.contains(where: { $0.bandIndex == item.bandIndex }) else {
+                guard !existing.members.isEmpty,
+                      !existing.members.contains(where: { $0.bandIndex == item.bandIndex }) else {
                     return false
                 }
-                return existing.members.contains { member in
+                return existing.members.allSatisfy { member in
                     shouldMergeCrossBandBoxes(
                         bandA: member.bandIndex,
                         rectA: member.rect,
