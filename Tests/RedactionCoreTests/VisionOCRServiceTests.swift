@@ -392,3 +392,124 @@ private func expectRectApproximatelyEqual(
     let darkInPrefix = try countDarkPixels(in: composited, withinTopLeftRect: prefixRect)
     #expect(darkInPrefix > 50)
 }
+
+// MARK: - Vertical Tiling for Tall Scrolling Captures
+
+@Test func verticalTileRectsPreservesNormalImagesAndCoversTallImagesWithOverlap() {
+    // Standard 16:9 Retina display stays single-tile (zero tiling overhead).
+    let normal = VisionOCRService.verticalTileRects(forPixelSize: CGSize(width: 2560, height: 1440))
+    #expect(normal == [CGRect(x: 0, y: 0, width: 2560, height: 1440)])
+
+    // Tall 1200 x 6000 scrolling capture splits into overlapping vertical tiles <= 2560 px.
+    let tallTiles = VisionOCRService.verticalTileRects(forPixelSize: CGSize(width: 1200, height: 6000))
+    #expect(tallTiles.count >= 4)
+    #expect(tallTiles.first?.minY == 0)
+    #expect(tallTiles.last?.maxY == 6000)
+
+    for idx in tallTiles.indices {
+        let tile = tallTiles[idx]
+        #expect(tile.width == 1200)
+        #expect(tile.height <= VisionOCRService.defaultScanMaxEdge)
+        if idx > 0 {
+            let overlap = tallTiles[idx - 1].maxY - tile.minY
+            #expect(overlap >= CGFloat(VisionOCRService.verticalTileOverlapPx))
+        }
+    }
+
+    // Max-height 1600 x 16384 Retina scrolling capture stays well under 128 MiB per tile.
+    let maxHeightTiles = VisionOCRService.verticalTileRects(forPixelSize: CGSize(width: 1600, height: 16_384))
+    #expect(maxHeightTiles.count >= 7)
+    #expect(maxHeightTiles.first?.minY == 0)
+    #expect(maxHeightTiles.last?.maxY == 16_384)
+    for tile in maxHeightTiles {
+        #expect(Int(tile.width) * Int(tile.height) * 4 <= VisionOCRService.verticalTileMaxPayloadBytes)
+    }
+}
+
+@Test func tiledVisionRedactionDetectsSecretsAcrossTileSeamsWithoutDuplicatesAndFailsClosed() async throws {
+    VisionEngineBootstrap.registerInProcessBackend()
+
+    // 1000 x 4400 tall image -> tiles of height 1600 with 160 px overlap:
+    // Tile 0: [0, 1600), Tile 1: [1440, 3040), Tile 2: [2800, 4400).
+    // Place synthetic secrets in top tile, right inside the [1440, 1600) seam overlap, and bottom tile.
+    let totalHeight = 4400
+    let topToken = "\("gho_")aBcDeFgH1234567890abcd"
+    let seamEmail = "seam-owner@corp.net"
+    let bottomToken = "\("AKIA")IOSFODNN7EXAMPLE"
+
+    let backing = try renderSyntheticTextImage(
+        width: 1000,
+        height: totalHeight,
+        lines: [
+            (text: "Top: \(topToken)", x: 40, baselineFromBottom: CGFloat(totalHeight - 360)),
+            (text: "Seam: \(seamEmail)", x: 40, baselineFromBottom: CGFloat(totalHeight - 1530)),
+            (text: "Bottom: \(bottomToken)", x: 40, baselineFromBottom: CGFloat(totalHeight - 4050))
+        ],
+        fontName: "Menlo",
+        fontSize: 34
+    )
+
+    let candidates = try await VisionOCRService.scanRedactionCandidates(in: backing, config: .default)
+
+    let topMatches = candidates.filter { $0.ruleID == "github-token" && $0.pixelRect.minY > 250 && $0.pixelRect.maxY < 500 }
+    let seamMatches = candidates.filter { $0.ruleID == "email-address" && $0.matchedText == seamEmail }
+    let bottomMatches = candidates.filter { $0.ruleID == "aws-access-key" && $0.matchedText == bottomToken }
+
+    #expect(candidates.count == 3)
+    #expect(topMatches.count == 1)
+    #expect(seamMatches.count == 1) // Detected across the overlap seam and deduplicated cleanly!
+    #expect(bottomMatches.count == 1)
+
+    if let seamRect = seamMatches.first?.pixelRect {
+        #expect(seamRect.minY > 1420 && seamRect.maxY < 1620)
+    }
+    if let bottomRect = bottomMatches.first?.pixelRect {
+        #expect(bottomRect.minY > 3920 && bottomRect.maxY < 4160)
+    }
+
+    // Fail-closed: if any tile fails during multi-tile scanning, error propagates instead of returning partial hits.
+    final class FailingSecondTileBackend: VisionOCRBackend, @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+
+        func recognizeText(in backingStore: ImageBackingStore) async throws -> OCRResult {
+            throw VisionWorkerError.workerFailed("Injected OCR tile failure")
+        }
+
+        func scanRedactionCandidates(
+            in backingStore: ImageBackingStore,
+            config: RedactionConfig,
+            targetImageSize: CGSize?
+        ) async throws -> [RedactionCandidate] {
+            let callIndex: Int = lock.withLock {
+                calls += 1
+                return calls
+            }
+            if callIndex == 2 {
+                throw VisionWorkerError.workerFailed("Injected second-tile scan failure")
+            }
+            return [
+                RedactionCandidate(
+                    ruleID: "github-token",
+                    label: "GitHub Token",
+                    matchedText: "\("ghp_")PartialTile0Token1234567890",
+                    pixelRect: CGRect(x: 40, y: 100, width: 300, height: 32),
+                    severity: .high
+                )
+            ]
+        }
+    }
+
+    let unconfiguredClient = VisionWorkerClient()
+    do {
+        _ = try await VisionOCRService.scanRedactionCandidates(
+            in: backing,
+            config: .default,
+            workerClient: unconfiguredClient,
+            backend: FailingSecondTileBackend()
+        )
+        Issue.record("Expected multi-tile scan failure to propagate fail-closed instead of returning partial results")
+    } catch let error as VisionWorkerError {
+        #expect(error == .workerFailed("Injected second-tile scan failure"))
+    }
+}

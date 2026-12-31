@@ -19,6 +19,12 @@ protocol CaptureOverlayViewDelegate: AnyObject {
     )
     func overlayView(_ view: CaptureOverlayView, didCopyHex hex: String)
     func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore)
+    func overlayView(
+        _ view: CaptureOverlayView,
+        didRequestScrollCaptureFor localSelectionRect: CGRect,
+        geometry: DisplayGeometry,
+        initialFrame: ImageBackingStore
+    )
     func overlayView(_ view: CaptureOverlayView, didFailCompositing error: any Error, action: String)
     func overlayViewDidCancel(_ view: CaptureOverlayView)
 }
@@ -26,6 +32,12 @@ protocol CaptureOverlayViewDelegate: AnyObject {
 @MainActor
 extension CaptureOverlayViewDelegate {
     func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore) {}
+    func overlayView(
+        _ view: CaptureOverlayView,
+        didRequestScrollCaptureFor localSelectionRect: CGRect,
+        geometry: DisplayGeometry,
+        initialFrame: ImageBackingStore
+    ) {}
     func overlayView(_ view: CaptureOverlayView, didFailCompositing error: any Error, action: String) {}
 }
 
@@ -316,6 +328,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
                 backingStore: cropped,
                 document: document,
                 mode: .captureSelection,
+                allowsScrollCapture: true,
                 redactionConfigProvider: redactionConfigProvider,
                 compositor: resolvedCompositor,
                 autoStartRedactionScan: autoStartRedactionScan
@@ -326,6 +339,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
                 backingStore: cropped,
                 document: document,
                 mode: .captureSelection,
+                allowsScrollCapture: true,
                 compositor: resolvedCompositor,
                 autoStartRedactionScan: autoStartRedactionScan
             )
@@ -669,6 +683,10 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
                 completePinSelection()
                 return
             }
+            if key == "l" {
+                requestScrollCaptureSelection()
+                return
+            }
         }
 
         super.keyDown(with: event)
@@ -784,6 +802,24 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         delegate?.overlayView(self, didCompletePin: backing, document: document, globalFrame: globalFrame)
     }
 
+    private func requestScrollCaptureSelection() {
+        guard let localRect = state.selectionRect ?? state.activeHighlightRect,
+              localRect.width >= 32,
+              localRect.height >= 32 else {
+            return
+        }
+        let pixelRect = frameData.geometry.localAppKitRectToPixelRect(localRect)
+        guard let initialBacking = frameData.backingStore.cropped(to: pixelRect) else {
+            return
+        }
+        delegate?.overlayView(
+            self,
+            didRequestScrollCaptureFor: localRect,
+            geometry: frameData.geometry,
+            initialFrame: initialBacking
+        )
+    }
+
     private func handleCompositingFailure(_ error: any Error, action: String) {
         delegate?.overlayView(self, didFailCompositing: error, action: action)
         let detail = (error as? LocalizedError)?.errorDescription
@@ -832,6 +868,11 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         }
     }
 
+    func annotationCanvasDidRequestScrollCapture(_ view: AnnotationCanvasView) {
+        guard annotationCanvasView === view else { return }
+        requestScrollCaptureSelection()
+    }
+
     // MARK: - FloatingToolbarPanelDelegate
 
     func toolbarDidSelectTool(_ tool: AnnotationTool) {
@@ -868,7 +909,9 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
 
     func toolbarDidRequestSmartRedact() {
         guard let canvasView = annotationCanvasView else { return }
-        if !canvasView.document.uncoveredCandidates().isEmpty {
+        if canvasView.didRedactionScanFail {
+            canvasView.startBackgroundRedactionScan()
+        } else if !canvasView.document.uncoveredCandidates().isEmpty {
             _ = canvasView.applySmartRedaction(forceApply: true)
         } else {
             canvasView.handleSmartRedactShortcut()
@@ -879,6 +922,10 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         if let view = annotationCanvasView {
             annotationCanvasDidRequestOCR(view)
         }
+    }
+
+    func toolbarDidRequestScrollCapture() {
+        requestScrollCaptureSelection()
     }
 
     func toolbarDidConfirmRedactAndProceed() {

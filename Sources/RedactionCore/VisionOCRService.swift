@@ -34,6 +34,8 @@ public protocol VisionOCRBackend: Sendable {
 
 public enum VisionOCRService {
     public static let defaultScanMaxEdge: CGFloat = 2560
+    public static let verticalTileOverlapPx: Int = 160
+    public static let verticalTileMaxPayloadBytes: Int = 64 * 1024 * 1024
 
     private static let inProcessBackendLock = OSAllocatedUnfairLock<(any VisionOCRBackend)?>(initialState: nil)
 
@@ -209,6 +211,62 @@ public enum VisionOCRService {
         return rows.flatMap { $0 }
     }
 
+    // MARK: - Vertical Tiling for Tall Scrolling Captures
+
+    /// Computes overlapping vertical bands for tall scrolling captures so `defaultScanMaxEdge`
+    /// downscaling never crushes text legibility and single-frame RGBA payloads stay well inside
+    /// `VisionWorkerCodec.maxPayloadBytes`. Normal-aspect images return a single full-frame rect.
+    public static func verticalTileRects(
+        forPixelSize size: CGSize,
+        maxEdge: CGFloat = defaultScanMaxEdge,
+        overlapPx: Int = verticalTileOverlapPx,
+        maxPayloadBytes: Int = verticalTileMaxPayloadBytes
+    ) -> [CGRect] {
+        let width = Int(size.width.rounded(.down))
+        let height = Int(size.height.rounded(.down))
+        guard width > 0, height > 0 else { return [] }
+
+        let maxEdgeInt = max(256, Int(maxEdge.rounded(.down)))
+        let safePayloadBudget = max(1 * 1024 * 1024, maxPayloadBytes)
+
+        let rowBytesOverflow = width.multipliedReportingOverflow(by: 4)
+        let totalBytesOverflow = rowBytesOverflow.overflow
+            ? (partialValue: Int.max, overflow: true)
+            : rowBytesOverflow.partialValue.multipliedReportingOverflow(by: height)
+
+        let isTallScrollImage = (height > maxEdgeInt) && (Double(height) > Double(width) * 1.5)
+        let exceedsPayloadBudget = totalBytesOverflow.overflow || totalBytesOverflow.partialValue > safePayloadBudget
+
+        guard isTallScrollImage || exceedsPayloadBudget else {
+            return [CGRect(x: 0, y: 0, width: width, height: height)]
+        }
+
+        let safeRowBytes = max(4, rowBytesOverflow.overflow ? Int.max : rowBytesOverflow.partialValue)
+        let maxTileByBytes = max(512, safePayloadBudget / safeRowBytes)
+        let idealTileHeight = min(maxEdgeInt, max(1600, Int((Double(width) * 1.5).rounded())))
+        let tileHeight = max(512, min(height, min(idealTileHeight, maxTileByBytes)))
+        let effectiveOverlap = min(max(32, overlapPx), max(0, tileHeight / 4))
+        let step = max(1, tileHeight - effectiveOverlap)
+
+        var tiles: [CGRect] = []
+        var y = 0
+        while y < height {
+            let endY = min(height, y + tileHeight)
+            let startY = (endY == height && height > tileHeight) ? max(0, height - tileHeight) : y
+            if let last = tiles.last,
+               Int(last.minY) == startY,
+               Int(last.maxY) == endY {
+                break
+            }
+            tiles.append(CGRect(x: 0, y: startY, width: width, height: endY - startY))
+            if endY >= height {
+                break
+            }
+            y += step
+        }
+        return tiles
+    }
+
     // MARK: - Public Offline Vision Execution (Worker-Routed)
 
     public static func recognizeText(
@@ -245,6 +303,49 @@ public enum VisionOCRService {
             return OCRResult(fullText: "", lines: [])
         }
 
+        let tiles = verticalTileRects(forPixelSize: imageSize)
+        if tiles.count <= 1 {
+            return try await recognizeTextSingleTile(
+                in: backingStore,
+                workerClient: workerClient,
+                backend: backend
+            )
+        }
+
+        let fullBounds = CGRect(origin: .zero, size: imageSize)
+        var aggregatedLines: [OCRRecognizedLine] = []
+
+        for tileRect in tiles {
+            try Task.checkCancellation()
+            guard let tileImage = backingStore.cgImage.cropping(to: tileRect) else {
+                throw VisionWorkerError.invalidImageData
+            }
+            let tileBacking = ImageBackingStore(cgImage: tileImage, scaleFactor: backingStore.scaleFactor)
+            let tileResult = try await recognizeTextSingleTile(
+                in: tileBacking,
+                workerClient: workerClient,
+                backend: backend
+            )
+            let offsetY = tileRect.origin.y
+            for line in tileResult.lines {
+                let shifted = line.pixelRect
+                    .offsetBy(dx: 0, dy: offsetY)
+                    .intersection(fullBounds)
+                guard !shifted.isNull, shifted.width > 0, shifted.height > 0 else { continue }
+                aggregatedLines.append(OCRRecognizedLine(text: line.text, pixelRect: shifted))
+            }
+        }
+
+        let deduped = deduplicateTiledOCRLines(aggregatedLines)
+        let formatted = sortAndFormatReadingOrderLines(deduped)
+        return OCRResult(fullText: formatted.fullText, lines: formatted.lines)
+    }
+
+    private static func recognizeTextSingleTile(
+        in backingStore: ImageBackingStore,
+        workerClient: VisionWorkerClient,
+        backend: (any VisionOCRBackend)?
+    ) async throws -> OCRResult {
         if workerClient.isConfigured {
             do {
                 return try await workerClient.recognizeText(in: backingStore)
@@ -281,6 +382,59 @@ public enum VisionOCRService {
             return []
         }
 
+        let tiles = verticalTileRects(forPixelSize: imageSize)
+        if tiles.count <= 1 {
+            return try await scanRedactionCandidatesSingleTile(
+                in: backingStore,
+                config: config,
+                workerClient: workerClient,
+                backend: backend
+            )
+        }
+
+        let fullBounds = CGRect(origin: .zero, size: imageSize)
+        var aggregated: [RedactionCandidate] = []
+
+        for tileRect in tiles {
+            try Task.checkCancellation()
+            guard let tileImage = backingStore.cgImage.cropping(to: tileRect) else {
+                throw VisionWorkerError.invalidImageData
+            }
+            let tileBacking = ImageBackingStore(cgImage: tileImage, scaleFactor: backingStore.scaleFactor)
+            let tileCandidates = try await scanRedactionCandidatesSingleTile(
+                in: tileBacking,
+                config: config,
+                workerClient: workerClient,
+                backend: backend
+            )
+            let offsetY = tileRect.origin.y
+            for candidate in tileCandidates {
+                let shifted = candidate.pixelRect
+                    .offsetBy(dx: 0, dy: offsetY)
+                    .intersection(fullBounds)
+                guard !shifted.isNull, shifted.width > 0, shifted.height > 0 else { continue }
+                aggregated.append(
+                    RedactionCandidate(
+                        id: candidate.id,
+                        ruleID: candidate.ruleID,
+                        label: candidate.label,
+                        matchedText: candidate.matchedText,
+                        pixelRect: shifted,
+                        severity: candidate.severity
+                    )
+                )
+            }
+        }
+
+        return deduplicateTiledCandidates(aggregated)
+    }
+
+    private static func scanRedactionCandidatesSingleTile(
+        in backingStore: ImageBackingStore,
+        config: RedactionConfig,
+        workerClient: VisionWorkerClient,
+        backend: (any VisionOCRBackend)?
+    ) async throws -> [RedactionCandidate] {
         if workerClient.isConfigured {
             do {
                 return try await workerClient.scanRedactionCandidates(
@@ -313,6 +467,98 @@ public enum VisionOCRService {
         throw VisionWorkerError.spawnFailed(
             "Neither SnapSealVisionWorker nor an in-process Vision backend is configured."
         )
+    }
+
+    internal static func deduplicateTiledCandidates(
+        _ candidates: [RedactionCandidate]
+    ) -> [RedactionCandidate] {
+        guard candidates.count > 1 else {
+            return sortCandidatesInReadingOrder(candidates)
+        }
+
+        let sorted = candidates.sorted { lhs, rhs in
+            if lhs.severity != rhs.severity {
+                return severityRank(lhs.severity) > severityRank(rhs.severity)
+            }
+            let a = lhs.pixelRect.standardized
+            let b = rhs.pixelRect.standardized
+            if a.minY != b.minY { return a.minY < b.minY }
+            if a.minX != b.minX { return a.minX < b.minX }
+            return (a.width * a.height) > (b.width * b.height)
+        }
+
+        var kept: [RedactionCandidate] = []
+        kept.reserveCapacity(sorted.count)
+
+        for candidate in sorted {
+            let rect = candidate.pixelRect.standardized
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let isDuplicate = kept.contains { existing in
+                guard existing.ruleID == candidate.ruleID else {
+                    return false
+                }
+                let existingRect = existing.pixelRect.standardized
+                let existingCenter = CGPoint(x: existingRect.midX, y: existingRect.midY)
+                let sameText = (existing.matchedText == candidate.matchedText)
+                if sameText && (existingRect.contains(center) || rect.contains(existingCenter)) {
+                    return true
+                }
+                let intersection = existingRect.intersection(rect)
+                guard !intersection.isNull, intersection.width > 0, intersection.height > 0 else {
+                    return false
+                }
+                let minArea = min(existingRect.width * existingRect.height, rect.width * rect.height)
+                guard minArea > 0 else { return false }
+                let overlapRatio = (intersection.width * intersection.height) / minArea
+                return sameText ? (overlapRatio >= 0.35) : (overlapRatio >= 0.65)
+            }
+            if !isDuplicate {
+                kept.append(candidate)
+            }
+        }
+
+        return sortCandidatesInReadingOrder(kept)
+    }
+
+    internal static func deduplicateTiledOCRLines(
+        _ lines: [OCRRecognizedLine]
+    ) -> [OCRRecognizedLine] {
+        guard lines.count > 1 else { return lines }
+
+        var kept: [OCRRecognizedLine] = []
+        kept.reserveCapacity(lines.count)
+
+        for line in lines {
+            let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let rect = line.pixelRect.standardized
+
+            let isDuplicate = kept.contains { existing in
+                guard existing.text == trimmed else { return false }
+                let er = existing.pixelRect.standardized
+                let minH = min(er.height, rect.height)
+                let minW = min(er.width, rect.width)
+                let vOverlap = min(er.maxY, rect.maxY) - max(er.minY, rect.minY)
+                let hOverlap = min(er.maxX, rect.maxX) - max(er.minX, rect.minX)
+                guard minH > 0, minW > 0 else {
+                    return abs(er.midY - rect.midY) <= 2.0 && abs(er.midX - rect.midX) <= 2.0
+                }
+                return (vOverlap >= 0.5 * minH) && (hOverlap >= 0.5 * minW)
+            }
+
+            if !isDuplicate {
+                kept.append(OCRRecognizedLine(text: trimmed, pixelRect: rect))
+            }
+        }
+        return kept
+    }
+
+    private static func severityRank(_ severity: RedactionSeverity) -> Int {
+        switch severity {
+        case .high: return 3
+        case .medium: return 2
+        case .user: return 1
+        }
     }
 
     // MARK: - Private Helpers

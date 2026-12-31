@@ -19,11 +19,13 @@ public protocol AnnotationCanvasViewDelegate: AnyObject {
     func annotationCanvasDidRequestPin(_ view: AnnotationCanvasView)
     func annotationCanvasDidRequestFinish(_ view: AnnotationCanvasView)
     func annotationCanvasDidRequestOCR(_ view: AnnotationCanvasView)
+    func annotationCanvasDidRequestScrollCapture(_ view: AnnotationCanvasView)
 }
 
 @MainActor
 public extension AnnotationCanvasViewDelegate {
     func annotationCanvasDidRequestOCR(_ view: AnnotationCanvasView) {}
+    func annotationCanvasDidRequestScrollCapture(_ view: AnnotationCanvasView) {}
 }
 
 /// Shared interactive vector annotation canvas used in both capture selection editing
@@ -35,6 +37,7 @@ public final class AnnotationCanvasView: NSView {
     private static let handleHitTolerancePt: CGFloat = 10.0
     private static let itemHitTolerancePt: CGFloat = 8.0
     private static let defaultTextLogicalFontSize: CGFloat = 18.0
+    internal static let tileStripHeightPx: Int = 4096
 
     public typealias RedactionScanner = @Sendable (ImageBackingStore, RedactionConfig) async throws -> [RedactionCandidate]
     public typealias RedactionConfigProvider = @MainActor () -> RedactionConfig
@@ -42,6 +45,7 @@ public final class AnnotationCanvasView: NSView {
 
     public let backingStore: ImageBackingStore
     public let mode: AnnotationCanvasMode
+    public let allowsScrollCapture: Bool
     public weak var delegate: (any AnnotationCanvasViewDelegate)?
 
     private let redactionConfigProvider: RedactionConfigProvider
@@ -52,6 +56,7 @@ public final class AnnotationCanvasView: NSView {
     private var isTornDown: Bool = false
 
     public private(set) var isScanningRedactions: Bool = false
+    public private(set) var didRedactionScanFail: Bool = false
     public private(set) var isHighlightingUncoveredCandidates: Bool = false
     public private(set) var highRiskGuardPrompt: HighRiskGuardPrompt?
 
@@ -63,10 +68,13 @@ public final class AnnotationCanvasView: NSView {
 
     internal let redactionCache = RedactionRenderCache()
     private let baseImageLayer = CALayer()
+    private var baseTileLayers: [CALayer] = []
+    private var displayedBaseImage: CGImage?
     private let foregroundView: AnnotationForegroundView
     private var cachedCompositeImage: CGImage?
     private var cachedRenderedItems: [AnnotationItem]?
     internal private(set) var baseCompositeRenderCount: Int = 0
+    internal var baseTileLayerCountForTesting: Int { baseTileLayers.count }
     private var interaction: InteractionState = .idle
     private var activeTextSession: InlineTextSession?
 
@@ -100,7 +108,9 @@ public final class AnnotationCanvasView: NSView {
             canUndo: canUndo,
             canRedo: canRedo,
             mode: mode,
+            allowsScrollCapture: allowsScrollCapture,
             isScanningRedactions: isScanningRedactions,
+            didRedactionScanFail: didRedactionScanFail,
             uncoveredRedactionCount: uncovered.count,
             uncoveredHighRiskCount: uncoveredHigh,
             isHighlightingUncoveredCandidates: isHighlightingUncoveredCandidates,
@@ -113,6 +123,7 @@ public final class AnnotationCanvasView: NSView {
         backingStore: ImageBackingStore,
         document: CanvasDocument,
         mode: AnnotationCanvasMode,
+        allowsScrollCapture: Bool = false,
         redactionConfigProvider: @escaping RedactionConfigProvider = { RedactionConfigStore.shared.currentResult().config },
         redactionScanner: @escaping RedactionScanner = { backing, config in
             try await VisionOCRService.scanRedactionCandidates(in: backing, config: config)
@@ -124,6 +135,7 @@ public final class AnnotationCanvasView: NSView {
             backingStore: backingStore,
             document: document,
             mode: mode,
+            allowsScrollCapture: allowsScrollCapture,
             redactionConfigProvider: redactionConfigProvider,
             redactionScanner: redactionScanner,
             compositor: { doc, backing, cache in
@@ -138,6 +150,7 @@ public final class AnnotationCanvasView: NSView {
         backingStore: ImageBackingStore,
         document: CanvasDocument,
         mode: AnnotationCanvasMode,
+        allowsScrollCapture: Bool = false,
         redactionConfigProvider: @escaping RedactionConfigProvider = { RedactionConfigStore.shared.currentResult().config },
         redactionScanner: @escaping RedactionScanner = { backing, config in
             try await VisionOCRService.scanRedactionCandidates(in: backing, config: config)
@@ -147,6 +160,7 @@ public final class AnnotationCanvasView: NSView {
     ) {
         self.backingStore = backingStore
         self.mode = mode
+        self.allowsScrollCapture = allowsScrollCapture
         self.redactionConfigProvider = redactionConfigProvider
         self.redactionScanner = redactionScanner
         self.compositor = compositor
@@ -204,6 +218,7 @@ public final class AnnotationCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         baseImageLayer.frame = bounds
+        layoutBaseTileLayersLocked()
         CATransaction.commit()
         foregroundView.frame = bounds
     }
@@ -213,6 +228,7 @@ public final class AnnotationCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         baseImageLayer.frame = bounds
+        layoutBaseTileLayersLocked()
         CATransaction.commit()
         foregroundView.frame = bounds
         foregroundView.invalidateForBoundsChange()
@@ -410,6 +426,7 @@ public final class AnnotationCanvasView: NSView {
         let scanner = redactionScanner
 
         isScanningRedactions = true
+        didRedactionScanFail = false
         notifyToolbarStateChanged()
 
         redactionScanTask = Task { @MainActor [weak self] in
@@ -424,6 +441,10 @@ public final class AnnotationCanvasView: NSView {
                 self.redactionScanTask = nil
                 self.undoStack.updateRedactionCandidates(candidates)
                 self.isScanningRedactions = false
+                self.didRedactionScanFail = false
+                if self.highRiskGuardPrompt?.scanFailed == true {
+                    self.highRiskGuardPrompt = nil
+                }
                 if self.isHighlightingUncoveredCandidates, self.document.uncoveredCandidates().isEmpty {
                     self.isHighlightingUncoveredCandidates = false
                 }
@@ -431,7 +452,7 @@ public final class AnnotationCanvasView: NSView {
                     self.refreshDisplay()
                 }
                 self.notifyDocumentAndToolbarChanged()
-            } catch {
+            } catch is CancellationError {
                 guard let self,
                       !self.isTornDown,
                       self.redactionScanToken == token else {
@@ -440,11 +461,25 @@ public final class AnnotationCanvasView: NSView {
                 self.redactionScanTask = nil
                 self.isScanningRedactions = false
                 self.notifyToolbarStateChanged()
+            } catch {
+                guard let self,
+                      !self.isTornDown,
+                      self.redactionScanToken == token else {
+                    return
+                }
+                self.redactionScanTask = nil
+                self.isScanningRedactions = false
+                self.didRedactionScanFail = true
+                self.notifyToolbarStateChanged()
             }
         }
     }
 
     public func handleSmartRedactShortcut() {
+        if didRedactionScanFail {
+            startBackgroundRedactionScan()
+            return
+        }
         let uncovered = document.uncoveredCandidates()
         if uncovered.isEmpty {
             if isHighlightingUncoveredCandidates {
@@ -504,6 +539,12 @@ public final class AnnotationCanvasView: NSView {
         highRiskGuardPrompt = nil
         isHighlightingUncoveredCandidates = false
 
+        if prompt.scanFailed {
+            startBackgroundRedactionScan()
+            refreshDisplay()
+            return
+        }
+
         var next = document
         let added = next.applyRedactionCandidates(style: activeRedactionStyle)
         if added > 0 {
@@ -537,12 +578,13 @@ public final class AnnotationCanvasView: NSView {
         commitActiveTextIfNeeded()
         let config = redactionConfigProvider()
         let uncoveredHigh = document.uncoveredHighRiskCandidates().count
-        if config.enableHighRiskCopyGuard && uncoveredHigh > 0 {
+        if config.enableHighRiskCopyGuard && (uncoveredHigh > 0 || didRedactionScanFail) {
             highRiskGuardPrompt = HighRiskGuardPrompt(
                 uncoveredHighRiskCount: uncoveredHigh,
-                pendingAction: action
+                pendingAction: action,
+                scanFailed: uncoveredHigh == 0 && didRedactionScanFail
             )
-            isHighlightingUncoveredCandidates = true
+            isHighlightingUncoveredCandidates = uncoveredHigh > 0
             refreshDisplay()
             notifyToolbarStateChanged()
             return
@@ -659,6 +701,7 @@ public final class AnnotationCanvasView: NSView {
         redactionScanTask?.cancel()
         redactionScanTask = nil
         isScanningRedactions = false
+        didRedactionScanFail = false
         highRiskGuardPrompt = nil
         isHighlightingUncoveredCandidates = false
         teardownTextSession(restoreFirstResponder: false)
@@ -666,9 +709,15 @@ public final class AnnotationCanvasView: NSView {
         redactionCache.clear()
         cachedCompositeImage = nil
         cachedRenderedItems = nil
+        displayedBaseImage = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         baseImageLayer.contents = nil
+        for tile in baseTileLayers {
+            tile.contents = nil
+            tile.removeFromSuperlayer()
+        }
+        baseTileLayers.removeAll()
         CATransaction.commit()
         foregroundView.update(state: .empty)
         delegate = nil
@@ -819,15 +868,7 @@ public final class AnnotationCanvasView: NSView {
             for: baseItems,
             readOnlyRedactionCache: isTransientRedactionDrag
         )
-        if baseImageLayer.contents as AnyObject? !== compositeImage as AnyObject? {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            baseImageLayer.contents = compositeImage
-            baseImageLayer.backgroundColor = compositeImage == nil
-                ? NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor
-                : nil
-            CATransaction.commit()
-        }
+        updateBaseImagePresentation(compositeImage)
 
         let highlightedCandidates = isHighlightingUncoveredCandidates ? document.uncoveredCandidates() : []
         let foregroundState = ForegroundRenderState(
@@ -838,6 +879,94 @@ public final class AnnotationCanvasView: NSView {
             uncoveredCandidates: highlightedCandidates
         )
         foregroundView.update(state: foregroundState)
+    }
+
+    private func updateBaseImagePresentation(_ image: CGImage?) {
+        guard displayedBaseImage !== image else {
+            return
+        }
+        displayedBaseImage = image
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        guard let image else {
+            for tile in baseTileLayers {
+                tile.contents = nil
+                tile.removeFromSuperlayer()
+            }
+            baseTileLayers.removeAll()
+            baseImageLayer.contents = nil
+            baseImageLayer.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor
+            CATransaction.commit()
+            return
+        }
+
+        baseImageLayer.backgroundColor = nil
+
+        if image.height <= Self.tileStripHeightPx {
+            if !baseTileLayers.isEmpty {
+                for tile in baseTileLayers {
+                    tile.contents = nil
+                    tile.removeFromSuperlayer()
+                }
+                baseTileLayers.removeAll()
+            }
+            baseImageLayer.contents = image
+            CATransaction.commit()
+            return
+        }
+
+        // Split tall scrolling images into vertical <= 4096 px GPU tile strips so CoreAnimation
+        // uploads compact textures and stays responsive at 120 Hz.
+        baseImageLayer.contents = nil
+        let stripHeight = Self.tileStripHeightPx
+        let stripCount = (image.height + stripHeight - 1) / stripHeight
+
+        while baseTileLayers.count < stripCount {
+            let tile = CALayer()
+            tile.isOpaque = true
+            tile.contentsGravity = .resize
+            tile.contentsScale = backingStore.scaleFactor
+            tile.magnificationFilter = .trilinear
+            tile.minificationFilter = .trilinear
+            baseImageLayer.addSublayer(tile)
+            baseTileLayers.append(tile)
+        }
+        while baseTileLayers.count > stripCount {
+            let extra = baseTileLayers.removeLast()
+            extra.contents = nil
+            extra.removeFromSuperlayer()
+        }
+
+        for idx in 0..<stripCount {
+            let yPx = idx * stripHeight
+            let hPx = min(stripHeight, image.height - yPx)
+            let cropRect = CGRect(x: 0, y: yPx, width: image.width, height: hPx)
+            baseTileLayers[idx].contents = image.cropping(to: cropRect)
+        }
+
+        layoutBaseTileLayersLocked()
+        CATransaction.commit()
+    }
+
+    private func layoutBaseTileLayersLocked() {
+        guard !baseTileLayers.isEmpty,
+              let image = displayedBaseImage,
+              image.height > 0,
+              bounds.width > 0,
+              bounds.height > 0 else {
+            return
+        }
+        let stripHeight = Self.tileStripHeightPx
+        let scaleY = bounds.height / CGFloat(image.height)
+        for (idx, tile) in baseTileLayers.enumerated() {
+            let yPx = idx * stripHeight
+            let hPx = min(stripHeight, image.height - yPx)
+            let tileViewH = CGFloat(hPx) * scaleY
+            let tileViewY = bounds.height - CGFloat(yPx + hPx) * scaleY
+            tile.frame = CGRect(x: 0, y: tileViewY, width: bounds.width, height: tileViewH)
+        }
     }
 
     private func resolveCompositeImage(
@@ -1258,6 +1387,11 @@ public final class AnnotationCanvasView: NSView {
             if key == "t", mode == .captureSelection {
                 commitActiveTextIfNeeded()
                 delegate?.annotationCanvasDidRequestPin(self)
+                return true
+            }
+            if key == "l", mode == .captureSelection, allowsScrollCapture {
+                commitActiveTextIfNeeded()
+                delegate?.annotationCanvasDidRequestScrollCapture(self)
                 return true
             }
             if key == "e", mode == .pinEditing {

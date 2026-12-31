@@ -18,12 +18,26 @@ public protocol CaptureSessionCoordinatorDelegate: AnyObject {
     )
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didCopyHexColor hex: String)
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didRequestOCRFor backing: ImageBackingStore)
+    func captureCoordinator(
+        _ coordinator: CaptureSessionCoordinator,
+        didRequestScrollCapture geometry: DisplayGeometry,
+        localAppKitRect: CGRect,
+        initialFrame: ImageBackingStore,
+        previousAppPID: pid_t?
+    )
     func captureCoordinatorDidRequireScreenRecordingPermission(_ coordinator: CaptureSessionCoordinator)
 }
 
 @MainActor
 public extension CaptureSessionCoordinatorDelegate {
     func captureCoordinator(_ coordinator: CaptureSessionCoordinator, didRequestOCRFor backing: ImageBackingStore) {}
+    func captureCoordinator(
+        _ coordinator: CaptureSessionCoordinator,
+        didRequestScrollCapture geometry: DisplayGeometry,
+        localAppKitRect: CGRect,
+        initialFrame: ImageBackingStore,
+        previousAppPID: pid_t?
+    ) {}
 }
 
 @MainActor
@@ -453,6 +467,25 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
     func overlayView(_ view: CaptureOverlayView, didRequestOCR backing: ImageBackingStore) {
         cancelCaptureSession(restorePreviousApp: true, clearPendingExcludedIDs: true)
         delegate?.captureCoordinator(self, didRequestOCRFor: backing)
+    }
+
+    func overlayView(
+        _ view: CaptureOverlayView,
+        didRequestScrollCaptureFor localSelectionRect: CGRect,
+        geometry: DisplayGeometry,
+        initialFrame: ImageBackingStore
+    ) {
+        let prevPID = previousFrontmostApp?.processIdentifier ?? pendingFallbackPreviousAppPID
+        cancelCaptureSession(restorePreviousApp: false, clearPendingExcludedIDs: true)
+        pendingFallbackPreviousAppPID = nil
+        previousFrontmostApp = nil
+        delegate?.captureCoordinator(
+            self,
+            didRequestScrollCapture: geometry,
+            localAppKitRect: localSelectionRect,
+            initialFrame: initialFrame,
+            previousAppPID: prevPID
+        )
     }
 
     func overlayViewDidCancel(_ view: CaptureOverlayView) {

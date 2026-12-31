@@ -12,10 +12,16 @@ public enum HighRiskExportAction: Sendable, Equatable {
 public struct HighRiskGuardPrompt: Sendable, Equatable {
     public let uncoveredHighRiskCount: Int
     public let pendingAction: HighRiskExportAction
+    public let scanFailed: Bool
 
-    public init(uncoveredHighRiskCount: Int, pendingAction: HighRiskExportAction) {
+    public init(
+        uncoveredHighRiskCount: Int,
+        pendingAction: HighRiskExportAction,
+        scanFailed: Bool = false
+    ) {
         self.uncoveredHighRiskCount = max(0, uncoveredHighRiskCount)
         self.pendingAction = pendingAction
+        self.scanFailed = scanFailed
     }
 }
 
@@ -32,7 +38,9 @@ public struct AnnotationToolbarState: Sendable, Equatable {
     public var canUndo: Bool
     public var canRedo: Bool
     public var mode: AnnotationCanvasMode
+    public var allowsScrollCapture: Bool
     public var isScanningRedactions: Bool
+    public var didRedactionScanFail: Bool
     public var uncoveredRedactionCount: Int
     public var uncoveredHighRiskCount: Int
     public var isHighlightingUncoveredCandidates: Bool
@@ -49,7 +57,9 @@ public struct AnnotationToolbarState: Sendable, Equatable {
         canUndo: Bool = false,
         canRedo: Bool = false,
         mode: AnnotationCanvasMode,
+        allowsScrollCapture: Bool = false,
         isScanningRedactions: Bool = false,
+        didRedactionScanFail: Bool = false,
         uncoveredRedactionCount: Int = 0,
         uncoveredHighRiskCount: Int = 0,
         isHighlightingUncoveredCandidates: Bool = false,
@@ -65,7 +75,9 @@ public struct AnnotationToolbarState: Sendable, Equatable {
         self.canUndo = canUndo
         self.canRedo = canRedo
         self.mode = mode
+        self.allowsScrollCapture = allowsScrollCapture
         self.isScanningRedactions = isScanningRedactions
+        self.didRedactionScanFail = didRedactionScanFail
         self.uncoveredRedactionCount = max(0, uncoveredRedactionCount)
         self.uncoveredHighRiskCount = max(0, uncoveredHighRiskCount)
         self.isHighlightingUncoveredCandidates = isHighlightingUncoveredCandidates
@@ -85,6 +97,7 @@ public protocol FloatingToolbarPanelDelegate: AnyObject {
     func toolbarDidRequestRedo()
     func toolbarDidRequestSmartRedact()
     func toolbarDidRequestOCR()
+    func toolbarDidRequestScrollCapture()
     func toolbarDidConfirmRedactAndProceed()
     func toolbarDidConfirmProceedWithoutRedacting()
     func toolbarDidCancelHighRiskGuard()
@@ -98,6 +111,7 @@ public protocol FloatingToolbarPanelDelegate: AnyObject {
 public extension FloatingToolbarPanelDelegate {
     func toolbarDidRequestSmartRedact() {}
     func toolbarDidRequestOCR() {}
+    func toolbarDidRequestScrollCapture() {}
     func toolbarDidConfirmRedactAndProceed() {}
     func toolbarDidConfirmProceedWithoutRedacting() {}
     func toolbarDidCancelHighRiskGuard() {}
@@ -158,7 +172,9 @@ public final class FloatingToolbarPanel: NSPanel {
             previous.activeTool != state.activeTool
             || previous.selectedPayloadKind != state.selectedPayloadKind
             || previous.mode != state.mode
+            || previous.allowsScrollCapture != state.allowsScrollCapture
             || previous.isScanningRedactions != state.isScanningRedactions
+            || previous.didRedactionScanFail != state.didRedactionScanFail
             || previous.uncoveredRedactionCount != state.uncoveredRedactionCount
             || previous.uncoveredHighRiskCount != state.uncoveredHighRiskCount
             || previous.isHighlightingUncoveredCandidates != state.isHighlightingUncoveredCandidates
@@ -282,6 +298,9 @@ public final class FloatingToolbarPanel: NSPanel {
         }
         toolbarContentView.onOCR = { [weak self] in
             self?.toolbarDelegate?.toolbarDidRequestOCR()
+        }
+        toolbarContentView.onScrollCapture = { [weak self] in
+            self?.toolbarDelegate?.toolbarDidRequestScrollCapture()
         }
         toolbarContentView.onConfirmRedactAndProceed = { [weak self] in
             self?.toolbarDelegate?.toolbarDidConfirmRedactAndProceed()
@@ -685,6 +704,7 @@ private final class SmartRedactButton: FirstMouseToolbarButton {
     private var currentCount: Int = 0
     private var currentHighCount: Int = 0
     private var currentIsScanning: Bool = false
+    private var currentDidScanFail: Bool = false
     private var currentIsHighlighting: Bool = false
     private var currentSymbolName: String = ""
 
@@ -749,14 +769,23 @@ private final class SmartRedactButton: FirstMouseToolbarButton {
         uncoveredCount: Int,
         highRiskCount: Int,
         isScanning: Bool,
+        didScanFail: Bool,
         isHighlighting: Bool
     ) {
         currentCount = uncoveredCount
         currentHighCount = highRiskCount
         currentIsScanning = isScanning
+        currentDidScanFail = didScanFail
         currentIsHighlighting = isHighlighting
 
-        let symbol = uncoveredCount > 0 ? "lock.shield.fill" : "lock.shield"
+        let symbol: String
+        if didScanFail && uncoveredCount == 0 {
+            symbol = "exclamationmark.shield.fill"
+        } else if uncoveredCount > 0 {
+            symbol = "lock.shield.fill"
+        } else {
+            symbol = "lock.shield"
+        }
         if currentSymbolName != symbol {
             currentSymbolName = symbol
             if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Smart Redact") {
@@ -778,7 +807,9 @@ private final class SmartRedactButton: FirstMouseToolbarButton {
             trailingConstraint?.constant = -5
         }
 
-        if uncoveredCount > 0 {
+        if didScanFail && uncoveredCount == 0 {
+            toolTip = "Redaction scan failed — click or press R to retry"
+        } else if uncoveredCount > 0 {
             toolTip = "Smart Redact — \(uncoveredCount) detected (R)"
         } else if isScanning {
             toolTip = "Scanning for sensitive text… (R)"
@@ -791,14 +822,14 @@ private final class SmartRedactButton: FirstMouseToolbarButton {
     }
 
     private func applyAppearance() {
-        let badgeTint: NSColor = currentHighCount > 0 ? .systemRed : .systemOrange
+        let badgeTint: NSColor = (currentHighCount > 0 || currentDidScanFail) ? .systemRed : .systemOrange
 
         let foreground: NSColor
         let background: NSColor
         if currentIsHighlighting {
             foreground = .white
             background = currentCount > 0 ? badgeTint : .controlAccentColor
-        } else if currentCount > 0 {
+        } else if currentCount > 0 || currentDidScanFail {
             foreground = badgeTint
             background = badgeTint.withAlphaComponent(0.14)
         } else {
@@ -845,6 +876,7 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
     var onRedo: (() -> Void)?
     var onSmartRedact: (() -> Void)?
     var onOCR: (() -> Void)?
+    var onScrollCapture: (() -> Void)?
     var onConfirmRedactAndProceed: (() -> Void)?
     var onConfirmProceedWithoutRedacting: (() -> Void)?
     var onCancelHighRiskGuard: (() -> Void)?
@@ -886,6 +918,7 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
     private let redoButton = ToolbarIconButton(frame: .zero)
     private let smartRedactButton = SmartRedactButton(frame: .zero)
     private let ocrButton = ToolbarIconButton(frame: .zero)
+    private let scrollCaptureButton = ToolbarIconButton(frame: .zero)
     private let pinButton = ToolbarIconButton(frame: .zero)
     private let saveButton = ToolbarIconButton(frame: .zero)
     private let copyButton = ToolbarIconButton(frame: .zero)
@@ -899,6 +932,7 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
     internal var isCapsuleToggleVisible: Bool { !capsuleToggleButton.isHidden }
     internal var isRedactionStylePickerVisible: Bool { !redactionStyleContainer.isHidden }
     internal var isPinButtonVisible: Bool { !pinButton.isHidden }
+    internal var isScrollCaptureButtonVisible: Bool { !scrollCaptureButton.isHidden }
     internal var isDoneButtonVisible: Bool { !doneButton.isHidden }
     internal var isUndoEnabled: Bool { undoButton.isEnabled }
     internal var isRedoEnabled: Bool { redoButton.isEnabled }
@@ -925,10 +959,16 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
 
         // 1. High-risk confirmation bar
         if let prompt = state.highRiskGuardPrompt {
-            let count = prompt.uncoveredHighRiskCount
-            let noun = count == 1 ? "secret" : "secrets"
-            highRiskWarningLabel.stringValue = "Detected \(count) unredacted \(noun)"
-            let primaryTitle = prompt.pendingAction == .copy ? "Redact & Copy (⏎)" : "Redact & Save (⏎)"
+            let primaryTitle: String
+            if prompt.scanFailed {
+                highRiskWarningLabel.stringValue = "Redaction scan failed — retry before export"
+                primaryTitle = "Retry Scan (⏎)"
+            } else {
+                let count = prompt.uncoveredHighRiskCount
+                let noun = count == 1 ? "secret" : "secrets"
+                highRiskWarningLabel.stringValue = "Detected \(count) unredacted \(noun)"
+                primaryTitle = prompt.pendingAction == .copy ? "Redact & Copy (⏎)" : "Redact & Save (⏎)"
+            }
             let secondaryTitle = prompt.pendingAction == .copy ? "Copy Anyway (⇧⏎)" : "Save Anyway (⇧⏎)"
 
             redactAndProceedButton.configure(
@@ -1061,6 +1101,7 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
             uncoveredCount: state.uncoveredRedactionCount,
             highRiskCount: state.uncoveredHighRiskCount,
             isScanning: state.isScanningRedactions,
+            didScanFail: state.didRedactionScanFail,
             isHighlighting: state.isHighlightingUncoveredCandidates
         )
         ocrButton.configure(
@@ -1070,6 +1111,14 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
             isAccentAction: false,
             tooltip: "Extract Text via OCR (O)"
         )
+        scrollCaptureButton.configure(
+            symbol: "arrow.up.and.down.text.horizontal",
+            isActive: false,
+            isEnabled: true,
+            isAccentAction: false,
+            tooltip: "Scrolling Capture (L)"
+        )
+        scrollCaptureButton.isHidden = !(state.allowsScrollCapture && state.mode == .captureSelection)
 
         // 7. Actions
         pinButton.configure(
@@ -1337,8 +1386,12 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
         ocrButton.onPress = { [weak self] in
             self?.onOCR?()
         }
+        scrollCaptureButton.onPress = { [weak self] in
+            self?.onScrollCapture?()
+        }
         smartToolsStack.addArrangedSubview(smartRedactButton)
         smartToolsStack.addArrangedSubview(ocrButton)
+        smartToolsStack.addArrangedSubview(scrollCaptureButton)
 
         // 6. Actions
         let actionsStack = makeHorizontalStack(spacing: 2)

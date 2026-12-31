@@ -240,19 +240,62 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         atGlobalFrame globalFrame: CGRect? = nil
     ) -> UUID {
         let resolvedLogicalSize = Self.resolvedLogicalSize(backingStore: backingStore, document: document)
+        let targetVisibleFrame = Self.targetScreenVisibleFrame(for: globalFrame)
+        let initialZoom = Self.clampedInitialZoom(
+            forLogicalSize: resolvedLogicalSize,
+            screenVisibleFrame: targetVisibleFrame
+        )
+        let displayedSize = CGSize(
+            width: resolvedLogicalSize.width * initialZoom,
+            height: resolvedLogicalSize.height * initialZoom
+        )
         let initialOrigin = Self.resolveInitialOrigin(
             requestedFrame: globalFrame,
-            logicalSize: resolvedLogicalSize
+            logicalSize: displayedSize
         )
 
         let item = store.addPin(
             backingStore: backingStore,
             document: document,
-            initialOrigin: initialOrigin
+            initialOrigin: initialOrigin,
+            initialZoom: initialZoom
         )
         presentPanel(for: item)
         onStateDidChange?()
         return item.id
+    }
+
+    /// Computes an initial zoom factor `<= 1.0` for oversized/tall pins (such as stitched
+    /// scrolling captures) so they fit comfortably within 80% of screen height without clipping off-screen.
+    internal nonisolated static func clampedInitialZoom(
+        forLogicalSize logicalSize: CGSize,
+        screenVisibleFrame: CGRect?
+    ) -> CGFloat {
+        guard let visible = screenVisibleFrame,
+              visible.width > 0, visible.height > 0,
+              logicalSize.width > 0, logicalSize.height > 0 else {
+            return 1.0
+        }
+        let maxW = visible.width * 0.90
+        let maxH = visible.height * 0.80
+        guard logicalSize.width > maxW || logicalSize.height > maxH else {
+            return 1.0
+        }
+        let fitZoom = min(maxW / logicalSize.width, maxH / logicalSize.height)
+        guard fitZoom.isFinite, fitZoom > 0 else { return 1.0 }
+        return min(1.0, max(PinItem.minZoom, fitZoom))
+    }
+
+    private static func targetScreenVisibleFrame(for requestedFrame: CGRect?) -> CGRect? {
+        if let requestedFrame,
+           requestedFrame.width > 0,
+           requestedFrame.height > 0 {
+            let center = CGPoint(x: requestedFrame.midX, y: requestedFrame.midY)
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                return screen.visibleFrame
+            }
+        }
+        return (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
     }
 
     @discardableResult

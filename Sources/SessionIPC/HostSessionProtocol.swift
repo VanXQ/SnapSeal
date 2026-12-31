@@ -5,12 +5,14 @@ import os
 /// Compact state summary mirrored from the ephemeral `SnapSealSession` back to the thin Host.
 public struct SessionStateSnapshot: Codable, Sendable, Equatable {
     public let isCapturing: Bool
+    public let isScrollCapturing: Bool
     public let activePinCount: Int
     public let clickThroughPinCount: Int
     public let closedHistoryCount: Int
 
     public static let empty = SessionStateSnapshot(
         isCapturing: false,
+        isScrollCapturing: false,
         activePinCount: 0,
         clickThroughPinCount: 0,
         closedHistoryCount: 0
@@ -18,11 +20,13 @@ public struct SessionStateSnapshot: Codable, Sendable, Equatable {
 
     public init(
         isCapturing: Bool,
+        isScrollCapturing: Bool = false,
         activePinCount: Int,
         clickThroughPinCount: Int,
         closedHistoryCount: Int
     ) {
         self.isCapturing = isCapturing
+        self.isScrollCapturing = isScrollCapturing
         self.activePinCount = activePinCount
         self.clickThroughPinCount = clickThroughPinCount
         self.closedHistoryCount = closedHistoryCount

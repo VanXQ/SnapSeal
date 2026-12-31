@@ -11,7 +11,7 @@ import RedactionCore
 import SessionIPC
 
 @MainActor
-final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionCoordinatorDelegate {
+final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionCoordinatorDelegate, ScrollCaptureCoordinatorDelegate {
     private let config: SessionLaunchConfig
     private let ipcInputFD: Int32
     private let ipcOutputFD: Int32
@@ -19,6 +19,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
     private let ipcOutputClosedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     private let captureCoordinator = CaptureSessionCoordinator()
+    private let scrollCaptureCoordinator = ScrollCaptureCoordinator()
     private let closedPinArchiveStore: ClosedPinArchiveStore?
     private let pinBoardController: PinBoardController
 
@@ -76,6 +77,11 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
             pinBoardController.ignoredFrontmostPIDs = [config.hostPID]
         }
         captureCoordinator.onSessionStateChanged = { [weak self] in
+            self?.handleStateOrActivityChanged()
+        }
+
+        scrollCaptureCoordinator.delegate = self
+        scrollCaptureCoordinator.onSessionStateChanged = { [weak self] in
             self?.handleStateOrActivityChanged()
         }
 
@@ -235,15 +241,24 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
 
         switch command {
         case .hotKeyCapture(let autoCopyOnSelection, let previousAppPID):
-            captureCoordinator.autoCopyOnSelection = autoCopyOnSelection
-            captureCoordinator.startCaptureSession(
-                fallbackPreviousAppPID: previousAppPID.map { pid_t($0) }
-            )
+            if scrollCaptureCoordinator.isScrollCapturing {
+                scrollCaptureCoordinator.finishCapture(reachedLimit: false)
+            } else {
+                if scrollCaptureCoordinator.isEditorOpen {
+                    scrollCaptureCoordinator.cancelActiveSession(restorePreviousApp: false)
+                }
+                captureCoordinator.autoCopyOnSelection = autoCopyOnSelection
+                captureCoordinator.startCaptureSession(
+                    fallbackPreviousAppPID: previousAppPID.map { pid_t($0) }
+                )
+            }
 
         case .hotKeyPin:
             if captureCoordinator.isCapturing {
                 _ = captureCoordinator.pinActiveSelectionIfPossible()
-            } else {
+            } else if scrollCaptureCoordinator.isEditorOpen {
+                _ = scrollCaptureCoordinator.pinActiveEditorIfPossible()
+            } else if !scrollCaptureCoordinator.isScrollCapturing {
                 _ = pinBoardController.pinFromPasteboard()
             }
 
@@ -294,6 +309,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
     private func currentSnapshot() -> SessionStateSnapshot {
         SessionStateSnapshot(
             isCapturing: captureCoordinator.isCapturing,
+            isScrollCapturing: scrollCaptureCoordinator.isScrollCapturing,
             activePinCount: pinBoardController.activePinCount,
             clickThroughPinCount: pinBoardController.clickThroughPinCount,
             closedHistoryCount: pinBoardController.closedHistoryCount
@@ -317,6 +333,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
 
     private var isIdleEligible: Bool {
         !captureCoordinator.isCaptureActiveOrInFlight
+            && !scrollCaptureCoordinator.isActive
             && pinBoardController.activePinCount == 0
             && permissionGuide == nil
             && settingsWindow == nil
@@ -428,6 +445,9 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
         captureCoordinator.onSessionStateChanged = nil
         captureCoordinator.cancelCaptureSession()
 
+        scrollCaptureCoordinator.onSessionStateChanged = nil
+        scrollCaptureCoordinator.cancelActiveSession(restorePreviousApp: false)
+
         pinBoardController.onStateDidChange = nil
         pinBoardController.invalidateAll()
 
@@ -520,7 +540,49 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
         reevaluateIdleWatchdog()
     }
 
+    func captureCoordinator(
+        _ coordinator: CaptureSessionCoordinator,
+        didRequestScrollCapture geometry: DisplayGeometry,
+        localAppKitRect: CGRect,
+        initialFrame: ImageBackingStore,
+        previousAppPID: pid_t?
+    ) {
+        scrollCaptureCoordinator.startScrollCapture(
+            geometry: geometry,
+            localAppKitRect: localAppKitRect,
+            initialFrame: initialFrame,
+            previousAppPID: previousAppPID
+        )
+    }
+
     func captureCoordinatorDidRequireScreenRecordingPermission(_ coordinator: CaptureSessionCoordinator) {
+        showPermissionGuide()
+    }
+
+    // MARK: - ScrollCaptureCoordinatorDelegate
+
+    func scrollCaptureCoordinator(_ coordinator: ScrollCaptureCoordinator, didCopyImage backing: ImageBackingStore) {
+        captureCoordinator(captureCoordinator, didCopyImage: backing)
+    }
+
+    func scrollCaptureCoordinator(_ coordinator: ScrollCaptureCoordinator, didSaveImage backing: ImageBackingStore) {
+        captureCoordinator(captureCoordinator, didSaveImage: backing)
+    }
+
+    func scrollCaptureCoordinator(
+        _ coordinator: ScrollCaptureCoordinator,
+        didPinImage backing: ImageBackingStore,
+        document: CanvasDocument,
+        globalFrame: CGRect
+    ) {
+        pinBoardController.pin(backingStore: backing, document: document, atGlobalFrame: globalFrame)
+    }
+
+    func scrollCaptureCoordinator(_ coordinator: ScrollCaptureCoordinator, didRequestOCRFor backing: ImageBackingStore) {
+        captureCoordinator(captureCoordinator, didRequestOCRFor: backing)
+    }
+
+    func scrollCaptureCoordinatorDidRequireScreenRecordingPermission(_ coordinator: ScrollCaptureCoordinator) {
         showPermissionGuide()
     }
 

@@ -3,6 +3,7 @@ import CanvasModel
 import CaptureCore
 import CoreGraphics
 import Foundation
+import os
 import RedactionCore
 import Testing
 @testable import CanvasRender
@@ -696,4 +697,79 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
     #expect(secondaryFrame.minX == secondary.minX + FloatingToolbarPanel.screenEdgeMargin)
     #expect(secondaryFrame.minY == secondaryAnchor.maxY + FloatingToolbarPanel.defaultAnchorGap)
     #expect(secondaryFrame.maxY <= secondary.maxY - FloatingToolbarPanel.screenEdgeMargin)
+}
+
+// MARK: - 6. Fail-Closed Redaction Scan Failure Guard, Tiled Tall Layers & Scroll Capture Toolbar Entry
+
+@MainActor
+@Test func failedRedactionScanTriggersHighRiskGuardRetryAndTiledBaseLayersActivateForTallImages() async throws {
+    struct SimulatedScanFailure: Error {}
+
+    let scanAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    let tallStore = makeSolidBackingStore(width: 400, height: 5000, scaleFactor: 2.0)
+    let tallDoc = CanvasDocument(baseImageSize: tallStore.pixelSize, baseScaleFactor: tallStore.scaleFactor)
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 200, height: 2500),
+        backingStore: tallStore,
+        document: tallDoc,
+        mode: .captureSelection,
+        allowsScrollCapture: true,
+        redactionConfigProvider: { RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true) },
+        redactionScanner: { _, _ in
+            let attempt: Int = scanAttempts.withLock { count in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                throw SimulatedScanFailure()
+            }
+            return []
+        },
+        autoStartRedactionScan: true
+    )
+    let delegate = RecordingSmartCanvasDelegate()
+    canvas.delegate = delegate
+
+    // Tall image (> 4096 px) splits into 2 vertical GPU tile sublayers (4096 + 904).
+    #expect(canvas.baseTileLayerCountForTesting == 2)
+    #expect(canvas.toolbarState.allowsScrollCapture == true)
+
+    // Verify toolbar shows Scroll Capture button strictly when allowsScrollCapture is enabled.
+    let toolbarWithScroll = FloatingToolbarContentView(initialState: canvas.toolbarState)
+    #expect(toolbarWithScroll.isScrollCaptureButtonVisible == true)
+    let toolbarWithoutScroll = FloatingToolbarContentView(
+        initialState: AnnotationToolbarState(mode: .captureSelection, allowsScrollCapture: false)
+    )
+    #expect(toolbarWithoutScroll.isScrollCaptureButtonVisible == false)
+
+    // Wait briefly for initial failing background scan task to finish.
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(canvas.didRedactionScanFail == true)
+    #expect(canvas.toolbarState.didRedactionScanFail == true)
+
+    // Attempting copy while scan failed MUST fail closed and surface scanFailed guard prompt.
+    canvas.requestGuardedCopy()
+    #expect(delegate.copyCount == 0)
+    #expect(
+        canvas.toolbarState.highRiskGuardPrompt
+            == HighRiskGuardPrompt(uncoveredHighRiskCount: 0, pendingAction: .copy, scanFailed: true)
+    )
+
+    // Confirming primary guard button retries the scan instead of silently copying unverified pixels.
+    canvas.confirmRedactAndProceed()
+    #expect(delegate.copyCount == 0)
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(canvas.didRedactionScanFail == false)
+    #expect(canvas.toolbarState.highRiskGuardPrompt == nil)
+
+    // Once retry succeeds with 0 uncovered high-risk secrets, copy proceeds cleanly.
+    canvas.requestGuardedCopy()
+    #expect(delegate.copyCount == 1)
+
+    canvas.teardown()
 }

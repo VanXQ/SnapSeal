@@ -151,7 +151,9 @@ public enum CanvasCompositor {
             }
         }
 
-        // Pass 5: Loupes on top, magnifying a post-redaction snapshot so secrets never leak
+        // Pass 5: Loupes on top, magnifying a post-redaction snapshot so secrets never leak.
+        // Extract only each loupe's local source rect directly from bitmap memory when available
+        // to avoid copying a full 100 MiB scrolling canvas on every composite.
         let loupeItems = document.items.compactMap { item -> (CGPoint, CGPoint, CGFloat, CGFloat, AnnotationStyle)? in
             if case .loupe(let sourceCenter, let displayCenter, let radius, let magnification) = item.payload {
                 return (sourceCenter, displayCenter, radius, magnification, item.style)
@@ -160,9 +162,16 @@ public enum CanvasCompositor {
         }
 
         if !loupeItems.isEmpty {
-            guard let snapshot = hooks.makeOutputImage(context) else {
-                throw CanvasCompositorError.outputImageCreationFailed
+            let fallbackSnapshot: CGImage?
+            if context.data == nil {
+                guard let fullSnapshot = hooks.makeOutputImage(context) else {
+                    throw CanvasCompositorError.outputImageCreationFailed
+                }
+                fallbackSnapshot = fullSnapshot
+            } else {
+                fallbackSnapshot = nil
             }
+
             for (sourceCenter, displayCenter, radius, magnification, style) in loupeItems {
                 drawLoupe(
                     sourceCenter: sourceCenter,
@@ -170,7 +179,7 @@ public enum CanvasCompositor {
                     radius: radius,
                     magnification: magnification,
                     style: style,
-                    snapshot: snapshot,
+                    snapshot: fallbackSnapshot,
                     imageSize: backingStore.pixelSize,
                     scale: scale,
                     context: context
@@ -1089,7 +1098,7 @@ public enum CanvasCompositor {
         radius: CGFloat,
         magnification: CGFloat,
         style: AnnotationStyle,
-        snapshot: CGImage,
+        snapshot: CGImage?,
         imageSize: CGSize,
         scale: CGFloat,
         context: CGContext
@@ -1166,7 +1175,11 @@ public enum CanvasCompositor {
             height: sourceR * 2
         )
         if let clampedSource = PixelRect(cgRect: desiredSource).integralClamped(to: imageSize),
-           let croppedSnapshot = snapshot.cropping(to: clampedSource.cgRect) {
+           let croppedSnapshot = extractLocalSnapshot(
+            from: context,
+            fallbackSnapshot: snapshot,
+            rect: clampedSource
+           ) {
             let destRect = CGRect(
                 x: displayCenter.x + (clampedSource.x - sourceCenter.x) * mag,
                 y: displayCenter.y + (clampedSource.y - sourceCenter.y) * mag,
@@ -1247,6 +1260,43 @@ public enum CanvasCompositor {
             }
         }
         return lo
+    }
+
+    private static func extractLocalSnapshot(
+        from context: CGContext,
+        fallbackSnapshot: CGImage?,
+        rect: PixelRect
+    ) -> CGImage? {
+        if let fallbackSnapshot {
+            return fallbackSnapshot.cropping(to: rect.cgRect)
+        }
+        guard let rawBase = context.data else {
+            return nil
+        }
+        let ctxW = context.width
+        let ctxH = context.height
+        let srcBytesPerRow = context.bytesPerRow
+        let x = Int(rect.x)
+        let y = Int(rect.y)
+        let w = Int(rect.width)
+        let h = Int(rect.height)
+        guard x >= 0, y >= 0, w > 0, h > 0,
+              x + w <= ctxW, y + h <= ctxH,
+              srcBytesPerRow >= ctxW * 4 else {
+            return nil
+        }
+
+        let dstBytesPerRow = w * 4
+        var croppedBytes = Data(count: dstBytesPerRow * h)
+        croppedBytes.withUnsafeMutableBytes { dstBuf in
+            guard let dstBase = dstBuf.baseAddress else { return }
+            for row in 0..<h {
+                let srcRowPtr = rawBase.advanced(by: (y + row) * srcBytesPerRow + x * 4)
+                let dstRowPtr = dstBase.advanced(by: row * dstBytesPerRow)
+                memcpy(dstRowPtr, srcRowPtr, dstBytesPerRow)
+            }
+        }
+        return makeRGBA8888CGImage(from: croppedBytes, width: w, height: h)
     }
 
     private static func drawImageUpright(_ image: CGImage, in rect: CGRect, context: CGContext) {

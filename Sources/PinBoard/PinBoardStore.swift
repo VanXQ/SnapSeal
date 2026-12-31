@@ -33,7 +33,8 @@ public struct PinBoardStore: Sendable {
     public mutating func addPin(
         backingStore: ImageBackingStore,
         document: CanvasDocument? = nil,
-        initialOrigin: CGPoint
+        initialOrigin: CGPoint,
+        initialZoom: CGFloat = 1.0
     ) -> PinItem {
         let safeOrigin = CGPoint(
             x: initialOrigin.x.isFinite ? initialOrigin.x : 0,
@@ -44,16 +45,25 @@ public struct PinBoardStore: Sendable {
             baseScaleFactor: backingStore.scaleFactor
         )
         let docSize = resolvedDocument.logicalSize
-        let initialSize: CGSize
+        let baseLogicalSize: CGSize
         if docSize.width.isFinite, docSize.height.isFinite, docSize.width > 0, docSize.height > 0 {
-            initialSize = docSize
+            baseLogicalSize = docSize
         } else {
-            initialSize = backingStore.logicalSize
+            baseLogicalSize = backingStore.logicalSize
         }
+        let clampedZoom = min(
+            PinItem.maxZoom,
+            max(PinItem.minZoom, initialZoom.isFinite ? initialZoom : 1.0)
+        )
+        let initialSize = CGSize(
+            width: max(16.0, baseLogicalSize.width * clampedZoom),
+            height: max(16.0, baseLogicalSize.height * clampedZoom)
+        )
         let frame = CGRect(origin: safeOrigin, size: initialSize).standardized
         let item = PinItem(
             backingStore: backingStore,
             document: resolvedDocument,
+            zoom: clampedZoom,
             lastFrameOnScreen: frame
         )
         activePins.append(item)
