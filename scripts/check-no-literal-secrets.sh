@@ -111,6 +111,22 @@ for rel in candidate_paths:
 hits = []
 read_errors = []
 
+allowed_binary_extensions = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".icns",
+    ".ico",
+    ".pdf",
+    ".ttf",
+    ".otf",
+    ".woff",
+    ".woff2",
+    ".car",
+}
+
 for rel in files:
     if os.path.islink(rel) or os.path.isdir(rel):
         continue
@@ -126,8 +142,13 @@ for rel in files:
         read_errors.append(f"{rel}: failed to read ({reason})")
         continue
 
-    # Skip genuine binary files (contain NUL bytes).
+    # Only allow NUL-containing files for explicitly recognized binary asset extensions.
+    # Never silently skip text/source or unknown files that contain embedded NUL bytes.
     if b"\x00" in raw:
+        suffix = pathlib.Path(rel).suffix.lower()
+        if suffix in allowed_binary_extensions:
+            continue
+        read_errors.append(f"{rel}: unexpected NUL byte in text/source file (refusing to skip scan)")
         continue
 
     try:

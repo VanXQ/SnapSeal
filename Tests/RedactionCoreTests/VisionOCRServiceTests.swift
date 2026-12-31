@@ -513,3 +513,87 @@ private func expectRectApproximatelyEqual(
         #expect(error == .workerFailed("Injected second-tile scan failure"))
     }
 }
+
+@Test func deduplicateTiledCandidatesTakesUnionForSeamTruncatedDuplicatesAndPreservesDistinctTexts() {
+    // 1. Seam-truncated box arrives BEFORE fuller box (different heights, partial intersection, substring text):
+    //    merged box MUST cover 100% of BOTH original boxes and retain the fuller matched text.
+    let truncatedTop = RedactionCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")OverlapSecret",
+        pixelRect: CGRect(x: 100, y: 1580, width: 140, height: 20),
+        severity: .high
+    )
+    let fullBottom = RedactionCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")OverlapSecret1234567890",
+        pixelRect: CGRect(x: 96, y: 1584, width: 280, height: 34),
+        severity: .high
+    )
+
+    // 2. Same ruleID, overlapping/partially intersecting boxes, DIFFERENT matched texts:
+    //    BOTH MUST be retained (never silently dropped!).
+    let distinctEmailA = RedactionCandidate(
+        ruleID: "email-address",
+        label: "Email",
+        matchedText: "alice@corp.net",
+        pixelRect: CGRect(x: 50, y: 2000, width: 180, height: 30),
+        severity: .medium
+    )
+    let distinctEmailB = RedactionCandidate(
+        ruleID: "email-address",
+        label: "Email",
+        matchedText: "bob@corp.net",
+        pixelRect: CGRect(x: 70, y: 2012, width: 160, height: 30),
+        severity: .medium
+    )
+
+    // 3. Exact duplicate text with different heights and partial intersection -> union covers both.
+    let dupHeightA = RedactionCandidate(
+        ruleID: "aws-access-key",
+        label: "AWS Access Key",
+        matchedText: "\("AKIA")IOSFODNN7EXAMPLE",
+        pixelRect: CGRect(x: 40, y: 3100, width: 220, height: 24),
+        severity: .high
+    )
+    let dupHeightB = RedactionCandidate(
+        ruleID: "aws-access-key",
+        label: "AWS Access Key",
+        matchedText: "\("AKIA")IOSFODNN7EXAMPLE",
+        pixelRect: CGRect(x: 44, y: 3108, width: 228, height: 32),
+        severity: .high
+    )
+
+    let raw = [truncatedTop, fullBottom, distinctEmailA, distinctEmailB, dupHeightA, dupHeightB]
+    let deduped = VisionOCRService.deduplicateTiledCandidates(raw)
+
+    // Expect 4 candidates: 1 merged github-token + 2 distinct emails + 1 merged aws-access-key.
+    #expect(deduped.count == 4)
+
+    let mergedGitHub = deduped.filter { $0.ruleID == "github-token" }
+    #expect(mergedGitHub.count == 1)
+    #expect(mergedGitHub.first?.matchedText == fullBottom.matchedText)
+    #expect(mergedGitHub.first?.pixelRect == truncatedTop.pixelRect.union(fullBottom.pixelRect))
+
+    let keptEmails = deduped.filter { $0.ruleID == "email-address" }
+    #expect(keptEmails.count == 2)
+    #expect(Set(keptEmails.map(\.matchedText)) == Set(["alice@corp.net", "bob@corp.net"]))
+
+    let mergedAWS = deduped.filter { $0.ruleID == "aws-access-key" }
+    #expect(mergedAWS.count == 1)
+    #expect(mergedAWS.first?.pixelRect == dupHeightA.pixelRect.union(dupHeightB.pixelRect))
+
+    // Verify 100% coverage of EVERY input original candidate rect by applying every deduped candidate
+    // (using threshold: 1.0 so distinct emails intentionally synthesized with 60% vertical overlap to
+    // stress-test the 40% tile-merge gate each emit their own mask).
+    var doc = CanvasDocument(
+        baseImageSize: CGSize(width: 1000, height: 4000),
+        baseScaleFactor: 2.0,
+        redactionCandidates: deduped
+    )
+    _ = doc.applyRedactionCandidates(style: .smartFill, threshold: 1.0)
+    for original in raw {
+        #expect(doc.coverageRatio(of: original) >= 0.999)
+    }
+}

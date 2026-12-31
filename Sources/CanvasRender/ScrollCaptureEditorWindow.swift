@@ -181,7 +181,15 @@ internal final class ScrollCaptureEditorWindow: NSWindow, NSWindowDelegate, Anno
     func pinCurrentDocument() {
         canvasView.commitActiveTextIfNeeded()
         let backing = canvasView.backingStore
-        let doc = canvasView.document
+        var doc = canvasView.document
+        // If tearing down the editor interrupts an in-flight scan, preserve a non-succeeded state
+        // so desktop pin exports stay fail-closed until a verified scan finishes.
+        if doc.redactionScanState.isPending {
+            doc.redactionScanState = .pending(
+                documentID: doc.id,
+                generation: doc.redactionScanState.generation
+            )
+        }
         let preferredFrame = frame
         let delegateRef = editorDelegate
         closeAndTeardown(notifyDelegate: false)
@@ -343,8 +351,8 @@ internal final class ScrollCaptureEditorWindow: NSWindow, NSWindowDelegate, Anno
     }
 
     func toolbarDidRequestSmartRedact() {
-        if canvasView.didRedactionScanFail {
-            canvasView.startBackgroundRedactionScan()
+        if !canvasView.redactionScanState.isVerifiedSucceeded(forDocumentID: canvasView.document.id) {
+            canvasView.handleSmartRedactShortcut()
         } else if !canvasView.document.uncoveredCandidates().isEmpty {
             _ = canvasView.applySmartRedaction(forceApply: true)
         } else {

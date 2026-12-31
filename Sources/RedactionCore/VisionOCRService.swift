@@ -469,6 +469,10 @@ public enum VisionOCRService {
         )
     }
 
+    /// Merges only trusted duplicates across overlapping vertical tiles (same `ruleID`,
+    /// spatially overlapping seam boxes, and identical or substring-compatible matched text)
+    /// into their **union bounding box** (preserving full coverage and the longer matched text).
+    /// Distinct texts are NEVER dropped, even when they share a `ruleID` and partially intersect.
     internal static func deduplicateTiledCandidates(
         _ candidates: [RedactionCandidate]
     ) -> [RedactionCandidate] {
@@ -484,6 +488,9 @@ public enum VisionOCRService {
             let b = rhs.pixelRect.standardized
             if a.minY != b.minY { return a.minY < b.minY }
             if a.minX != b.minX { return a.minX < b.minX }
+            if lhs.matchedText.count != rhs.matchedText.count {
+                return lhs.matchedText.count > rhs.matchedText.count
+            }
             return (a.width * a.height) > (b.width * b.height)
         }
 
@@ -492,32 +499,72 @@ public enum VisionOCRService {
 
         for candidate in sorted {
             let rect = candidate.pixelRect.standardized
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            let isDuplicate = kept.contains { existing in
-                guard existing.ruleID == candidate.ruleID else {
-                    return false
-                }
-                let existingRect = existing.pixelRect.standardized
-                let existingCenter = CGPoint(x: existingRect.midX, y: existingRect.midY)
-                let sameText = (existing.matchedText == candidate.matchedText)
-                if sameText && (existingRect.contains(center) || rect.contains(existingCenter)) {
-                    return true
-                }
-                let intersection = existingRect.intersection(rect)
-                guard !intersection.isNull, intersection.width > 0, intersection.height > 0 else {
-                    return false
-                }
-                let minArea = min(existingRect.width * existingRect.height, rect.width * rect.height)
-                guard minArea > 0 else { return false }
-                let overlapRatio = (intersection.width * intersection.height) / minArea
-                return sameText ? (overlapRatio >= 0.35) : (overlapRatio >= 0.65)
-            }
-            if !isDuplicate {
+            if let matchIndex = kept.firstIndex(where: { existing in
+                shouldMergeTiledCandidate(existing, with: candidate)
+            }) {
+                let existing = kept[matchIndex]
+                let mergedRect = existing.pixelRect.standardized.union(rect)
+                let mergedText = candidate.matchedText.count > existing.matchedText.count
+                    ? candidate.matchedText
+                    : existing.matchedText
+                let mergedSeverity = severityRank(candidate.severity) > severityRank(existing.severity)
+                    ? candidate.severity
+                    : existing.severity
+                let mergedLabel = candidate.matchedText.count > existing.matchedText.count
+                    ? candidate.label
+                    : existing.label
+                kept[matchIndex] = RedactionCandidate(
+                    id: existing.id,
+                    ruleID: existing.ruleID,
+                    label: mergedLabel,
+                    matchedText: mergedText,
+                    pixelRect: mergedRect,
+                    severity: mergedSeverity
+                )
+            } else {
                 kept.append(candidate)
             }
         }
 
         return sortCandidatesInReadingOrder(kept)
+    }
+
+    private static func shouldMergeTiledCandidate(
+        _ existing: RedactionCandidate,
+        with incoming: RedactionCandidate
+    ) -> Bool {
+        guard existing.ruleID == incoming.ruleID else {
+            return false
+        }
+
+        // Strict text-compatibility gate: distinct secrets/values must NEVER be merged or dropped.
+        let tA = existing.matchedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tB = incoming.matchedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tA.isEmpty, !tB.isEmpty else {
+            return false
+        }
+        let textCompatible = (tA == tB) || tA.contains(tB) || tB.contains(tA)
+        guard textCompatible else {
+            return false
+        }
+
+        let rA = existing.pixelRect.standardized
+        let rB = incoming.pixelRect.standardized
+        let intersection = rA.intersection(rB)
+        guard !intersection.isNull, intersection.width > 0, intersection.height > 0 else {
+            return false
+        }
+
+        let minH = min(rA.height, rB.height)
+        let minW = min(rA.width, rB.width)
+        guard minH > 0, minW > 0 else {
+            return false
+        }
+        let verticalOverlapRatio = intersection.height / minH
+        let horizontalOverlapRatio = intersection.width / minW
+
+        // Require substantial vertical alignment (same line across tile overlap) and horizontal overlap.
+        return verticalOverlapRatio >= 0.40 && horizontalOverlapRatio >= 0.20
     }
 
     internal static func deduplicateTiledOCRLines(
@@ -533,8 +580,11 @@ public enum VisionOCRService {
             guard !trimmed.isEmpty else { continue }
             let rect = line.pixelRect.standardized
 
-            let isDuplicate = kept.contains { existing in
-                guard existing.text == trimmed else { return false }
+            if let matchIndex = kept.firstIndex(where: { existing in
+                let sameOrSubstring = (existing.text == trimmed)
+                    || existing.text.contains(trimmed)
+                    || trimmed.contains(existing.text)
+                guard sameOrSubstring else { return false }
                 let er = existing.pixelRect.standardized
                 let minH = min(er.height, rect.height)
                 let minW = min(er.width, rect.width)
@@ -544,9 +594,12 @@ public enum VisionOCRService {
                     return abs(er.midY - rect.midY) <= 2.0 && abs(er.midX - rect.midX) <= 2.0
                 }
                 return (vOverlap >= 0.5 * minH) && (hOverlap >= 0.5 * minW)
-            }
-
-            if !isDuplicate {
+            }) {
+                let existing = kept[matchIndex]
+                let mergedRect = existing.pixelRect.standardized.union(rect)
+                let mergedText = trimmed.count > existing.text.count ? trimmed : existing.text
+                kept[matchIndex] = OCRRecognizedLine(text: mergedText, pixelRect: mergedRect)
+            } else {
                 kept.append(OCRRecognizedLine(text: trimmed, pixelRect: rect))
             }
         }

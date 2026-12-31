@@ -16,6 +16,7 @@ internal struct ScrollLumaFrame: Sendable {
     let rowGrad: [Float]
 
     private static let grayColorSpace = CGColorSpaceCreateDeviceGray()
+    private static let maxLumaBytes: Int = 64 * 1024 * 1024
 
     init?(cgImage: CGImage) {
         let srcW = cgImage.width
@@ -25,7 +26,11 @@ internal struct ScrollLumaFrame: Sendable {
         // Keep 1:1 vertical resolution for pixel-exact shift matching; downsample wide Retina frames
         // horizontally by 2x to keep matching under ~1-2 ms per frame.
         let matchW = srcW > 1024 ? max(512, srcW / 2) : srcW
-        var lumaBytes = [UInt8](repeating: 0, count: matchW * srcH)
+        let (lumaCount, overflow) = matchW.multipliedReportingOverflow(by: srcH)
+        guard !overflow, lumaCount > 0, lumaCount <= Self.maxLumaBytes else {
+            return nil
+        }
+        var lumaBytes = [UInt8](repeating: 0, count: lumaCount)
 
         let drawn: Bool = lumaBytes.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress,

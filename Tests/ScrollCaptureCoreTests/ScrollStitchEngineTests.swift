@@ -1,6 +1,7 @@
 import CanvasModel
 import CoreGraphics
 import Foundation
+import os
 import Testing
 @testable import ScrollCaptureCore
 
@@ -428,7 +429,200 @@ private func meanPixelDifference(
 @Test func defaultLimitsStayWithinMetalTextureAndMemoryBudget() {
     let defaults = ScrollCaptureLimits.default
     #expect(defaults.maxHeightPx == 16_384)
-    #expect(defaults.maxTotalPixels == 26_214_400)
-    #expect(defaults.effectiveMaxHeightPx(forWidth: 1600) == 16_384)
-    #expect(defaults.effectiveMaxHeightPx(forWidth: 2560) == 10_240)
+    #expect(defaults.maxTotalPixels == 25_000_000)
+    #expect(defaults.effectiveMaxHeightPx(forWidth: 1200) == 16_384)
+    #expect(defaults.effectiveMaxHeightPx(forWidth: 1600) == 15_625)
+    #expect(defaults.effectiveMaxHeightPx(forWidth: 2560) == 9_765)
+}
+
+@Test func rejectsOversizedInitialFrameWithoutRaisingConfiguredCeiling() throws {
+    let tightLimits = ScrollCaptureLimits(maxHeightPx: 400, maxTotalPixels: 300 * 300)
+
+    // 1. Initial frame exceeds maxHeightPx -> rejected immediately, finalize returns nil.
+    let tooTall = try makeSyntheticDocumentImage(width: 160, height: 500)
+    let engineA = ScrollStitchEngine(scaleFactor: 2.0, limits: tightLimits)
+    let outcomeA = engineA.appendFrame(tooTall)
+    #expect(outcomeA == .rejectedExceedsLimit(widthPx: 160, heightPx: 500, maxHeightPx: 400))
+    #expect(engineA.totalStitchedHeightPx == 0)
+    #expect(engineA.finalize() == nil)
+
+    // 2. Initial frame exceeds maxTotalPixels (400 x 300 = 120,000 > 90,000) -> rejected immediately.
+    let tooManyPixels = try makeSyntheticDocumentImage(width: 400, height: 300)
+    let engineB = ScrollStitchEngine(scaleFactor: 2.0, limits: tightLimits)
+    let outcomeB = engineB.appendFrame(tooManyPixels)
+    #expect(outcomeB == .rejectedExceedsLimit(widthPx: 400, heightPx: 300, maxHeightPx: 225))
+    #expect(engineB.totalStitchedHeightPx == 0)
+    #expect(engineB.finalize() == nil)
+}
+
+@Test func backpressureQueueBoundsSlowConsumerAndPreemptivelyCancelsBacklog() throws {
+    let workerQueue = DispatchQueue(label: "com.snapseal.test.backpressure")
+
+    // Case 1: Slow consumer holds frame 1 -> enqueueing 9 more frames drops 8 stale ones and runs only frame 1 + latest frame 10.
+    let gate1 = DispatchSemaphore(value: 0)
+    let started1 = DispatchSemaphore(value: 0)
+    let doneAll = DispatchSemaphore(value: 0)
+    let processed = OSAllocatedUnfairLock<[Int]>(initialState: [])
+
+    let queue = ScrollFrameBackpressureQueue<Int>(workerQueue: workerQueue) { value in
+        let count = processed.withLock { list -> Int in
+            list.append(value)
+            return list.count
+        }
+
+        if value == 1 {
+            started1.signal()
+            gate1.wait()
+        }
+        if count == 2 {
+            doneAll.signal()
+        }
+    }
+
+    #expect(queue.enqueue(1) == .accepted)
+    #expect(started1.wait(timeout: .now() + 2.0) == .success)
+
+    #expect(queue.enqueue(2) == .queuedPending)
+    for i in 3...10 {
+        let res = queue.enqueue(i)
+        #expect(res == .droppedOlder(totalDropped: i - 2))
+    }
+    #expect(queue.droppedFrameCount == 8)
+
+    gate1.signal()
+    #expect(doneAll.wait(timeout: .now() + 2.0) == .success)
+
+    let snapshot1 = processed.withLock { $0 }
+    #expect(snapshot1 == [1, 10])
+
+    // Case 2: Preemptive cancel while consumer 1 is blocked discards pending backlog immediately.
+    let gate2 = DispatchSemaphore(value: 0)
+    let started2 = DispatchSemaphore(value: 0)
+    let drained2 = DispatchSemaphore(value: 0)
+    let processed2 = OSAllocatedUnfairLock<[Int]>(initialState: [])
+
+    let cancelQueue = ScrollFrameBackpressureQueue<Int>(workerQueue: workerQueue) { value in
+        processed2.withLock { $0.append(value) }
+        if value == 100 {
+            started2.signal()
+            gate2.wait()
+        }
+    }
+
+    #expect(cancelQueue.enqueue(100) == .accepted)
+    #expect(started2.wait(timeout: .now() + 2.0) == .success)
+    #expect(cancelQueue.enqueue(200) == .queuedPending)
+    #expect(cancelQueue.enqueue(300) == .droppedOlder(totalDropped: 1))
+
+    cancelQueue.cancel()
+    #expect(cancelQueue.enqueue(400) == .closed)
+    cancelQueue.finishAndDrain {
+        drained2.signal()
+    }
+    gate2.signal()
+    #expect(drained2.wait(timeout: .now() + 2.0) == .success)
+
+    let snapshot2 = processed2.withLock { $0 }
+    #expect(snapshot2 == [100])
+}
+
+@Test func adaptsDynamicallyWhenStickyFooterAppearsAndDisappearsMidScroll() throws {
+    let width = 520
+    let viewportH = 640
+    let footerH = 64
+    let bodyGroundTruth = try makeSyntheticDocumentImage(width: width, height: 2400)
+    let engine = ScrollStitchEngine(scaleFactor: 2.0)
+
+    // Phase A: Frames 0..2 with NO footer (scrollY = 0, 120, 240).
+    let f0 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 0, viewportHeight: viewportH, stickyFooterHeight: 0)
+    let f1 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 120, viewportHeight: viewportH, stickyFooterHeight: 0)
+    let f2 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 240, viewportHeight: viewportH, stickyFooterHeight: 0)
+    #expect(engine.appendFrame(f0) == .initial(heightPx: viewportH))
+    guard case .appended(120, _, false) = engine.appendFrame(f1) else {
+        Issue.record("Expected +120 append before footer appears")
+        return
+    }
+    guard case .appended(120, _, false) = engine.appendFrame(f2) else {
+        Issue.record("Expected +120 append before footer appears")
+        return
+    }
+    #expect(engine.currentProgress.bottomStickyPx == 0)
+
+    // Phase B: A 64 px sticky footer appears on f3 and remains through f5 (scrollY = 360, 480, 600).
+    let f3 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 360, viewportHeight: viewportH, stickyFooterHeight: footerH)
+    let f4 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 480, viewportHeight: viewportH, stickyFooterHeight: footerH)
+    let f5 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 600, viewportHeight: viewportH, stickyFooterHeight: footerH)
+    guard case .appended = engine.appendFrame(f3) else {
+        Issue.record("Expected append on first footer frame f3")
+        return
+    }
+    guard case .appended = engine.appendFrame(f4) else {
+        Issue.record("Expected append on steady footer frame f4")
+        return
+    }
+    #expect(engine.currentProgress.bottomStickyPx >= footerH)
+    guard case .appended = engine.appendFrame(f5) else {
+        Issue.record("Expected append on steady footer frame f5")
+        return
+    }
+
+    // Phase C: Footer disappears on f6..f7 (scrollY = 720, 840) — previously occluded rows seamlessly appended!
+    let f6 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 720, viewportHeight: viewportH, stickyFooterHeight: 0)
+    let f7 = try renderSimulatedViewport(from: bodyGroundTruth, scrollY: 840, viewportHeight: viewportH, stickyFooterHeight: 0)
+    guard case .appended = engine.appendFrame(f6) else {
+        Issue.record("Expected append after footer disappears on f6")
+        return
+    }
+    #expect(engine.currentProgress.bottomStickyPx == 0)
+    guard case .appended(120, _, false) = engine.appendFrame(f7) else {
+        Issue.record("Expected +120 append on f7")
+        return
+    }
+
+    let stitched = try #require(engine.finalize())
+    let expectedHeight = 840 + viewportH
+    #expect(stitched.cgImage.height == expectedHeight)
+    let expected = try #require(bodyGroundTruth.cropping(to: CGRect(x: 0, y: 0, width: width, height: expectedHeight)))
+    let diff = try meanPixelDifference(stitched.cgImage, expected)
+    #expect(diff < 0.5)
+}
+
+@Test func rejectsPerfectlyPeriodicTextureAndBidirectionalEqualScoreTie() throws {
+    // Build a strictly periodic high-contrast striped grid (period = 60 px) so shifting by 60 px
+    // produces multiple identical 0-MAD forward shifts AND an equal-score reverse shift (-60 px).
+    let width = 400
+    let period = 60
+    let totalH = 900
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    let ctx = try #require(
+        CGContext(
+            data: nil,
+            width: width,
+            height: totalH,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        )
+    )
+    ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.97, 0.97, 0.97, 1.0])!)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: totalH))
+    for y in stride(from: 0, to: totalH, by: period) {
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.15, 0.25, 0.45, 1.0])!)
+        ctx.fill(CGRect(x: 30, y: y + 10, width: width - 60, height: 14))
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.65, 0.72, 0.80, 1.0])!)
+        ctx.fill(CGRect(x: 30, y: y + 36, width: width - 120, height: 8))
+    }
+    let periodicDoc = try #require(ctx.makeImage())
+
+    let viewportH = 540
+    let f0 = try renderSimulatedViewport(from: periodicDoc, scrollY: 0, viewportHeight: viewportH)
+    let f1 = try renderSimulatedViewport(from: periodicDoc, scrollY: 30, viewportHeight: viewportH)
+
+    let engine = ScrollStitchEngine(scaleFactor: 2.0)
+    #expect(engine.appendFrame(f0) == .initial(heightPx: viewportH))
+    // Ambiguous periodic shift (both +30/+90/+150 and -30 match with near-zero MAD) -> MUST refuse to guess!
+    #expect(engine.appendFrame(f1) == .tooFast)
+    #expect(engine.totalStitchedHeightPx == viewportH)
 }

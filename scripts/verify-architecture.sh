@@ -25,7 +25,7 @@ check_forbidden_libs() {
     local bin="$2"
     shift 2
     local otool_out
-    otool_out="$(otool -L "$bin")"
+    otool_out="$(otool -L "$bin")" || fail "otool -L failed on ${label} (${bin})"
     for pattern in "$@"; do
         if grep -Eq "$pattern" <<< "$otool_out"; then
             echo "$otool_out" >&2
@@ -58,14 +58,17 @@ check_forbidden_libs "SnapSealVisionWorker" "$VISION_BIN" \
     "SwiftUI\.framework" \
     "AttributeGraph\.framework"
 
-# 2. Zero CoreImage / Vision symbol references in Host & Session; zero NSStatusBar/NSStatusItem in pure-background Host
+# 2. Zero CoreImage / Vision symbol references in Host & Session; zero NSStatusBar/NSStatusItem in pure-background Host.
+# Capture `nm -u` exit code explicitly so a failing `nm` invocation can never produce a false green.
 for bin in "$MAIN_BIN" "$SESSION_BIN"; do
-    if nm -u "$bin" 2>/dev/null | grep -Eq "CIContext|CIImage|CIFilter|VNRecognizeTextRequest|VNImageRequestHandler"; then
+    nm_out="$(nm -u "$bin")" || fail "nm -u failed on ${bin}"
+    if grep -Eq "CIContext|CIImage|CIFilter|VNRecognizeTextRequest|VNImageRequestHandler" <<< "$nm_out"; then
         fail "${bin} references forbidden CoreImage/Vision symbols"
     fi
 done
 
-if nm -u "$MAIN_BIN" 2>/dev/null | grep -Eq "NSStatusBar|NSStatusItem"; then
+main_nm_out="$(nm -u "$MAIN_BIN")" || fail "nm -u failed on ${MAIN_BIN}"
+if grep -Eq "NSStatusBar|NSStatusItem" <<< "$main_nm_out"; then
     fail "${MAIN_BIN} must remain pure-background (references forbidden NSStatusBar/NSStatusItem symbols)"
 fi
 
@@ -75,20 +78,35 @@ if (( MAIN_BYTES > MAX_MAIN_BYTES )); then
     fail "Main binary ${MAIN_BIN} is ${MAIN_BYTES} bytes (exceeds ${MAX_MAIN_BYTES} byte limit)"
 fi
 
-# 4. Code signature & Designated Requirement gates
+# 4. Code signature & Designated Requirement gates across all 3 binaries
 codesign --verify --deep --strict "$APP_BUNDLE" >/dev/null 2>&1 || fail "codesign --verify --deep --strict failed"
 
-for target in "$APP_BUNDLE" "$SESSION_BIN" "$VISION_BIN"; do
-    DR_OUT="$(codesign -d -r - "$target" 2>&1)"
-    if [[ "$DR_OUT" == *"anchor trusted"* ]]; then
+verify_designated_requirement() {
+    local target="$1"
+    local expected_id="$2"
+    local dr_out
+    dr_out="$(codesign -d -r - "$target" 2>&1)" || fail "codesign -d -r - failed for ${target}: ${dr_out}"
+    if [[ "$dr_out" == *"anchor trusted"* ]]; then
         fail "${target} Designated Requirement must not contain 'anchor trusted' (root tccd rejects login-keychain self-signed trust)"
     fi
-done
+    if [[ "$dr_out" != *"identifier \"${expected_id}\""* ]]; then
+        fail "${target} Designated Requirement missing identifier \"${expected_id}\": ${dr_out}"
+    fi
+    if [[ ! "$dr_out" =~ certificate[[:space:]]leaf[[:space:]]=[[:space:]]H\"([0-9A-Fa-f]{40})\" ]]; then
+        fail "${target} Designated Requirement missing pinned leaf certificate hash: ${dr_out}"
+    fi
+    local leaf_hash="${BASH_REMATCH[1]}"
+    if [[ -z "${EXPECTED_LEAF_HASH:-}" ]]; then
+        EXPECTED_LEAF_HASH="$leaf_hash"
+    elif [[ "$leaf_hash" != "$EXPECTED_LEAF_HASH" ]]; then
+        fail "${target} leaf certificate hash (${leaf_hash}) does not match outer bundle (${EXPECTED_LEAF_HASH})"
+    fi
+}
 
-OUTER_DR="$(codesign -d -r - "$APP_BUNDLE" 2>&1)"
-if [[ "$OUTER_DR" != *'identifier "com.vanxq.SnapSeal"'* ]]; then
-    fail "Outer bundle Designated Requirement missing identifier \"com.vanxq.SnapSeal\": ${OUTER_DR}"
-fi
+EXPECTED_LEAF_HASH=""
+verify_designated_requirement "$APP_BUNDLE" "com.vanxq.SnapSeal"
+verify_designated_requirement "$SESSION_BIN" "com.vanxq.SnapSeal.session"
+verify_designated_requirement "$VISION_BIN" "com.vanxq.SnapSeal.vision-worker"
 
 # 5. Shift-Left no-literal-secrets gate
 "${ROOT_DIR}/scripts/check-no-literal-secrets.sh"

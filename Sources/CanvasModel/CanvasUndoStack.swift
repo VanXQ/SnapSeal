@@ -43,15 +43,39 @@ public struct CanvasUndoStack: Sendable, Equatable {
         current = document
     }
 
-    /// Synchronizes background-scanned redaction candidates across `current` and all undo/redo snapshots
-    /// without altering undo/redo availability or pushing a new history entry.
-    public mutating func updateRedactionCandidates(_ candidates: [RedactionCandidate]) {
+    /// Synchronizes background-scanned redaction candidates (and optional scan state) across
+    /// `current` and all undo/redo snapshots without altering undo/redo availability.
+    public mutating func updateRedactionCandidates(
+        _ candidates: [RedactionCandidate],
+        scanState: RedactionScanState? = nil
+    ) {
         current.redactionCandidates = candidates
+        if let scanState {
+            current.redactionScanState = scanState
+        }
         for idx in undoHistory.indices {
             undoHistory[idx].redactionCandidates = candidates
+            if let scanState {
+                undoHistory[idx].redactionScanState = scanState
+            }
         }
         for idx in redoHistory.indices {
             redoHistory[idx].redactionCandidates = candidates
+            if let scanState {
+                redoHistory[idx].redactionScanState = scanState
+            }
+        }
+    }
+
+    /// Synchronizes the redaction scan state across `current` and all undo/redo snapshots
+    /// without pushing a new undo entry.
+    public mutating func updateRedactionScanState(_ scanState: RedactionScanState) {
+        current.redactionScanState = scanState
+        for idx in undoHistory.indices {
+            undoHistory[idx].redactionScanState = scanState
+        }
+        for idx in redoHistory.indices {
+            redoHistory[idx].redactionScanState = scanState
         }
     }
 }

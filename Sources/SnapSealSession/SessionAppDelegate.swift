@@ -243,6 +243,10 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
         case .hotKeyCapture(let autoCopyOnSelection, let previousAppPID):
             if scrollCaptureCoordinator.isScrollCapturing {
                 scrollCaptureCoordinator.finishCapture(reachedLimit: false)
+            } else if scrollCaptureCoordinator.isFinishing {
+                // Ignore rapid repeat hotkey while finalize() is in flight so a concurrent
+                // capture session cannot race with the closing scroll stitcher.
+                break
             } else {
                 if scrollCaptureCoordinator.isEditorOpen {
                     scrollCaptureCoordinator.cancelActiveSession(restorePreviousApp: false)
@@ -258,7 +262,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
                 _ = captureCoordinator.pinActiveSelectionIfPossible()
             } else if scrollCaptureCoordinator.isEditorOpen {
                 _ = scrollCaptureCoordinator.pinActiveEditorIfPossible()
-            } else if !scrollCaptureCoordinator.isScrollCapturing {
+            } else if !scrollCaptureCoordinator.isScrollCapturing && !scrollCaptureCoordinator.isFinishing {
                 _ = pinBoardController.pinFromPasteboard()
             }
 
@@ -309,7 +313,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
     private func currentSnapshot() -> SessionStateSnapshot {
         SessionStateSnapshot(
             isCapturing: captureCoordinator.isCapturing,
-            isScrollCapturing: scrollCaptureCoordinator.isScrollCapturing,
+            isScrollCapturing: scrollCaptureCoordinator.isScrollCapturing || scrollCaptureCoordinator.isFinishing,
             activePinCount: pinBoardController.activePinCount,
             clickThroughPinCount: pinBoardController.clickThroughPinCount,
             closedHistoryCount: pinBoardController.closedHistoryCount

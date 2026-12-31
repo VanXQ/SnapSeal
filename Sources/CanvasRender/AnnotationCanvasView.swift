@@ -52,11 +52,21 @@ public final class AnnotationCanvasView: NSView {
     private let redactionScanner: RedactionScanner
     private let compositor: ImageCompositor
     private var redactionScanTask: Task<Void, Never>?
-    private var redactionScanToken: UInt64 = 0
+    private var activeScanGeneration: UInt64 = 0
     private var isTornDown: Bool = false
 
-    public private(set) var isScanningRedactions: Bool = false
-    public private(set) var didRedactionScanFail: Bool = false
+    public var redactionScanState: RedactionScanState {
+        document.redactionScanState
+    }
+
+    public var isScanningRedactions: Bool {
+        document.redactionScanState.isPending
+    }
+
+    public var didRedactionScanFail: Bool {
+        document.redactionScanState.isFailed || document.redactionScanState.isCancelled
+    }
+
     public private(set) var isHighlightingUncoveredCandidates: Bool = false
     public private(set) var highRiskGuardPrompt: HighRiskGuardPrompt?
 
@@ -165,6 +175,7 @@ public final class AnnotationCanvasView: NSView {
         self.redactionScanner = redactionScanner
         self.compositor = compositor
         self.undoStack = CanvasUndoStack(initial: document)
+        self.activeScanGeneration = document.redactionScanState.generation
         self.activeTool = document.items.isEmpty ? .rectangle : .select
         self.activeStyle = AnnotationStyle(strokeColor: .accentRed, lineWidth: 4.0, filled: false)
         self.activeRedactionStyle = redactionConfigProvider().defaultStyle
@@ -182,7 +193,16 @@ public final class AnnotationCanvasView: NSView {
 
         refreshDisplay()
 
-        if autoStartRedactionScan && document.redactionCandidates.isEmpty {
+        let shouldAutoScan: Bool
+        switch document.redactionScanState {
+        case .unverified, .pending, .cancelled:
+            shouldAutoScan = true
+        case .failed:
+            shouldAutoScan = false
+        case .succeeded(let boundID, _):
+            shouldAutoScan = (boundID != document.id)
+        }
+        if autoStartRedactionScan && shouldAutoScan {
             startBackgroundRedactionScan()
         }
     }
@@ -419,15 +439,23 @@ public final class AnnotationCanvasView: NSView {
     public func startBackgroundRedactionScan() {
         guard !isTornDown else { return }
         redactionScanTask?.cancel()
-        redactionScanToken &+= 1
-        let token = redactionScanToken
+        activeScanGeneration = max(activeScanGeneration, document.redactionScanState.generation) &+ 1
+        let generation = activeScanGeneration
+        let documentID = document.id
         let backing = backingStore
         let config = redactionConfigProvider()
         let scanner = redactionScanner
 
-        isScanningRedactions = true
-        didRedactionScanFail = false
-        notifyToolbarStateChanged()
+        undoStack.updateRedactionScanState(.pending(documentID: documentID, generation: generation))
+        if let existingPrompt = highRiskGuardPrompt {
+            highRiskGuardPrompt = HighRiskGuardPrompt(
+                uncoveredHighRiskCount: document.uncoveredHighRiskCandidates().count,
+                pendingAction: existingPrompt.pendingAction,
+                reason: .scanPending
+            )
+            isHighlightingUncoveredCandidates = false
+        }
+        notifyDocumentAndToolbarChanged()
 
         redactionScanTask = Task { @MainActor [weak self] in
             do {
@@ -435,14 +463,16 @@ public final class AnnotationCanvasView: NSView {
                 guard let self,
                       !self.isTornDown,
                       !Task.isCancelled,
-                      self.redactionScanToken == token else {
+                      self.activeScanGeneration == generation,
+                      self.document.id == documentID else {
                     return
                 }
                 self.redactionScanTask = nil
-                self.undoStack.updateRedactionCandidates(candidates)
-                self.isScanningRedactions = false
-                self.didRedactionScanFail = false
-                if self.highRiskGuardPrompt?.scanFailed == true {
+                self.undoStack.updateRedactionCandidates(
+                    candidates,
+                    scanState: .succeeded(documentID: documentID, generation: generation)
+                )
+                if let prompt = self.highRiskGuardPrompt, !prompt.reason.allowsProceedWithoutRedacting {
                     self.highRiskGuardPrompt = nil
                 }
                 if self.isHighlightingUncoveredCandidates, self.document.uncoveredCandidates().isEmpty {
@@ -455,29 +485,71 @@ public final class AnnotationCanvasView: NSView {
             } catch is CancellationError {
                 guard let self,
                       !self.isTornDown,
-                      self.redactionScanToken == token else {
+                      self.activeScanGeneration == generation,
+                      self.document.id == documentID else {
                     return
                 }
                 self.redactionScanTask = nil
-                self.isScanningRedactions = false
-                self.notifyToolbarStateChanged()
+                self.undoStack.updateRedactionScanState(.cancelled(documentID: documentID, generation: generation))
+                if let prompt = self.highRiskGuardPrompt, !prompt.reason.allowsProceedWithoutRedacting {
+                    self.highRiskGuardPrompt = HighRiskGuardPrompt(
+                        uncoveredHighRiskCount: self.document.uncoveredHighRiskCandidates().count,
+                        pendingAction: prompt.pendingAction,
+                        reason: .scanCancelled
+                    )
+                }
+                self.notifyDocumentAndToolbarChanged()
             } catch {
                 guard let self,
                       !self.isTornDown,
-                      self.redactionScanToken == token else {
+                      self.activeScanGeneration == generation,
+                      self.document.id == documentID else {
                     return
                 }
                 self.redactionScanTask = nil
-                self.isScanningRedactions = false
-                self.didRedactionScanFail = true
-                self.notifyToolbarStateChanged()
+                self.undoStack.updateRedactionScanState(
+                    .failed(documentID: documentID, generation: generation, reason: error.localizedDescription)
+                )
+                if let prompt = self.highRiskGuardPrompt {
+                    self.highRiskGuardPrompt = HighRiskGuardPrompt(
+                        uncoveredHighRiskCount: self.document.uncoveredHighRiskCandidates().count,
+                        pendingAction: prompt.pendingAction,
+                        reason: .scanFailed
+                    )
+                    self.isHighlightingUncoveredCandidates = false
+                }
+                self.notifyDocumentAndToolbarChanged()
             }
         }
     }
 
+    public func cancelBackgroundRedactionScan() {
+        guard !isTornDown else { return }
+        let wasPending = document.redactionScanState.isPending || redactionScanTask != nil
+        redactionScanTask?.cancel()
+        redactionScanTask = nil
+        guard wasPending else { return }
+        undoStack.updateRedactionScanState(
+            .cancelled(documentID: document.id, generation: activeScanGeneration)
+        )
+        if let prompt = highRiskGuardPrompt, !prompt.reason.allowsProceedWithoutRedacting {
+            highRiskGuardPrompt = HighRiskGuardPrompt(
+                uncoveredHighRiskCount: document.uncoveredHighRiskCandidates().count,
+                pendingAction: prompt.pendingAction,
+                reason: .scanCancelled
+            )
+        }
+        notifyDocumentAndToolbarChanged()
+    }
+
     public func handleSmartRedactShortcut() {
-        if didRedactionScanFail {
-            startBackgroundRedactionScan()
+        if !document.redactionScanState.isVerifiedSucceeded(
+            forDocumentID: document.id,
+            generation: activeScanGeneration
+        ) {
+            if !isScanningRedactions {
+                startBackgroundRedactionScan()
+            }
             return
         }
         let uncovered = document.uncoveredCandidates()
@@ -536,34 +608,52 @@ public final class AnnotationCanvasView: NSView {
     public func confirmRedactAndProceed() {
         guard let prompt = highRiskGuardPrompt else { return }
         commitActiveTextIfNeeded()
-        highRiskGuardPrompt = nil
-        isHighlightingUncoveredCandidates = false
 
-        if prompt.scanFailed {
+        switch prompt.reason {
+        case .scanPending:
+            // Scan still running — refuse export until the current generation finishes.
+            NSSound.beep()
+            return
+
+        case .scanFailed, .scanCancelled, .scanUnverified:
             startBackgroundRedactionScan()
             refreshDisplay()
             return
-        }
 
-        var next = document
-        let added = next.applyRedactionCandidates(style: activeRedactionStyle)
-        if added > 0 {
-            commitDocument(next)
-        } else {
-            refreshDisplay()
-            notifyToolbarStateChanged()
+        case .uncoveredSecrets:
+            highRiskGuardPrompt = nil
+            isHighlightingUncoveredCandidates = false
+            var next = document
+            let added = next.applyRedactionCandidates(style: activeRedactionStyle)
+            if added > 0 {
+                commitDocument(next)
+            } else {
+                refreshDisplay()
+                notifyToolbarStateChanged()
+            }
+            dispatchExport(prompt.pendingAction, allowConfirmedUncoveredSecrets: false)
         }
-        dispatchExport(prompt.pendingAction)
     }
 
     public func confirmProceedWithoutRedacting() {
         guard let prompt = highRiskGuardPrompt else { return }
         commitActiveTextIfNeeded()
+
+        // Fail-closed: never permit Shift+Return bypass for pending/failed/cancelled/unverified scans.
+        guard prompt.reason.allowsProceedWithoutRedacting,
+              document.redactionScanState.isVerifiedSucceeded(
+                forDocumentID: document.id,
+                generation: activeScanGeneration
+              ) else {
+            NSSound.beep()
+            return
+        }
+
         highRiskGuardPrompt = nil
         isHighlightingUncoveredCandidates = false
         refreshDisplay()
         notifyToolbarStateChanged()
-        dispatchExport(prompt.pendingAction)
+        dispatchExport(prompt.pendingAction, allowConfirmedUncoveredSecrets: true)
     }
 
     public func cancelHighRiskGuard() {
@@ -577,14 +667,36 @@ public final class AnnotationCanvasView: NSView {
     private func requestGuardedExport(action: HighRiskExportAction) {
         commitActiveTextIfNeeded()
         let config = redactionConfigProvider()
-        let uncoveredHigh = document.uncoveredHighRiskCandidates().count
-        if config.enableHighRiskCopyGuard && (uncoveredHigh > 0 || didRedactionScanFail) {
+        let decision = document.evaluateRedactionExportGuard(
+            guardEnabled: config.enableHighRiskCopyGuard,
+            expectedGeneration: activeScanGeneration
+        )
+        if case .block(let blockReason) = decision {
+            let guardReason: HighRiskGuardReason
+            let highlightCandidates: Bool
+            switch blockReason {
+            case .uncoveredHighRisk(let count):
+                guardReason = .uncoveredSecrets(count: count)
+                highlightCandidates = true
+            case .scanPending:
+                guardReason = .scanPending
+                highlightCandidates = false
+            case .scanFailed:
+                guardReason = .scanFailed
+                highlightCandidates = false
+            case .scanCancelled:
+                guardReason = .scanCancelled
+                highlightCandidates = false
+            case .scanUnverified:
+                guardReason = .scanUnverified
+                highlightCandidates = false
+            }
             highRiskGuardPrompt = HighRiskGuardPrompt(
-                uncoveredHighRiskCount: uncoveredHigh,
+                uncoveredHighRiskCount: document.uncoveredHighRiskCandidates().count,
                 pendingAction: action,
-                scanFailed: uncoveredHigh == 0 && didRedactionScanFail
+                reason: guardReason
             )
-            isHighlightingUncoveredCandidates = uncoveredHigh > 0
+            isHighlightingUncoveredCandidates = highlightCandidates
             refreshDisplay()
             notifyToolbarStateChanged()
             return
@@ -596,10 +708,34 @@ public final class AnnotationCanvasView: NSView {
             refreshDisplay()
             notifyToolbarStateChanged()
         }
-        dispatchExport(action)
+        dispatchExport(action, allowConfirmedUncoveredSecrets: false)
     }
 
-    private func dispatchExport(_ action: HighRiskExportAction) {
+    private func dispatchExport(
+        _ action: HighRiskExportAction,
+        allowConfirmedUncoveredSecrets: Bool
+    ) {
+        // Final fail-closed dispatch lock: only allow verified current-generation `.succeeded`
+        // documents (or guard-disabled configs) to reach copy/save delegates.
+        let config = redactionConfigProvider()
+        let decision = document.evaluateRedactionExportGuard(
+            guardEnabled: config.enableHighRiskCopyGuard,
+            expectedGeneration: activeScanGeneration
+        )
+        switch decision {
+        case .allow:
+            break
+        case .block(.uncoveredHighRisk) where allowConfirmedUncoveredSecrets:
+            guard document.redactionScanState.isVerifiedSucceeded(
+                forDocumentID: document.id,
+                generation: activeScanGeneration
+            ) else {
+                return
+            }
+        case .block:
+            return
+        }
+
         switch action {
         case .copy:
             delegate?.annotationCanvasDidRequestCopy(self)
@@ -700,8 +836,6 @@ public final class AnnotationCanvasView: NSView {
         isTornDown = true
         redactionScanTask?.cancel()
         redactionScanTask = nil
-        isScanningRedactions = false
-        didRedactionScanFail = false
         highRiskGuardPrompt = nil
         isHighlightingUncoveredCandidates = false
         teardownTextSession(restoreFirstResponder: false)

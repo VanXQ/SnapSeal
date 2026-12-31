@@ -7,10 +7,11 @@ import Foundation
 ///
 /// Key invariants:
 /// - Zero AppKit / ScreenCaptureKit dependencies (100% deterministic offline testing).
-/// - Dynamically detects and strips sticky top headers & sticky bottom footers while preserving
-///   the initial header once at the top and the final footer once at the bottom.
-/// - Rejects upward scroll / rubber-band bounce and over-speed jumps without corrupting canvas state.
-/// - Enforces hard height and total-pixel ceilings to prevent OOM and stay inside GPU texture limits.
+/// - Strictly rejects oversized initial frames rather than raising configured height/pixel caps.
+/// - Dynamically detects and adapts sticky top headers & sticky bottom footers (including
+///   footers that appear or disappear mid-scroll) without body ghosts.
+/// - Rejects upward scroll / rubber-band bounce, over-speed jumps, and ambiguous periodic
+///   repeating textures (including equal-score bidirectional ties) without corrupting state.
 public final class ScrollStitchEngine {
     public let limits: ScrollCaptureLimits
     public let scaleFactor: CGFloat
@@ -25,7 +26,7 @@ public final class ScrollStitchEngine {
 
     private var hasCommittedFirstScroll: Bool = false
     private var lockedTopStickyPx: Int = 0
-    private var lockedBottomStickyPx: Int = 0
+    private var activeBottomStickyPx: Int = 0
 
     private var headerStrip: CGImage?
     private var bodyStrips: [CGImage] = []
@@ -45,7 +46,7 @@ public final class ScrollStitchEngine {
 
     public var currentProgress: ScrollStitchProgress {
         let total = totalStitchedHeightPx
-        let maxH = max(effectiveMaxHeightPx, total)
+        let maxH = max(effectiveMaxHeightPx, 0)
         let fraction = maxH > 0 ? (Double(total) / Double(maxH)) : 0
         return ScrollStitchProgress(
             widthPx: frameWidth,
@@ -53,7 +54,7 @@ public final class ScrollStitchEngine {
             maxHeightPx: maxH,
             framesAccepted: framesAccepted,
             topStickyPx: lockedTopStickyPx,
-            bottomStickyPx: lockedBottomStickyPx,
+            bottomStickyPx: activeBottomStickyPx,
             reachedLimit: reachedLimitFlag,
             isNearLimit: fraction >= limits.warningFraction
         )
@@ -76,7 +77,7 @@ public final class ScrollStitchEngine {
         referenceLuma = nil
         hasCommittedFirstScroll = false
         lockedTopStickyPx = 0
-        lockedBottomStickyPx = 0
+        activeBottomStickyPx = 0
         headerStrip = nil
         bodyStrips.removeAll(keepingCapacity: false)
         bodyHeightPx = 0
@@ -93,12 +94,21 @@ public final class ScrollStitchEngine {
         }
 
         if initialFrame == nil {
+            let maxAllowedHeight = limits.effectiveMaxHeightPx(forWidth: image.width)
+            guard !limits.exceedsLimits(width: image.width, height: image.height),
+                  image.height <= maxAllowedHeight else {
+                return .rejectedExceedsLimit(
+                    widthPx: image.width,
+                    heightPx: image.height,
+                    maxHeightPx: maxAllowedHeight
+                )
+            }
             guard let luma = ScrollLumaFrame(cgImage: image) else {
                 return .ignoredInvalid
             }
             frameWidth = image.width
             frameHeight = image.height
-            effectiveMaxHeightPx = max(frameHeight, limits.effectiveMaxHeightPx(forWidth: frameWidth))
+            effectiveMaxHeightPx = maxAllowedHeight
             initialFrame = image
             referenceFrame = image
             referenceLuma = luma
@@ -125,26 +135,32 @@ public final class ScrollStitchEngine {
             return .unchanged
         }
 
-        // 2. Detect contiguous static top/bottom bands (sticky headers and footers).
+        // 2. Dynamically detect contiguous static top/bottom bands (sticky headers and footers).
         let (detectedTop, detectedBottom) = Self.detectStaticBands(
             prev: prevLuma,
             curr: currLuma,
             limits: limits
         )
 
+        let maxSide = Int(Double(frameHeight) * limits.maxSingleSideStaticFraction)
+        let effectiveDetectedBottom = min(maxSide, detectedBottom)
         let matchTop: Int
-        let bodyEnd: Int
+        let matchBottom: Int
         if !hasCommittedFirstScroll {
-            matchTop = detectedTop
-            bodyEnd = frameHeight - detectedBottom
+            matchTop = min(maxSide, detectedTop)
+            matchBottom = effectiveDetectedBottom
         } else {
-            // Sticky headers that dock later only tighten the top of the matching window without
-            // altering `bodyEnd`, keeping bottom seam continuity pixel-exact.
-            let maxTop = Int(Double(frameHeight) * limits.maxSingleSideStaticFraction)
-            matchTop = min(maxTop, max(lockedTopStickyPx, detectedTop))
-            bodyEnd = frameHeight - lockedBottomStickyPx
+            // Sticky headers that dock later only tighten the top of the matching window.
+            // During shift estimation, exclude both the previously active sticky footer (present
+            // in `prevLuma`) and any newly detected sticky footer (present in `currLuma`) so a
+            // disappearing footer in `prevLuma` never contaminates the live-body overlap window.
+            // `commitForwardShift` still receives `effectiveDetectedBottom` so disappearing or
+            // shrinking footers seamlessly reveal and append the previously occluded body rows.
+            matchTop = min(maxSide, max(lockedTopStickyPx, detectedTop))
+            matchBottom = min(maxSide, max(activeBottomStickyPx, effectiveDetectedBottom))
         }
 
+        let bodyEnd = frameHeight - matchBottom
         let activeBodyHeight = bodyEnd - matchTop
         let minRequiredOverlap = max(
             limits.minOverlapPx,
@@ -179,8 +195,9 @@ public final class ScrollStitchEngine {
                 dy: dy,
                 currentImage: image,
                 currentLuma: currLuma,
-                detectedTopSticky: detectedTop,
-                detectedBottomSticky: detectedBottom
+                matchTop: matchTop,
+                detectedTopSticky: min(maxSide, detectedTop),
+                detectedBottomSticky: effectiveDetectedBottom
             )
         }
     }
@@ -189,12 +206,24 @@ public final class ScrollStitchEngine {
     public func finalize() -> ImageBackingStore? {
         guard let initialFrame else { return nil }
 
+        let totalHeight = totalStitchedHeightPx
+        guard frameWidth > 0,
+              totalHeight > 0,
+              !limits.exceedsLimits(width: frameWidth, height: totalHeight) else {
+            return nil
+        }
+
         if !hasCommittedFirstScroll || bodyStrips.isEmpty {
             return ImageBackingStore(cgImage: initialFrame, scaleFactor: scaleFactor)
         }
 
-        let totalHeight = totalStitchedHeightPx
-        guard frameWidth > 0, totalHeight > 0 else { return nil }
+        let rowBytesCheck = frameWidth.multipliedReportingOverflow(by: 4)
+        let totalBytesCheck = rowBytesCheck.overflow
+            ? (partialValue: Int.max, overflow: true)
+            : rowBytesCheck.partialValue.multipliedReportingOverflow(by: totalHeight)
+        guard !rowBytesCheck.overflow, !totalBytesCheck.overflow else {
+            return nil
+        }
 
         let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let candidateSpaces: [CGColorSpace]
@@ -255,27 +284,42 @@ public final class ScrollStitchEngine {
         return ImageBackingStore(cgImage: stitched, scaleFactor: scaleFactor)
     }
 
-    // MARK: - Strip Commit
+    // MARK: - Strip Commit (Dynamic Footer Adaptation)
 
     private func commitForwardShift(
         dy: Int,
         currentImage: CGImage,
         currentLuma: ScrollLumaFrame,
+        matchTop: Int,
         detectedTopSticky: Int,
         detectedBottomSticky: Int
     ) -> ScrollFrameOutcome {
         guard dy > 0 else { return .unchanged }
 
+        let newFooterStrip: CGImage?
+        if detectedBottomSticky > 0 {
+            newFooterStrip = cropVerticalStrip(
+                from: currentImage,
+                y: frameHeight - detectedBottomSticky,
+                height: detectedBottomSticky
+            )
+        } else {
+            newFooterStrip = nil
+        }
+
+        let desiredAppendStartY: Int
+        let desiredAppendEndY = frameHeight - detectedBottomSticky
+
         if !hasCommittedFirstScroll {
             guard let frame0 = initialFrame else { return .ignoredInvalid }
 
             lockedTopStickyPx = detectedTopSticky
-            lockedBottomStickyPx = detectedBottomSticky
+            activeBottomStickyPx = detectedBottomSticky
 
             if lockedTopStickyPx > 0 {
                 headerStrip = cropVerticalStrip(from: frame0, y: 0, height: lockedTopStickyPx)
             }
-            let initialBodyHeight = frameHeight - lockedTopStickyPx - lockedBottomStickyPx
+            let initialBodyHeight = frameHeight - lockedTopStickyPx - activeBottomStickyPx
             guard initialBodyHeight > 0,
                   let initialBody = cropVerticalStrip(
                     from: frame0,
@@ -287,38 +331,40 @@ public final class ScrollStitchEngine {
 
             bodyStrips = [initialBody]
             bodyHeightPx = initialBody.height
-
-            if lockedBottomStickyPx > 0 {
-                latestFooterStrip = cropVerticalStrip(
-                    from: currentImage,
-                    y: frameHeight - lockedBottomStickyPx,
-                    height: lockedBottomStickyPx
-                )
-            }
+            latestFooterStrip = newFooterStrip
             hasCommittedFirstScroll = true
-        } else if lockedBottomStickyPx > 0 {
-            // Keep footer synced with the latest frame's bottom band.
-            if let updatedFooter = cropVerticalStrip(
-                from: currentImage,
-                y: frameHeight - lockedBottomStickyPx,
-                height: lockedBottomStickyPx
-            ) {
-                latestFooterStrip = updatedFooter
+            desiredAppendStartY = max(matchTop, desiredAppendEndY - dy)
+        } else {
+            let prevBottom = activeBottomStickyPx
+            if detectedBottomSticky > prevBottom {
+                // A sticky bottom bar appeared (or grew) between `prevFrame` and `currFrame`,
+                // meaning the trailing `deltaB` rows already committed from `prevFrame` held that bar.
+                let deltaB = detectedBottomSticky - prevBottom
+                trimTrailingBodyRows(deltaB)
+                desiredAppendStartY = max(matchTop, desiredAppendEndY - dy)
+            } else if detectedBottomSticky < prevBottom {
+                // A sticky bottom bar disappeared (or shrank): previously occluded rows
+                // `[H - prevBottom ..< H - detectedBottomSticky)` are now live body content.
+                desiredAppendStartY = max(matchTop, frameHeight - prevBottom - dy)
+            } else {
+                desiredAppendStartY = max(matchTop, desiredAppendEndY - dy)
             }
+            activeBottomStickyPx = detectedBottomSticky
+            latestFooterStrip = newFooterStrip
         }
 
+        let rawAppendHeight = max(0, desiredAppendEndY - desiredAppendStartY)
         let currentTotal = totalStitchedHeightPx
         let remainingBudget = max(0, effectiveMaxHeightPx - currentTotal)
-        let appendHeight = min(dy, remainingBudget)
-        let hitLimit = (appendHeight < dy) || (currentTotal + appendHeight >= effectiveMaxHeightPx)
+        let appendHeight = min(rawAppendHeight, remainingBudget)
+        let hitLimit = (appendHeight < rawAppendHeight) || (currentTotal + appendHeight >= effectiveMaxHeightPx)
 
-        let bodyEnd = frameHeight - lockedBottomStickyPx
         if appendHeight > 0 {
-            let sourceStartY = max(0, bodyEnd - dy)
-            guard sourceStartY + appendHeight <= frameHeight,
+            guard desiredAppendStartY >= 0,
+                  desiredAppendStartY + appendHeight <= frameHeight,
                   let newStrip = cropVerticalStrip(
                     from: currentImage,
-                    y: sourceStartY,
+                    y: desiredAppendStartY,
                     height: appendHeight
                   ) else {
                 return .ignoredInvalid
@@ -337,6 +383,24 @@ public final class ScrollStitchEngine {
             totalHeightPx: totalStitchedHeightPx,
             reachedLimit: hitLimit
         )
+    }
+
+    private func trimTrailingBodyRows(_ rowsToTrim: Int) {
+        var remaining = min(rowsToTrim, bodyHeightPx)
+        while remaining > 0, let last = bodyStrips.popLast() {
+            if last.height <= remaining {
+                bodyHeightPx -= last.height
+                remaining -= last.height
+            } else {
+                let keepHeight = last.height - remaining
+                if let trimmed = cropVerticalStrip(from: last, y: 0, height: keepHeight) {
+                    bodyStrips.append(trimmed)
+                }
+                bodyHeightPx -= remaining
+                remaining = 0
+            }
+        }
+        bodyHeightPx = max(0, bodyHeightPx)
     }
 
     private func cropVerticalStrip(from image: CGImage, y: Int, height: Int) -> CGImage? {
@@ -481,8 +545,6 @@ public final class ScrollStitchEngine {
             rawBottom += 1
         }
 
-        // Require non-trivial band (>= 8 px) AND at least one textured row inside the band so
-        // pure solid-color blank top/bottom margins do not masquerade as sticky bars unless real UI exists.
         let top = hasTexturedContent(in: prev, startRow: 0, count: rawTop) && rawTop >= 8 ? rawTop : 0
         let bottom = hasTexturedContent(in: prev, startRow: h - rawBottom, count: rawBottom) && rawBottom >= 8
             ? rawBottom
@@ -567,7 +629,7 @@ public final class ScrollStitchEngine {
         }
 
         let forwardCandidates = selectTopDistinctCandidates(from: forward1DScores, limit: 8, minSeparation: 4)
-        let reverseCandidates = selectTopDistinctCandidates(from: reverse1DScores, limit: 3, minSeparation: 4)
+        let reverseCandidates = selectTopDistinctCandidates(from: reverse1DScores, limit: 4, minSeparation: 4)
 
         // Stage 2: Fine 2D interior verification (trimmed row MAD + ZNCC) with ±1 px refinement.
         let interiorW = min(prev.interiorWidth, curr.interiorWidth)
@@ -633,30 +695,36 @@ public final class ScrollStitchEngine {
             .filter(\.passed)
             .min(by: isBetterCandidate)
 
-        if let rev = bestReverse {
-            if let fwd = bestForward {
-                if rev.trimmedMAD + 0.5 < fwd.trimmedMAD {
-                    return .reversed(rev.dy)
-                }
-            } else {
+        // Bidirectional equal-score ambiguity guard: if forward and reverse peaks both match
+        // cleanly with nearly indistinguishable scores (e.g., periodic/symmetric texture), refuse to guess.
+        if let rev = bestReverse, let fwd = bestForward {
+            let madDiff = abs(rev.trimmedMAD - fwd.trimmedMAD)
+            let znccDiff = abs(rev.zncc - fwd.zncc)
+            if madDiff <= 0.75 && znccDiff <= 0.02 {
+                return .tooFast
+            }
+            if rev.trimmedMAD + 0.5 < fwd.trimmedMAD {
                 return .reversed(rev.dy)
             }
+        } else if let rev = bestReverse {
+            return .reversed(rev.dy)
         }
 
         guard let best = bestForward else {
             return .tooFast
         }
 
-        // Anti-repetitive-pattern uniqueness guard: reject noisy ambiguous peaks far from best.dy.
-        if best.trimmedMAD > 1.5 {
-            let competingPeak = evaluatedForward.first { other in
-                other.passed
-                    && abs(other.dy - best.dy) > 16
-                    && other.trimmedMAD <= best.trimmedMAD * 1.2 + 0.5
-            }
-            if competingPeak != nil {
-                return .tooFast
-            }
+        // Unconditional periodic-texture ambiguity guard: even when `best.trimmedMAD == 0`
+        // (perfect repeating grid/lines), reject whenever a distinct non-adjacent forward shift
+        // also matches cleanly with nearly equal error.
+        let competingForwardPeak = evaluatedForward.first { other in
+            guard other.passed, abs(other.dy - best.dy) > 16 else { return false }
+            let madClose = other.trimmedMAD <= best.trimmedMAD * 1.2 + 0.75
+            let znccClose = !best.isHighTexture || (other.zncc >= best.zncc - 0.02)
+            return madClose && znccClose
+        }
+        if competingForwardPeak != nil {
+            return .tooFast
         }
 
         return .forward(best.dy)
@@ -681,7 +749,6 @@ public final class ScrollStitchEngine {
     ) -> Float {
         guard length > 0 else { return .greatestFiniteMagnitude }
 
-        // Stride 2 for long overlaps keeps 1D sweep < 0.25 ms while preserving peak locations.
         let step = length > 320 ? 2 : 1
         var accum: Float = 0
         var count = 0
@@ -747,7 +814,6 @@ public final class ScrollStitchEngine {
             return CandidateScore(dy: dy, trimmedMAD: 255, zncc: -1, isHighTexture: false, passed: false)
         }
 
-        // Build deterministic sample row indices: always include rows near the seam + uniform coverage.
         let sampleIndices: [Int]
         if overlapHeight <= 200 {
             sampleIndices = Array(0..<overlapHeight)
@@ -824,7 +890,6 @@ public final class ScrollStitchEngine {
             return CandidateScore(dy: dy, trimmedMAD: 255, zncc: -1, isHighTexture: false, passed: false)
         }
 
-        // Trimmed MAD drops the worst 10% rows to stay immune to blinking carets / hover highlights.
         rowMADs.sort()
         let keepCount = max(1, Int(ceil(Double(rowMADs.count) * 0.90)))
         var trimmedSum: Float = 0

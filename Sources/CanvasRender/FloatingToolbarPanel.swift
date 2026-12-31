@@ -9,19 +9,54 @@ public enum HighRiskExportAction: Sendable, Equatable {
     case save
 }
 
+public enum HighRiskGuardReason: Sendable, Equatable {
+    case uncoveredSecrets(count: Int)
+    case scanPending
+    case scanFailed
+    case scanCancelled
+    case scanUnverified
+
+    /// Unverified, pending, failed, or cancelled scans MUST NOT offer a silent bypass.
+    public var allowsProceedWithoutRedacting: Bool {
+        if case .uncoveredSecrets = self {
+            return true
+        }
+        return false
+    }
+}
+
 public struct HighRiskGuardPrompt: Sendable, Equatable {
     public let uncoveredHighRiskCount: Int
     public let pendingAction: HighRiskExportAction
-    public let scanFailed: Bool
+    public let reason: HighRiskGuardReason
 
     public init(
         uncoveredHighRiskCount: Int,
         pendingAction: HighRiskExportAction,
-        scanFailed: Bool = false
+        reason: HighRiskGuardReason? = nil
     ) {
-        self.uncoveredHighRiskCount = max(0, uncoveredHighRiskCount)
+        let safeCount = max(0, uncoveredHighRiskCount)
+        self.uncoveredHighRiskCount = safeCount
         self.pendingAction = pendingAction
-        self.scanFailed = scanFailed
+        self.reason = reason ?? .uncoveredSecrets(count: safeCount)
+    }
+
+    public init(
+        uncoveredHighRiskCount: Int,
+        pendingAction: HighRiskExportAction,
+        scanFailed: Bool
+    ) {
+        let safeCount = max(0, uncoveredHighRiskCount)
+        self.uncoveredHighRiskCount = safeCount
+        self.pendingAction = pendingAction
+        self.reason = scanFailed ? .scanFailed : .uncoveredSecrets(count: safeCount)
+    }
+
+    public var scanFailed: Bool {
+        if case .scanFailed = reason {
+            return true
+        }
+        return false
     }
 }
 
@@ -959,16 +994,32 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
 
         // 1. High-risk confirmation bar
         if let prompt = state.highRiskGuardPrompt {
+            let showPrimary: Bool
             let primaryTitle: String
-            if prompt.scanFailed {
-                highRiskWarningLabel.stringValue = "Redaction scan failed — retry before export"
-                primaryTitle = "Retry Scan (⏎)"
-            } else {
-                let count = prompt.uncoveredHighRiskCount
+            switch prompt.reason {
+            case .uncoveredSecrets(let count):
                 let noun = count == 1 ? "secret" : "secrets"
                 highRiskWarningLabel.stringValue = "Detected \(count) unredacted \(noun)"
                 primaryTitle = prompt.pendingAction == .copy ? "Redact & Copy (⏎)" : "Redact & Save (⏎)"
+                showPrimary = true
+            case .scanPending:
+                highRiskWarningLabel.stringValue = "Redaction scan in progress — export blocked"
+                primaryTitle = "Scanning…"
+                showPrimary = false
+            case .scanFailed:
+                highRiskWarningLabel.stringValue = "Redaction scan failed — retry before export"
+                primaryTitle = "Retry Scan (⏎)"
+                showPrimary = true
+            case .scanCancelled:
+                highRiskWarningLabel.stringValue = "Redaction scan cancelled — retry before export"
+                primaryTitle = "Retry Scan (⏎)"
+                showPrimary = true
+            case .scanUnverified:
+                highRiskWarningLabel.stringValue = "Redaction scan required before export"
+                primaryTitle = "Scan Now (⏎)"
+                showPrimary = true
             }
+
             let secondaryTitle = prompt.pendingAction == .copy ? "Copy Anyway (⇧⏎)" : "Save Anyway (⇧⏎)"
 
             redactAndProceedButton.configure(
@@ -977,12 +1028,16 @@ internal final class FloatingToolbarContentView: FirstMouseVisualEffectView {
                 textColor: .white,
                 fillStyle: .accent
             )
+            redactAndProceedButton.isHidden = !showPrimary
+
             proceedAnywayButton.configure(
                 title: secondaryTitle,
                 font: .systemFont(ofSize: 11, weight: .medium),
                 textColor: .labelColor,
                 fillStyle: .subtle
             )
+            proceedAnywayButton.isHidden = !prompt.reason.allowsProceedWithoutRedacting
+
             cancelGuardButton.configure(
                 title: "Cancel (Esc)",
                 font: .systemFont(ofSize: 11, weight: .medium),

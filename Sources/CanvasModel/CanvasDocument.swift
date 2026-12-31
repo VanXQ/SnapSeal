@@ -43,6 +43,71 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
     }
 }
 
+/// Explicit fail-closed redaction scan state bound to a `CanvasDocument` base image identity
+/// (`documentID`) and monotonic scan generation.
+public enum RedactionScanState: Sendable, Equatable, Codable {
+    case unverified
+    case pending(documentID: UUID, generation: UInt64)
+    case succeeded(documentID: UUID, generation: UInt64)
+    case failed(documentID: UUID, generation: UInt64, reason: String)
+    case cancelled(documentID: UUID, generation: UInt64)
+
+    public func isVerifiedSucceeded(
+        forDocumentID documentID: UUID,
+        generation: UInt64? = nil
+    ) -> Bool {
+        guard case .succeeded(let boundID, let gen) = self, boundID == documentID else {
+            return false
+        }
+        if let generation {
+            return gen == generation
+        }
+        return true
+    }
+
+    public var isPending: Bool {
+        if case .pending = self { return true }
+        return false
+    }
+
+    public var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+
+    public var isCancelled: Bool {
+        if case .cancelled = self { return true }
+        return false
+    }
+
+    public var generation: UInt64 {
+        switch self {
+        case .unverified:
+            return 0
+        case .pending(_, let gen),
+             .succeeded(_, let gen),
+             .failed(_, let gen, _),
+             .cancelled(_, let gen):
+            return gen
+        }
+    }
+}
+
+/// Specific reason an export (copy/save) is blocked by the fail-closed redaction guard.
+public enum RedactionExportBlockReason: Sendable, Equatable {
+    case uncoveredHighRisk(count: Int)
+    case scanPending
+    case scanFailed
+    case scanCancelled
+    case scanUnverified
+}
+
+/// Unified fail-closed export gate decision shared across editors and desktop pins.
+public enum RedactionExportGuardDecision: Sendable, Equatable {
+    case allow
+    case block(RedactionExportBlockReason)
+}
+
 /// Single source of truth shared between capture editing and desktop pinning.
 public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
     public let id: UUID
@@ -52,6 +117,7 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
     public var items: [AnnotationItem]
     public var selectedItemID: UUID?
     public var redactionCandidates: [RedactionCandidate]
+    public var redactionScanState: RedactionScanState
 
     public init(
         id: UUID = UUID(),
@@ -59,7 +125,8 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
         baseScaleFactor: CGFloat,
         items: [AnnotationItem] = [],
         selectedItemID: UUID? = nil,
-        redactionCandidates: [RedactionCandidate] = []
+        redactionCandidates: [RedactionCandidate] = [],
+        redactionScanState: RedactionScanState? = nil
     ) {
         self.id = id
         self.baseImageSize = baseImageSize
@@ -67,22 +134,68 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
         self.items = items
         self.selectedItemID = selectedItemID
         self.redactionCandidates = redactionCandidates
+        if let redactionScanState {
+            self.redactionScanState = redactionScanState
+        } else if !redactionCandidates.isEmpty {
+            self.redactionScanState = .succeeded(documentID: id, generation: 0)
+        } else {
+            self.redactionScanState = .unverified
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, baseImageSize, baseScaleFactor, items, selectedItemID, redactionCandidates
+        case id, baseImageSize, baseScaleFactor, items, selectedItemID, redactionCandidates, redactionScanState
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let candidates = try container.decode([RedactionCandidate].self, forKey: .redactionCandidates)
+        let decodedScanState = try container.decodeIfPresent(RedactionScanState.self, forKey: .redactionScanState)
         self.init(
-            id: try container.decode(UUID.self, forKey: .id),
+            id: id,
             baseImageSize: try container.decode(CGSize.self, forKey: .baseImageSize),
             baseScaleFactor: try container.decode(CGFloat.self, forKey: .baseScaleFactor),
             items: try container.decode([AnnotationItem].self, forKey: .items),
             selectedItemID: try container.decodeIfPresent(UUID.self, forKey: .selectedItemID),
-            redactionCandidates: try container.decode([RedactionCandidate].self, forKey: .redactionCandidates)
+            redactionCandidates: candidates,
+            redactionScanState: decodedScanState
         )
+    }
+
+    /// Evaluates whether exporting (copying/saving) this document is allowed under fail-closed
+    /// redaction guard rules. Scan-state checks strictly precede uncovered-candidate checks so
+    /// stale candidates from a prior generation never downgrade a pending/failed/cancelled scan.
+    public func evaluateRedactionExportGuard(
+        guardEnabled: Bool,
+        expectedGeneration: UInt64? = nil
+    ) -> RedactionExportGuardDecision {
+        guard guardEnabled else {
+            return .allow
+        }
+
+        switch redactionScanState {
+        case .pending:
+            return .block(.scanPending)
+        case .failed:
+            return .block(.scanFailed)
+        case .cancelled:
+            return .block(.scanCancelled)
+        case .unverified:
+            return .block(.scanUnverified)
+        case .succeeded(let boundDocumentID, let generation):
+            guard boundDocumentID == id else {
+                return .block(.scanUnverified)
+            }
+            if let expectedGeneration, generation != expectedGeneration {
+                return .block(.scanPending)
+            }
+            let uncoveredHighCount = uncoveredHighRiskCandidates().count
+            if uncoveredHighCount > 0 {
+                return .block(.uncoveredHighRisk(count: uncoveredHighCount))
+            }
+            return .allow
+        }
     }
 
     public var logicalSize: CGSize {

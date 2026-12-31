@@ -6,8 +6,8 @@ public struct ScrollCaptureLimits: Sendable, Equatable {
     /// across CoreAnimation, PinPanel, CanvasCompositor, and ImageIO PNG export.
     public static let defaultMaxHeightPx: Int = 16_384
 
-    /// 25 MP hard pixel budget (~100 MiB uncompressed RGBA8888).
-    public static let defaultMaxTotalPixels: Int = 26_214_400
+    /// Strict 25 MP hard pixel budget (25,000,000 px, <= 100,000,000 bytes RGBA8888).
+    public static let defaultMaxTotalPixels: Int = 25_000_000
 
     public static let `default` = ScrollCaptureLimits()
 
@@ -41,10 +41,22 @@ public struct ScrollCaptureLimits: Sendable, Equatable {
     }
 
     /// Computes the effective height limit in physical pixels for a capture of `width` physical pixels.
+    /// Returns `0` when `width` alone exceeds `maxTotalPixels`.
     public func effectiveMaxHeightPx(forWidth width: Int) -> Int {
-        let safeWidth = max(1, width)
-        let byPixels = maxTotalPixels / safeWidth
-        return max(1, min(maxHeightPx, byPixels))
+        guard width > 0 else { return 0 }
+        let byPixels = maxTotalPixels / width
+        return min(maxHeightPx, byPixels)
+    }
+
+    /// Overflow-safe check determining whether `(width, height)` exceeds either `maxHeightPx`
+    /// or `maxTotalPixels` (or has non-positive dimensions).
+    public func exceedsLimits(width: Int, height: Int) -> Bool {
+        guard width > 0, height > 0 else { return true }
+        if height > maxHeightPx {
+            return true
+        }
+        let (totalPixels, overflow) = width.multipliedReportingOverflow(by: height)
+        return overflow || totalPixels > maxTotalPixels
     }
 }
 
@@ -55,6 +67,7 @@ public enum ScrollFrameOutcome: Sendable, Equatable {
     case unchanged
     case reversed(deltaY: Int)
     case tooFast
+    case rejectedExceedsLimit(widthPx: Int, heightPx: Int, maxHeightPx: Int)
     case ignoredInvalid
 }
 

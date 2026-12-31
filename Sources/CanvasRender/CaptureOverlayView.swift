@@ -626,7 +626,11 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
             return
 
         case 36 where modifiers.isEmpty, 76 where modifiers.isEmpty: // Return / keypad Enter
-            completeCopySelection()
+            if let canvasView = annotationCanvasView {
+                canvasView.requestGuardedCopy()
+            } else {
+                completeCopySelection()
+            }
             return
 
         case 123 where modifiers.isEmpty || modifiers == .shift: // Left arrow
@@ -659,11 +663,19 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
 
         if modifiers == .command {
             if key == "c" {
-                completeCopySelection()
+                if let canvasView = annotationCanvasView {
+                    canvasView.requestGuardedCopy()
+                } else {
+                    completeCopySelection()
+                }
                 return
             }
             if key == "s" {
-                completeSaveSelection()
+                if let canvasView = annotationCanvasView {
+                    canvasView.requestGuardedSave()
+                } else {
+                    completeSaveSelection()
+                }
                 return
             }
         } else if modifiers.isEmpty {
@@ -909,8 +921,8 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
 
     func toolbarDidRequestSmartRedact() {
         guard let canvasView = annotationCanvasView else { return }
-        if canvasView.didRedactionScanFail {
-            canvasView.startBackgroundRedactionScan()
+        if !canvasView.redactionScanState.isVerifiedSucceeded(forDocumentID: canvasView.document.id) {
+            canvasView.handleSmartRedactShortcut()
         } else if !canvasView.document.uncoveredCandidates().isEmpty {
             _ = canvasView.applySmartRedaction(forceApply: true)
         } else {

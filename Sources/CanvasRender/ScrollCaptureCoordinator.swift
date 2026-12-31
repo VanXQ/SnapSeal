@@ -23,18 +23,44 @@ public protocol ScrollCaptureCoordinatorDelegate: AnyObject {
 }
 
 /// Manages Phase 1 manual scrolling capture inside `SnapSealSession`:
-/// - Drives `SCStreamScrollSampler` on the selected region (zero Accessibility / zero `CGEventTap`).
-/// - Feeds incoming damage-driven frames into `ScrollStitchEngine` on a dedicated serial queue.
-/// - Presents click-through border + external floating HUD during scrolling, then hands the
-///   stitched `ImageBackingStore` to `ScrollCaptureEditorWindow` for review, redaction, and export.
+/// - Strict phase state machine (`.idle` / `.capturing` / `.finishing` / `.editing`) closing
+///   watchdog/hotkey races during asynchronous finalization.
+/// - Bounded backpressure (`ScrollFrameBackpressureQueue`, at most 1 in-flight + 1 pending)
+///   with explicit overload warning and preemptive cancellation.
+/// - Strict initial-frame ceiling enforcement (rejects oversized first frames).
 @MainActor
 public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
-    private final class StitchQueueBox: @unchecked Sendable {
-        let engine: ScrollStitchEngine
-        var isAcceptingFrames: Bool = true
+    public enum Phase: Sendable, Equatable {
+        case idle
+        case capturing
+        case finishing
+        case editing
+    }
 
-        init(engine: ScrollStitchEngine) {
+    private final class EngineBox: @unchecked Sendable {
+        let engine: ScrollStitchEngine
+
+        init(_ engine: ScrollStitchEngine) {
             self.engine = engine
+        }
+    }
+
+    private final class StitchSessionBox: @unchecked Sendable {
+        let engineBox: EngineBox
+        let backpressureQueue: ScrollFrameBackpressureQueue<CGImage>
+
+        init(
+            engine: ScrollStitchEngine,
+            workerQueue: DispatchQueue,
+            onFrameProcessed: @escaping @Sendable (ScrollFrameOutcome, ScrollStitchProgress) -> Void
+        ) {
+            let box = EngineBox(engine)
+            self.engineBox = box
+            self.backpressureQueue = ScrollFrameBackpressureQueue<CGImage>(workerQueue: workerQueue) { cgImage in
+                let outcome = box.engine.appendFrame(cgImage)
+                let progress = box.engine.currentProgress
+                onFrameProcessed(outcome, progress)
+            }
         }
     }
 
@@ -44,10 +70,13 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
     private let limits: ScrollCaptureLimits
     private let stitchQueue = DispatchQueue(label: "com.snapseal.scroll-stitch", qos: .userInitiated)
 
+    public private(set) var phase: Phase = .idle
     private var sessionToken: UInt64 = 0
     private var sampler: SCStreamScrollSampler?
     private var streamStartTask: Task<Void, Never>?
-    private var stitchBox: StitchQueueBox?
+    private var stitchBox: StitchSessionBox?
+    private var finishingBox: StitchSessionBox?
+    private var latestProgress: ScrollStitchProgress?
     private var borderWindow: ScrollCaptureBorderWindow?
     private var hudPanel: ScrollCaptureHUDPanel?
     private var editorWindow: ScrollCaptureEditorWindow?
@@ -61,15 +90,19 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
     }
 
     public var isScrollCapturing: Bool {
-        stitchBox != nil
+        phase == .capturing
+    }
+
+    public var isFinishing: Bool {
+        phase == .finishing
     }
 
     public var isEditorOpen: Bool {
-        editorWindow != nil
+        phase == .editing && editorWindow != nil
     }
 
     public var isActive: Bool {
-        isScrollCapturing || isEditorOpen
+        phase != .idle
     }
 
     public func startScrollCapture(
@@ -99,6 +132,30 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
             return
         }
 
+        let engine = ScrollStitchEngine(scaleFactor: geometry.scaleFactor, limits: limits)
+        let seedOutcome = engine.appendFrame(initialFrame.cgImage)
+        switch seedOutcome {
+        case .initial:
+            break
+        case .rejectedExceedsLimit(let w, let h, let maxH):
+            HUDToastController.shared.show(
+                message: "Selection (\(w)×\(h)) exceeds scrolling limit (max height \(maxH) px)",
+                symbol: "exclamationmark.triangle",
+                duration: 2.4
+            )
+            NSSound.beep()
+            onSessionStateChanged?()
+            return
+        default:
+            HUDToastController.shared.show(
+                message: "Failed to initialize scrolling capture",
+                symbol: "exclamationmark.triangle"
+            )
+            NSSound.beep()
+            onSessionStateChanged?()
+            return
+        }
+
         let globalRect = geometry.localAppKitRectToGlobalAppKitRect(localAppKitRect)
         self.targetDisplayVisibleFrame = Self.visibleFrame(forDisplayID: geometry.displayID, fallbackRect: geometry.appKitFrame)
         self.previousAppPID = previousAppPID
@@ -108,22 +165,20 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         sessionToken &+= 1
         let token = sessionToken
 
-        let engine = ScrollStitchEngine(scaleFactor: geometry.scaleFactor, limits: limits)
-        let box = StitchQueueBox(engine: engine)
+        let box = StitchSessionBox(
+            engine: engine,
+            workerQueue: stitchQueue,
+            onFrameProcessed: { [weak self] outcome, progress in
+                Task { @MainActor [weak self] in
+                    self?.handleFrameOutcome(outcome, progress: progress, token: token)
+                }
+            }
+        )
         self.stitchBox = box
+        self.phase = .capturing
 
-        let seedOutcome = engine.appendFrame(initialFrame.cgImage)
-        guard case .initial = seedOutcome else {
-            self.stitchBox = nil
-            HUDToastController.shared.show(
-                message: "Failed to initialize scrolling capture",
-                symbol: "exclamationmark.triangle"
-            )
-            NSSound.beep()
-            onSessionStateChanged?()
-            return
-        }
         let initialProgress = engine.currentProgress
+        self.latestProgress = initialProgress
 
         let border = ScrollCaptureBorderWindow(captureGlobalRect: globalRect)
         border.orderFrontRegardless()
@@ -163,17 +218,11 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
             maxFramesPerSecond: 20
         )
 
-        let queue = stitchQueue
         let frameHandler: @Sendable (CGImage) -> Void = { [weak self] cgImage in
-            queue.async { [weak self] in
-                guard box.isAcceptingFrames else { return }
-                let outcome = box.engine.appendFrame(cgImage)
-                let progress = box.engine.currentProgress
-                if case .appended(_, _, let reachedLimit) = outcome, reachedLimit {
-                    box.isAcceptingFrames = false
-                }
+            let enqueueResult = box.backpressureQueue.enqueue(cgImage)
+            if case .droppedOlder = enqueueResult {
                 Task { @MainActor [weak self] in
-                    self?.handleFrameOutcome(outcome, progress: progress, token: token)
+                    self?.handleBackpressureOverload(token: token)
                 }
             }
         }
@@ -203,8 +252,9 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
     }
 
     public func finishCapture(reachedLimit: Bool = false) {
-        guard isScrollCapturing, let box = stitchBox else { return }
+        guard phase == .capturing, let box = stitchBox else { return }
 
+        phase = .finishing
         sessionToken &+= 1
         let token = sessionToken
         let samplerToStop = sampler
@@ -214,7 +264,9 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         sampler = nil
         streamStartTask = nil
         stitchBox = nil
+        finishingBox = box
         dismissCaptureChrome()
+        onSessionStateChanged?()
 
         startTask?.cancel()
         if let samplerToStop {
@@ -223,22 +275,24 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
             }
         }
 
-        let queue = stitchQueue
-        queue.async { [weak self] in
-            box.isAcceptingFrames = false
-            let stitched = box.engine.finalize()
-            box.engine.reset()
+        let engineBox = box.engineBox
+        box.backpressureQueue.finishAndDrain { [weak self] in
+            let stitched = engineBox.engine.finalize()
+            engineBox.engine.reset()
             malloc_zone_pressure_relief(nil, 0)
 
             Task { @MainActor [weak self] in
-                guard let self, self.sessionToken == token else { return }
+                guard let self, self.sessionToken == token, self.phase == .finishing else { return }
+                self.finishingBox = nil
                 guard let stitched else {
+                    self.phase = .idle
                     HUDToastController.shared.show(
                         message: "Failed to stitch scrolling capture",
                         symbol: "exclamationmark.triangle"
                     )
                     NSSound.beep()
                     self.restorePreviousAppIfPossible()
+                    self.previousAppPID = nil
                     self.onSessionStateChanged?()
                     return
                 }
@@ -249,6 +303,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
                 )
                 editor.editorDelegate = self
                 self.editorWindow = editor
+                self.phase = .editing
                 editor.showAndFocus()
 
                 if reachedLimit {
@@ -265,12 +320,14 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
 
     @discardableResult
     public func pinActiveEditorIfPossible() -> Bool {
-        guard let editor = editorWindow else { return false }
+        guard phase == .editing, let editor = editorWindow else { return false }
         editor.pinCurrentDocument()
         return true
     }
 
     public func cancelActiveSession(restorePreviousApp: Bool = true) {
+        let wasActive = phase != .idle
+        phase = .idle
         sessionToken &+= 1
         streamStartTask?.cancel()
         streamStartTask = nil
@@ -284,11 +341,19 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
 
         if let box = stitchBox {
             stitchBox = nil
-            stitchQueue.async {
-                box.isAcceptingFrames = false
-                box.engine.reset()
+            latestProgress = nil
+            let engineBox = box.engineBox
+            // Preemptive cancel discards pending frame immediately without waiting behind backlog.
+            box.backpressureQueue.cancel()
+            box.backpressureQueue.finishAndDrain {
+                engineBox.engine.reset()
                 malloc_zone_pressure_relief(nil, 0)
             }
+        }
+
+        if let box = finishingBox {
+            finishingBox = nil
+            box.backpressureQueue.cancel()
         }
 
         dismissCaptureChrome()
@@ -298,21 +363,30 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
             editor.closeAndTeardown(notifyDelegate: false)
         }
 
-        if restorePreviousApp {
+        if restorePreviousApp && wasActive {
             restorePreviousAppIfPossible()
         }
         previousAppPID = nil
-        onSessionStateChanged?()
+        if wasActive {
+            onSessionStateChanged?()
+        }
     }
 
     // MARK: - Live Frame & Error Handling
+
+    private func handleBackpressureOverload(token: UInt64) {
+        guard sessionToken == token, phase == .capturing, let progress = latestProgress else { return }
+        activeAlert = .tooFast
+        updateChrome(progress: progress, alert: .tooFast, force: false)
+    }
 
     private func handleFrameOutcome(
         _ outcome: ScrollFrameOutcome,
         progress: ScrollStitchProgress,
         token: UInt64
     ) {
-        guard sessionToken == token, isScrollCapturing else { return }
+        guard sessionToken == token, phase == .capturing else { return }
+        latestProgress = progress
 
         switch outcome {
         case .initial:
@@ -338,19 +412,23 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
             activeAlert = .tooFast
             updateChrome(progress: progress, alert: .tooFast, force: true)
 
+        case .rejectedExceedsLimit:
+            activeAlert = .reachedLimit
+            updateChrome(progress: progress, alert: .reachedLimit, force: true)
+            finishCapture(reachedLimit: true)
+
         case .unchanged, .ignoredInvalid:
             break
         }
     }
 
     private func handleStreamError(_ error: any Error, token: UInt64) {
-        guard sessionToken == token, isScrollCapturing else { return }
+        guard sessionToken == token, phase == .capturing else { return }
         if (error as? CaptureError) == .screenRecordingDenied {
             cancelActiveSession(restorePreviousApp: false)
             delegate?.scrollCaptureCoordinatorDidRequireScreenRecordingPermission(self)
             return
         }
-        // If we already captured frames, finalize gracefully instead of losing user's work.
         let detail = (error as? LocalizedError)?.errorDescription ?? "Scrolling capture interrupted."
         HUDToastController.shared.show(message: detail, symbol: "exclamationmark.triangle", duration: 2.2)
         finishCapture(reachedLimit: false)
@@ -397,7 +475,10 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
     // MARK: - ScrollCaptureEditorWindowDelegate
 
     func scrollEditor(_ window: ScrollCaptureEditorWindow, didCopyImage backing: ImageBackingStore) {
-        if editorWindow === window { editorWindow = nil }
+        if editorWindow === window {
+            editorWindow = nil
+            phase = .idle
+        }
         restorePreviousAppIfPossible()
         previousAppPID = nil
         delegate?.scrollCaptureCoordinator(self, didCopyImage: backing)
@@ -405,7 +486,10 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
     }
 
     func scrollEditor(_ window: ScrollCaptureEditorWindow, didSaveImage backing: ImageBackingStore) {
-        if editorWindow === window { editorWindow = nil }
+        if editorWindow === window {
+            editorWindow = nil
+            phase = .idle
+        }
         restorePreviousAppIfPossible()
         previousAppPID = nil
         delegate?.scrollCaptureCoordinator(self, didSaveImage: backing)
@@ -418,7 +502,10 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         document: CanvasDocument,
         preferredGlobalFrame: CGRect
     ) {
-        if editorWindow === window { editorWindow = nil }
+        if editorWindow === window {
+            editorWindow = nil
+            phase = .idle
+        }
         previousAppPID = nil
         delegate?.scrollCaptureCoordinator(
             self,
@@ -436,6 +523,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
     func scrollEditorDidClose(_ window: ScrollCaptureEditorWindow) {
         guard editorWindow === window else { return }
         editorWindow = nil
+        phase = .idle
         restorePreviousAppIfPossible()
         previousAppPID = nil
         onSessionStateChanged?()
