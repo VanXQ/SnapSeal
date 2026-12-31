@@ -1002,3 +1002,48 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
 
     coordinator.cancelActiveSession(restorePreviousApp: false)
 }
+
+@MainActor
+@Test func uiFeedbackRuntimeDefaultsToSilentHeadlessUnderTestHarnessAndRecordsInjectedBeepCount() {
+    #expect(UIFeedbackRuntime.isRunningUnderTestHarness == true)
+
+    // Verify default test-harness window presentation does not flash windows onto the desktop.
+    let probeWindow = NSWindow(
+        contentRect: CGRect(x: 20, y: 20, width: 120, height: 80),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: true
+    )
+    probeWindow.isReleasedWhenClosed = false
+    let beforePresentations = UIFeedbackRuntime.totalWindowPresentationCount
+    UIFeedbackRuntime.orderFrontRegardless(probeWindow)
+    UIFeedbackRuntime.makeKeyAndOrderFront(probeWindow)
+    #expect(UIFeedbackRuntime.totalWindowPresentationCount >= beforePresentations + 2)
+    #expect(probeWindow.isVisible == false)
+    probeWindow.close()
+
+    // Verify AnnotationCanvasView routes alert beeps through injectable feedbackBeep deterministically.
+    var beepCount = 0
+    let backing = makeSolidBackingStore(width: 240, height: 160)
+    let doc = CanvasDocument(baseImageSize: backing.pixelSize, baseScaleFactor: backing.scaleFactor)
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 120, height: 80),
+        backingStore: backing,
+        document: doc,
+        mode: .captureSelection,
+        redactionConfigProvider: { RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true) },
+        redactionScanner: { _, _ in
+            try await Task.sleep(for: .seconds(60))
+            return []
+        },
+        feedbackBeep: { beepCount += 1 },
+        autoStartRedactionScan: true
+    )
+
+    canvas.requestGuardedCopy()
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanPending)
+    canvas.confirmRedactAndProceed()
+    canvas.confirmProceedWithoutRedacting()
+    #expect(beepCount == 2)
+    canvas.teardown()
+}

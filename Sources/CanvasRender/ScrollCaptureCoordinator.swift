@@ -140,7 +140,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
                 message: "Selection too small for scrolling capture",
                 symbol: "exclamationmark.triangle"
             )
-            NSSound.beep()
+            UIFeedbackRuntime.beep()
             onSessionStateChanged?()
             return
         }
@@ -156,7 +156,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
                 symbol: "exclamationmark.triangle",
                 duration: 2.4
             )
-            NSSound.beep()
+            UIFeedbackRuntime.beep()
             onSessionStateChanged?()
             return
         default:
@@ -164,7 +164,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
                 message: "Failed to initialize scrolling capture",
                 symbol: "exclamationmark.triangle"
             )
-            NSSound.beep()
+            UIFeedbackRuntime.beep()
             onSessionStateChanged?()
             return
         }
@@ -195,7 +195,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
         self.latestProgress = initialProgress
 
         let border = ScrollCaptureBorderWindow(captureGlobalRect: globalRect)
-        border.orderFrontRegardless()
+        UIFeedbackRuntime.orderFrontRegardless(border)
         borderWindow = border
 
         let hud = ScrollCaptureHUDPanel()
@@ -306,7 +306,7 @@ public final class ScrollCaptureCoordinator: ScrollCaptureEditorWindowDelegate {
                         message: "Failed to stitch scrolling capture",
                         symbol: "exclamationmark.triangle"
                     )
-                    NSSound.beep()
+                    UIFeedbackRuntime.beep()
                     self.restorePreviousAppIfPossible()
                     self.previousAppPID = nil
                     self.onSessionStateChanged?()

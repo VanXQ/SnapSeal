@@ -1,4 +1,5 @@
 import AppKit
+import CanvasRender
 import CaptureCore
 import Darwin
 import Foundation
@@ -48,8 +49,8 @@ final class PermissionGuideWindow: NSWindow, NSWindowDelegate {
         if !isVisible {
             center()
         }
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        makeKeyAndOrderFront(nil)
+        UIFeedbackRuntime.activateApp()
+        UIFeedbackRuntime.makeKeyAndOrderFront(self)
     }
 
     private func setupContent() {

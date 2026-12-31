@@ -135,7 +135,7 @@ internal final class ScrollCaptureHUDPanel: NSPanel {
         anchorGlobalRect = captureGlobalRect.standardized
         contentCapsule.update(progress: progress, alert: .none)
         reposition()
-        orderFrontRegardless()
+        UIFeedbackRuntime.orderFrontRegardless(self)
     }
 
     func update(progress: ScrollStitchProgress, alert: ScrollCaptureHUDAlert) {

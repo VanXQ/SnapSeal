@@ -41,6 +41,7 @@ public final class AnnotationCanvasView: NSView {
 
     public typealias RedactionScanner = @Sendable (ImageBackingStore, RedactionConfig) async throws -> [RedactionCandidate]
     public typealias RedactionConfigProvider = @MainActor () -> RedactionConfig
+    public typealias FeedbackBeep = @MainActor () -> Void
     internal typealias ImageCompositor = @Sendable (CanvasDocument, ImageBackingStore, RedactionRenderCache?) throws -> ImageBackingStore
 
     public let backingStore: ImageBackingStore
@@ -50,6 +51,7 @@ public final class AnnotationCanvasView: NSView {
 
     private let redactionConfigProvider: RedactionConfigProvider
     private let redactionScanner: RedactionScanner
+    private let feedbackBeep: FeedbackBeep
     private let compositor: ImageCompositor
     private var redactionScanTask: Task<Void, Never>?
     private var activeScanGeneration: UInt64 = 0
@@ -138,6 +140,7 @@ public final class AnnotationCanvasView: NSView {
         redactionScanner: @escaping RedactionScanner = { backing, config in
             try await VisionOCRService.scanRedactionCandidates(in: backing, config: config)
         },
+        feedbackBeep: @escaping FeedbackBeep = { UIFeedbackRuntime.beep() },
         autoStartRedactionScan: Bool = true
     ) {
         self.init(
@@ -148,6 +151,7 @@ public final class AnnotationCanvasView: NSView {
             allowsScrollCapture: allowsScrollCapture,
             redactionConfigProvider: redactionConfigProvider,
             redactionScanner: redactionScanner,
+            feedbackBeep: feedbackBeep,
             compositor: { doc, backing, cache in
                 try CanvasCompositor.render(document: doc, backingStore: backing, redactionCache: cache)
             },
@@ -165,6 +169,7 @@ public final class AnnotationCanvasView: NSView {
         redactionScanner: @escaping RedactionScanner = { backing, config in
             try await VisionOCRService.scanRedactionCandidates(in: backing, config: config)
         },
+        feedbackBeep: @escaping FeedbackBeep = { UIFeedbackRuntime.beep() },
         compositor: @escaping ImageCompositor,
         autoStartRedactionScan: Bool = true
     ) {
@@ -173,6 +178,7 @@ public final class AnnotationCanvasView: NSView {
         self.allowsScrollCapture = allowsScrollCapture
         self.redactionConfigProvider = redactionConfigProvider
         self.redactionScanner = redactionScanner
+        self.feedbackBeep = feedbackBeep
         self.compositor = compositor
         self.undoStack = CanvasUndoStack(initial: document)
         self.activeScanGeneration = document.redactionScanState.generation
@@ -612,7 +618,7 @@ public final class AnnotationCanvasView: NSView {
         switch prompt.reason {
         case .scanPending:
             // Scan still running — refuse export until the current generation finishes.
-            NSSound.beep()
+            feedbackBeep()
             return
 
         case .scanFailed, .scanCancelled, .scanUnverified:
@@ -645,7 +651,7 @@ public final class AnnotationCanvasView: NSView {
                 forDocumentID: document.id,
                 generation: activeScanGeneration
               ) else {
-            NSSound.beep()
+            feedbackBeep()
             return
         }
 

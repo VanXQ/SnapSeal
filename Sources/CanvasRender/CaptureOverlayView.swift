@@ -360,7 +360,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
             toolbar.toolbarDelegate = self
             let globalRect = frameData.geometry.localAppKitRectToGlobalAppKitRect(selectionRect)
             toolbar.position(near: globalRect)
-            toolbar.orderFrontRegardless()
+            UIFeedbackRuntime.orderFrontRegardless(toolbar)
             toolbarPanel = toolbar
         }
 
@@ -494,7 +494,9 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         if !isActiveOverlay {
             delegate?.overlayViewDidRequestPointerActivation(self)
         }
-        window?.makeKeyAndOrderFront(nil)
+        if let window {
+            UIFeedbackRuntime.makeKeyAndOrderFront(window)
+        }
         window?.makeFirstResponder(self)
 
         let wasEditingSelection = (annotationCanvasView != nil)
@@ -837,7 +839,7 @@ final class CaptureOverlayView: NSView, AnnotationCanvasViewDelegate, FloatingTo
         let detail = (error as? LocalizedError)?.errorDescription
             ?? "Compositing failed; \(action) blocked."
         HUDToastController.shared.show(message: detail, symbol: "exclamationmark.triangle", duration: 2.5)
-        NSSound.beep()
+        UIFeedbackRuntime.beep()
     }
 
     // MARK: - AnnotationCanvasViewDelegate

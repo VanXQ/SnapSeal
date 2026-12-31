@@ -1,5 +1,6 @@
 import AppKit
 import CanvasModel
+import CanvasRender
 import CaptureCore
 import Darwin
 import Foundation
@@ -102,8 +103,8 @@ final class SnapSealSettingsWindow: NSWindow, NSWindowDelegate {
             center()
             hasShownOnce = true
         }
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        makeKeyAndOrderFront(nil)
+        UIFeedbackRuntime.activateApp()
+        UIFeedbackRuntime.makeKeyAndOrderFront(self)
     }
 
     func updateHostSettings(_ hostSettings: HostSettingsState) {
@@ -595,7 +596,7 @@ final class SnapSealSettingsWindow: NSWindow, NSWindowDelegate {
         } catch {
             let current = configStore.reload()
             applyRedactionResult(current, transientError: error.localizedDescription)
-            NSSound.beep()
+            UIFeedbackRuntime.beep()
         }
     }
 
@@ -609,7 +610,7 @@ final class SnapSealSettingsWindow: NSWindow, NSWindowDelegate {
         } catch {
             let current = configStore.reload()
             applyRedactionResult(current, transientError: error.localizedDescription)
-            NSSound.beep()
+            UIFeedbackRuntime.beep()
         }
     }
 
@@ -622,7 +623,7 @@ final class SnapSealSettingsWindow: NSWindow, NSWindowDelegate {
         } catch {
             let current = configStore.reload()
             applyRedactionResult(current, transientError: error.localizedDescription)
-            NSSound.beep()
+            UIFeedbackRuntime.beep()
         }
     }
 

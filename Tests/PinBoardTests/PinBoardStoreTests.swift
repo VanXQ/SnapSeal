@@ -927,3 +927,155 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     #expect(tallZoom >= PinItem.minZoom && tallZoom < 1.0)
     #expect(abs(6000 * tallZoom - 700.0) < 1e-6)
 }
+
+@Test func closedPinArchiveStoreCrossInstanceFlockPreventsSidecarLossAndCorruptionUnderConcurrency() throws {
+    let fm = FileManager.default
+    let parentDir = fm.temporaryDirectory
+        .appendingPathComponent("SnapSealArchiveFlockConcurrency-\(UUID().uuidString)", isDirectory: true)
+    let archiveDir = parentDir.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: parentDir) }
+
+    let blockRemovals = OSAllocatedUnfairLock<Bool>(initialState: true)
+    let protectedIDs = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    let sharedRemover: ClosedPinArchiveStore.ItemRemover = { url in
+        let shouldBlock = blockRemovals.withLock { $0 }
+        if shouldBlock {
+            let name = url.lastPathComponent
+            let isProtected = protectedIDs.withLock { ids in
+                ids.contains { name.contains($0) }
+            }
+            if isProtected {
+                throw POSIXError(.EACCES)
+            }
+        }
+        try FileManager.default.removeItem(at: url)
+    }
+
+    let storeA = ClosedPinArchiveStore(
+        directoryURL: archiveDir,
+        maxEntries: 1,
+        itemRemover: sharedRemover
+    )
+    let storeB = ClosedPinArchiveStore(
+        directoryURL: archiveDir,
+        maxEntries: 1,
+        itemRemover: sharedRemover
+    )
+
+    #expect(storeA.pendingDeletionsURL == storeB.pendingDeletionsURL)
+    #expect(storeA.pendingDeletionsLockURL == storeB.pendingDeletionsLockURL)
+    #expect(fm.fileExists(atPath: storeA.pendingDeletionsLockURL.path))
+    let lockAttrs = try fm.attributesOfItem(atPath: storeA.pendingDeletionsLockURL.path)
+    let lockMode = try #require((lockAttrs[.posixPermissions] as? NSNumber)?.intValue)
+    #expect((lockMode & 0o777) == 0o600)
+
+    // Pre-build 10 compressed records per instance whose deletions fail while `blockRemovals == true`.
+    let perInstanceCount = 10
+    var recordsA: [ClosedPinRecord] = []
+    var recordsB: [ClosedPinRecord] = []
+    for i in 0..<perInstanceCount {
+        let pinA = PinItem(
+            backingStore: makePinBacking(width: 32, height: 32, scale: 2.0),
+            lastFrameOnScreen: CGRect(x: CGFloat(i), y: 0, width: 16, height: 16)
+        )
+        let pinB = PinItem(
+            backingStore: makePinBacking(width: 32, height: 32, scale: 2.0),
+            lastFrameOnScreen: CGRect(x: 100 + CGFloat(i), y: 0, width: 16, height: 16)
+        )
+        protectedIDs.withLock {
+            $0.insert(pinA.id.uuidString)
+            $0.insert(pinB.id.uuidString)
+        }
+        recordsA.append(try #require(ClosedPinRecord.compress(from: pinA)))
+        recordsB.append(try #require(ClosedPinRecord.compress(from: pinB)))
+    }
+
+    let finalSurvivorRecord = try #require(
+        ClosedPinRecord.compress(
+            from: PinItem(
+                backingStore: makePinBacking(width: 32, height: 32, scale: 2.0),
+                lastFrameOnScreen: CGRect(x: 200, y: 0, width: 16, height: 16)
+            )
+        )
+    )
+
+    let workerA = DispatchQueue(label: "com.snapseal.test.flock.a")
+    let workerB = DispatchQueue(label: "com.snapseal.test.flock.b")
+    let workerReader = DispatchQueue(label: "com.snapseal.test.flock.reader")
+    let group = DispatchGroup()
+    let jsonCorruptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let stopReader = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let manifestURL = storeA.pendingDeletionsURL
+
+    // Concurrent reader continuously validates atomic manifest JSON integrity while A & B contend.
+    group.enter()
+    workerReader.async {
+        defer { group.leave() }
+        while !stopReader.withLock({ $0 }) {
+            if let data = try? Data(contentsOf: manifestURL) {
+                if (try? JSONDecoder().decode([String].self, from: data)) == nil {
+                    jsonCorruptCount.withLock { $0 += 1 }
+                }
+            }
+            _ = storeA.retryPendingDeletions()
+        }
+    }
+
+    let batchRecordsA = recordsA
+    let batchRecordsB = recordsB
+    let batchGroup = DispatchGroup()
+    batchGroup.enter()
+    workerA.async {
+        defer { batchGroup.leave() }
+        for record in batchRecordsA {
+            storeA.push(record)
+        }
+    }
+
+    batchGroup.enter()
+    workerB.async {
+        defer { batchGroup.leave() }
+        for record in batchRecordsB {
+            storeB.push(record)
+        }
+    }
+
+    batchGroup.wait()
+    // Push one unprotected final record so all 20 protected records from both instances have been evicted.
+    storeA.push(finalSurvivorRecord)
+    stopReader.withLock { $0 = true }
+    group.wait()
+
+    // Zero torn/corrupt JSON reads during contention.
+    #expect(jsonCorruptCount.withLock { $0 } == 0)
+
+    // All 20 protected records (2 files each = 40 paths) MUST be tracked in the shared sidecar with zero loss.
+    let expectedProtectedCount = perInstanceCount * 2 * 2
+    let pendingFromA = Set(storeA.pendingDeletionPaths())
+    let pendingFromB = Set(storeB.pendingDeletionPaths())
+    #expect(pendingFromA == pendingFromB)
+    #expect(pendingFromA.count == expectedProtectedCount)
+
+    let persistedData = try Data(contentsOf: manifestURL)
+    let persistedPaths = try JSONDecoder().decode([String].self, from: persistedData)
+    #expect(Set(persistedPaths) == pendingFromA)
+
+    let allProtectedIDs = protectedIDs.withLock { $0 }
+    for id in allProtectedIDs {
+        let matches = pendingFromA.filter { $0.contains(id) }
+        #expect(matches.count == 2, "Expected both PNG and JSON tracked for evicted pin \(id)")
+    }
+
+    // Unblock deletions and verify cross-instance drain clears all 40 residue files and removes the manifest.
+    blockRemovals.withLock { $0 = false }
+    let remaining = storeB.retryPendingDeletions()
+    #expect(remaining == 0)
+    #expect(storeA.pendingDeletionPaths().isEmpty)
+    #expect(!fm.fileExists(atPath: manifestURL.path))
+
+    let remainingArchiveFiles = try fm.contentsOfDirectory(at: archiveDir, includingPropertiesForKeys: nil)
+    #expect(remainingArchiveFiles.count == 2)
+    #expect(remainingArchiveFiles.allSatisfy { $0.lastPathComponent.contains(finalSurvivorRecord.id.uuidString) })
+}

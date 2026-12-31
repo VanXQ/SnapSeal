@@ -242,6 +242,7 @@ public enum SessionIPCCodec {
 public enum ClosedPinDirectoryHelper {
     public static let directoryPrefix = "com.vanxq.SnapSeal-closed-pins-"
     public static let pendingDeletesSuffix = ".pending-deletes.json"
+    public static let pendingDeletesLockSuffix = ".pending-deletes.json.lock"
     private static let logger = Logger(subsystem: "com.vanxq.SnapSeal", category: "ClosedPinDirectoryHelper")
 
     public static func directoryURL(
@@ -277,6 +278,13 @@ public enum ClosedPinDirectoryHelper {
             let name = url.lastPathComponent
             guard name.hasPrefix(directoryPrefix) else { continue }
             let remainder = String(name.dropFirst(directoryPrefix.count))
+
+            if remainder.hasSuffix(pendingDeletesLockSuffix) {
+                let pidString = String(remainder.dropLast(pendingDeletesLockSuffix.count))
+                guard let pid = parseOwnerPID(pidString) else { continue }
+                staleSidecars.append((pid: pid, url: url))
+                continue
+            }
 
             if remainder.hasSuffix(pendingDeletesSuffix) {
                 let pidString = String(remainder.dropLast(pendingDeletesSuffix.count))
@@ -385,18 +393,21 @@ public enum ClosedPinDirectoryHelper {
         guard directoryRemoved else { return }
 
         let standardized = directoryURL.standardizedFileURL
-        let sidecarURL = standardized.deletingLastPathComponent().appendingPathComponent(
-            "\(standardized.lastPathComponent)\(pendingDeletesSuffix)",
-            isDirectory: false
-        )
-        do {
-            try fileManager.removeItem(at: sidecarURL)
-        } catch where isFileNotFoundError(error) {
-            // Sidecar already absent.
-        } catch {
-            logger.error(
-                "Failed to remove closed-pin pending-deletes manifest \(sidecarURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+        let parentDir = standardized.deletingLastPathComponent()
+        for suffix in [pendingDeletesSuffix, pendingDeletesLockSuffix] {
+            let sidecarURL = parentDir.appendingPathComponent(
+                "\(standardized.lastPathComponent)\(suffix)",
+                isDirectory: false
             )
+            do {
+                try fileManager.removeItem(at: sidecarURL)
+            } catch where isFileNotFoundError(error) {
+                // Sidecar already absent.
+            } catch {
+                logger.error(
+                    "Failed to remove closed-pin sidecar \(sidecarURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
         }
     }
 

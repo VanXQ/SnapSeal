@@ -113,19 +113,22 @@ public final class ClosedPinArchiveStore: Sendable {
     public static let defaultMaxEntries: Int = 10
     public static let defaultMaxTotalBytes: Int = 32 * 1024 * 1024
     public static let pendingDeletionsSuffix: String = ".pending-deletes.json"
+    public static let pendingDeletionsLockSuffix: String = ".pending-deletes.json.lock"
 
     private static let logger = Logger(subsystem: "com.vanxq.SnapSeal", category: "ClosedPinArchiveStore")
 
     public let directoryURL: URL
     public let pendingDeletionsURL: URL
+    public let pendingDeletionsLockURL: URL
     public let maxEntries: Int
     public let maxTotalBytes: Int
 
     private struct LockedState {
         var pendingDeletionPaths: Set<String> = []
+        var hasUnpersistedPendingChanges: Bool = false
     }
 
-    private struct PendingFailureEvent {
+    private struct PendingFailureEvent: Sendable {
         let url: URL
         let context: String
         let error: any Error
@@ -153,7 +156,9 @@ public final class ClosedPinArchiveStore: Sendable {
         onDeletionFailure: DeletionFailureHandler? = nil
     ) {
         self.directoryURL = directoryURL
-        self.pendingDeletionsURL = pendingDeletionsURL ?? Self.defaultPendingDeletionsURL(for: directoryURL)
+        let resolvedPendingURL = pendingDeletionsURL ?? Self.defaultPendingDeletionsURL(for: directoryURL)
+        self.pendingDeletionsURL = resolvedPendingURL
+        self.pendingDeletionsLockURL = Self.defaultPendingDeletionsLockURL(for: resolvedPendingURL)
         self.maxEntries = max(0, maxEntries)
         self.maxTotalBytes = max(0, maxTotalBytes)
         self.itemRemover = itemRemover ?? { url in
@@ -165,17 +170,15 @@ public final class ClosedPinArchiveStore: Sendable {
         queue.setSpecific(key: writeQueueKey, value: 1)
         self.writeQueue = queue
 
-        let startupFailures = lock.withLock { state -> [PendingFailureEvent] in
-            var failures: [PendingFailureEvent] = []
-            let loadedNeedsSync = loadPersistedPendingDeletionsLocked(&state)
-            let beforeRetry = state.pendingDeletionPaths
+        let startup = withCrossInstanceSidecarLock { state, failures in
+            let disk = loadDiskPendingDeletionsLocked()
+            syncStateWithDiskManifestLocked(&state, disk: disk)
             retryPendingDeletionsLocked(&state, failures: &failures)
-            if loadedNeedsSync || state.pendingDeletionPaths != beforeRetry {
-                persistPendingDeletionsLocked(state.pendingDeletionPaths, failures: &failures)
+            if disk.needsSync || state.hasUnpersistedPendingChanges || state.pendingDeletionPaths != disk.paths {
+                persistAndSyncFlagLocked(&state, failures: &failures)
             }
-            return failures
         }
-        emitFailureEvents(startupFailures)
+        emitFailureEvents(startup.failures)
     }
 
     public static func defaultSessionDirectoryURL(
@@ -194,16 +197,18 @@ public final class ClosedPinArchiveStore: Sendable {
         return parent.appendingPathComponent("\(baseName)\(pendingDeletionsSuffix)", isDirectory: false)
     }
 
+    public static func defaultPendingDeletionsLockURL(for pendingDeletionsURL: URL) -> URL {
+        URL(fileURLWithPath: pendingDeletionsURL.standardizedFileURL.path + ".lock", isDirectory: false)
+    }
+
     /// Compresses `item` and persists it on the serial background write queue without blocking `@MainActor`.
     public func pushAsync(item: PinItem, onComplete: (@Sendable () -> Void)? = nil) {
         writeQueue.async { [self] in
             if let record = ClosedPinRecord.compress(from: item) {
-                let failures = self.lock.withLock { state -> [PendingFailureEvent] in
-                    var events: [PendingFailureEvent] = []
+                let result = self.withCrossInstanceSidecarLock { state, events in
                     self.pushLocked(record, state: &state, failures: &events)
-                    return events
                 }
-                self.emitFailureEvents(failures)
+                self.emitFailureEvents(result.failures)
             }
             malloc_zone_pressure_relief(nil, 0)
             onComplete?()
@@ -277,54 +282,54 @@ public final class ClosedPinArchiveStore: Sendable {
     /// Sorted list of normalized paths that previously failed deletion and are queued for retry.
     public func pendingDeletionPaths() -> [String] {
         drainPendingWrites()
-        return lock.withLock { state in
-            state.pendingDeletionPaths.sorted()
+        let result = withCrossInstanceSidecarLock { state, _ -> [String] in
+            let disk = loadDiskPendingDeletionsLocked()
+            syncStateWithDiskManifestLocked(&state, disk: disk)
+            return state.pendingDeletionPaths.sorted()
         }
+        emitFailureEvents(result.failures)
+        return result.value
     }
 
     /// Explicitly retries any persisted pending deletions and returns the number of remaining paths.
     @discardableResult
     public func retryPendingDeletions() -> Int {
         drainPendingWrites()
-        let result = lock.withLock { state -> (remaining: Int, failures: [PendingFailureEvent]) in
-            var failures: [PendingFailureEvent] = []
-            let before = state.pendingDeletionPaths
+        let result = withCrossInstanceSidecarLock { state, failures -> Int in
+            let disk = loadDiskPendingDeletionsLocked()
+            syncStateWithDiskManifestLocked(&state, disk: disk)
             retryPendingDeletionsLocked(&state, failures: &failures)
-            if state.pendingDeletionPaths != before {
-                persistPendingDeletionsLocked(state.pendingDeletionPaths, failures: &failures)
+            if disk.needsSync || state.hasUnpersistedPendingChanges || state.pendingDeletionPaths != disk.paths {
+                persistAndSyncFlagLocked(&state, failures: &failures)
             }
-            return (state.pendingDeletionPaths.count, failures)
+            return state.pendingDeletionPaths.count
         }
         emitFailureEvents(result.failures)
-        return result.remaining
+        return result.value
     }
 
     public func push(_ record: ClosedPinRecord) {
         drainPendingWrites()
-        let failures = lock.withLock { state -> [PendingFailureEvent] in
-            var events: [PendingFailureEvent] = []
+        let result = withCrossInstanceSidecarLock { state, events in
             pushLocked(record, state: &state, failures: &events)
-            return events
         }
-        emitFailureEvents(failures)
+        emitFailureEvents(result.failures)
     }
 
     public func popLatest() -> ClosedPinRecord? {
         drainPendingWrites()
-        let result = lock.withLock { state -> (record: ClosedPinRecord?, failures: [PendingFailureEvent]) in
-            var events: [PendingFailureEvent] = []
-            let record = popLatestLocked(state: &state, failures: &events)
-            return (record, events)
+        let result = withCrossInstanceSidecarLock { state, events -> ClosedPinRecord? in
+            popLatestLocked(state: &state, failures: &events)
         }
         emitFailureEvents(result.failures)
-        return result.record
+        return result.value
     }
 
     public func clearAll() {
         drainPendingWrites()
-        let failures = lock.withLock { state -> [PendingFailureEvent] in
-            var events: [PendingFailureEvent] = []
-            let before = state.pendingDeletionPaths
+        let result = withCrossInstanceSidecarLock { state, events in
+            let disk = loadDiskPendingDeletionsLocked()
+            syncStateWithDiskManifestLocked(&state, disk: disk)
             retryPendingDeletionsLocked(&state, failures: &events)
 
             let normalizedRoot = Self.normalizedPath(for: directoryURL)
@@ -340,13 +345,102 @@ public final class ClosedPinArchiveStore: Sendable {
                 }
             }
 
-            if state.pendingDeletionPaths != before || state.pendingDeletionPaths.isEmpty {
-                persistPendingDeletionsLocked(state.pendingDeletionPaths, failures: &events)
+            if disk.needsSync
+                || state.hasUnpersistedPendingChanges
+                || state.pendingDeletionPaths != disk.paths
+                || (state.pendingDeletionPaths.isEmpty && disk.exists) {
+                persistAndSyncFlagLocked(&state, failures: &events)
             }
             updateCachedStats(count: 0, totalBytes: 0)
-            return events
         }
-        emitFailureEvents(failures)
+        emitFailureEvents(result.failures)
+    }
+
+    /// Serializes sidecar `.pending-deletes.json` read/modify/write cycles across multiple
+    /// `ClosedPinArchiveStore` instances and processes using a strict lock order:
+    /// 1. Outer POSIX `flock(LOCK_EX)` on `pendingDeletionsLockURL`
+    /// 2. Inner in-process `self.lock` (`OSAllocatedUnfairLock`)
+    /// Never acquires `flock` while holding `self.lock`, preventing deadlock.
+    private func withCrossInstanceSidecarLock<T: Sendable>(
+        _ body: @Sendable (inout LockedState, inout [PendingFailureEvent]) -> T
+    ) -> (value: T, failures: [PendingFailureEvent]) {
+        var lockFailures: [PendingFailureEvent] = []
+        let fd = acquireSidecarFileLock(failures: &lockFailures)
+        defer {
+            if fd >= 0 {
+                while flock(fd, LOCK_UN) != 0 && errno == EINTR {}
+                close(fd)
+            }
+        }
+
+        let capturedLockFailures = lockFailures
+        let inner = lock.withLock { state -> (value: T, failures: [PendingFailureEvent]) in
+            var events = capturedLockFailures
+            let value = body(&state, &events)
+            return (value, events)
+        }
+        return inner
+    }
+
+    private func acquireSidecarFileLock(failures: inout [PendingFailureEvent]) -> Int32 {
+        let parentDir = pendingDeletionsLockURL.deletingLastPathComponent()
+        var isDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: parentDir.path, isDirectory: &isDir) {
+            do {
+                try FileManager.default.createDirectory(
+                    at: parentDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
+                )
+            } catch {
+                recordFailure(
+                    url: pendingDeletionsLockURL,
+                    context: "createPendingDeletionsLockDir",
+                    error: error,
+                    failures: &failures
+                )
+                return -1
+            }
+        }
+
+        let fd: Int32 = pendingDeletionsLockURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return -1 }
+            return open(path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
+        }
+        guard fd >= 0 else {
+            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            recordFailure(
+                url: pendingDeletionsLockURL,
+                context: "openPendingDeletionsLock",
+                error: err,
+                failures: &failures
+            )
+            return -1
+        }
+
+        if fchmod(fd, mode_t(0o600)) != 0 {
+            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            Self.logger.error(
+                "ClosedPinArchiveStore failed to chmod lock file \(self.pendingDeletionsLockURL.lastPathComponent, privacy: .public): \(err.localizedDescription, privacy: .public)"
+            )
+        }
+
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR {
+                continue
+            }
+            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            recordFailure(
+                url: pendingDeletionsLockURL,
+                context: "flockPendingDeletions",
+                error: err,
+                failures: &failures
+            )
+            close(fd)
+            return -1
+        }
+
+        return fd
     }
 
     private func updateCachedStats(count: Int, totalBytes: Int) {
@@ -364,10 +458,11 @@ public final class ClosedPinArchiveStore: Sendable {
         state: inout LockedState,
         failures: inout [PendingFailureEvent]
     ) {
-        let pendingBefore = state.pendingDeletionPaths
+        let disk = loadDiskPendingDeletionsLocked()
+        syncStateWithDiskManifestLocked(&state, disk: disk)
         defer {
-            if state.pendingDeletionPaths != pendingBefore {
-                persistPendingDeletionsLocked(state.pendingDeletionPaths, failures: &failures)
+            if disk.needsSync || state.hasUnpersistedPendingChanges || state.pendingDeletionPaths != disk.paths {
+                persistAndSyncFlagLocked(&state, failures: &failures)
             }
         }
 
@@ -454,10 +549,11 @@ public final class ClosedPinArchiveStore: Sendable {
         state: inout LockedState,
         failures: inout [PendingFailureEvent]
     ) -> ClosedPinRecord? {
-        let pendingBefore = state.pendingDeletionPaths
+        let disk = loadDiskPendingDeletionsLocked()
+        syncStateWithDiskManifestLocked(&state, disk: disk)
         defer {
-            if state.pendingDeletionPaths != pendingBefore {
-                persistPendingDeletionsLocked(state.pendingDeletionPaths, failures: &failures)
+            if disk.needsSync || state.hasUnpersistedPendingChanges || state.pendingDeletionPaths != disk.paths {
+                persistAndSyncFlagLocked(&state, failures: &failures)
             }
         }
 
@@ -581,19 +677,47 @@ public final class ClosedPinArchiveStore: Sendable {
         state.pendingDeletionPaths = remaining
     }
 
-    /// Loads persisted pending deletions from disk. Returns `true` if the on-disk manifest should
-    /// be re-synchronized (for example, when disallowed/empty entries were pruned).
-    private func loadPersistedPendingDeletionsLocked(_ state: inout LockedState) -> Bool {
+    private struct DiskPendingSnapshot {
+        let paths: Set<String>
+        let exists: Bool
+        let didReadCleanly: Bool
+        let needsSync: Bool
+    }
+
+    private func syncStateWithDiskManifestLocked(
+        _ state: inout LockedState,
+        disk: DiskPendingSnapshot
+    ) {
+        if disk.didReadCleanly && !state.hasUnpersistedPendingChanges {
+            // The on-disk manifest is authoritative across instances whenever all local updates
+            // were previously persisted cleanly, so deletions drained by another instance are
+            // immediately reflected rather than resurrected from stale in-memory state.
+            state.pendingDeletionPaths = disk.paths
+        } else {
+            state.pendingDeletionPaths.formUnion(disk.paths)
+        }
+    }
+
+    private func persistAndSyncFlagLocked(
+        _ state: inout LockedState,
+        failures: inout [PendingFailureEvent]
+    ) {
+        let persisted = persistPendingDeletionsLocked(state.pendingDeletionPaths, failures: &failures)
+        state.hasUnpersistedPendingChanges = !persisted
+    }
+
+    /// Loads persisted pending deletions from disk under the active sidecar lock.
+    private func loadDiskPendingDeletionsLocked() -> DiskPendingSnapshot {
         let data: Data
         do {
             data = try Data(contentsOf: pendingDeletionsURL)
         } catch where Self.isFileNotFoundError(error) {
-            return false
+            return DiskPendingSnapshot(paths: [], exists: false, didReadCleanly: true, needsSync: false)
         } catch {
             Self.logger.error(
                 "Failed to read pending deletions manifest \(self.pendingDeletionsURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
-            return false
+            return DiskPendingSnapshot(paths: [], exists: true, didReadCleanly: false, needsSync: false)
         }
 
         let decoded: [String]
@@ -603,7 +727,7 @@ public final class ClosedPinArchiveStore: Sendable {
             Self.logger.error(
                 "Failed to decode pending deletions manifest \(self.pendingDeletionsURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
-            return false
+            return DiskPendingSnapshot(paths: [], exists: true, didReadCleanly: false, needsSync: false)
         }
 
         var allowed: Set<String> = []
@@ -617,14 +741,19 @@ public final class ClosedPinArchiveStore: Sendable {
             }
         }
 
-        state.pendingDeletionPaths.formUnion(allowed)
-        return prunedInvalid || allowed.isEmpty
+        return DiskPendingSnapshot(
+            paths: allowed,
+            exists: true,
+            didReadCleanly: true,
+            needsSync: prunedInvalid || allowed.isEmpty
+        )
     }
 
+    @discardableResult
     private func persistPendingDeletionsLocked(
         _ pendingPaths: Set<String>,
         failures: inout [PendingFailureEvent]
-    ) {
+    ) -> Bool {
         if pendingPaths.isEmpty {
             do {
                 try FileManager.default.removeItem(at: pendingDeletionsURL)
@@ -637,8 +766,9 @@ public final class ClosedPinArchiveStore: Sendable {
                     error: error,
                     failures: &failures
                 )
+                return false
             }
-            return
+            return true
         }
 
         do {
@@ -653,6 +783,7 @@ public final class ClosedPinArchiveStore: Sendable {
                 )
             }
             try writePrivateFile(data, to: pendingDeletionsURL)
+            return true
         } catch {
             recordFailure(
                 url: pendingDeletionsURL,
@@ -660,6 +791,7 @@ public final class ClosedPinArchiveStore: Sendable {
                 error: error,
                 failures: &failures
             )
+            return false
         }
     }
 

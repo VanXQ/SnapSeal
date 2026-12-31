@@ -715,3 +715,59 @@ private func makeSyntheticColorBlockBacking(width: Int = 160, height: Int = 100)
     #expect(canvas.redactionScanState.isVerifiedSucceeded(forDocumentID: reopened.document.id) == true)
     canvas.teardown()
 }
+
+@MainActor
+@Test func pinBoardControllerInjectedBeepAndSilentPresentationLeaveDesktopCleanUnderTests() async throws {
+    #expect(UIFeedbackRuntime.isRunningUnderTestHarness == true)
+
+    let backing = makeSolidBacking(width: 240, height: 160)
+    let unverifiedDoc = CanvasDocument(
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor
+    )
+    let unverifiedPin = PinItem(
+        backingStore: backing,
+        document: unverifiedDoc,
+        lastFrameOnScreen: CGRect(x: 40, y: 40, width: 120, height: 80)
+    )
+
+    var beepCount = 0
+    let controller = PinBoardController(
+        compositor: { document, backingStore in
+            try CanvasCompositor.render(document: document, backingStore: backingStore)
+        },
+        redactionConfigProvider: {
+            RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true)
+        },
+        feedbackBeep: {
+            beepCount += 1
+        }
+    )
+
+    // Pinning under test harness MUST NOT flash any visible PinPanel onto the user's desktop.
+    let pinID = controller.pin(backingStore: backing, document: unverifiedDoc)
+    #expect(controller.activePinCount == 1)
+    let visiblePanels = (NSApp?.windows ?? []).filter { $0.isVisible && ($0 is PinPanel) }
+    #expect(visiblePanels.isEmpty)
+    _ = controller.closePin(id: pinID)
+
+    // Blocked copy & save MUST increment injected beepCount without emitting real system audio.
+    let pasteboard = NSPasteboard.withUniqueName()
+    let exportDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealSilentBeepExport-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+    defer {
+        PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+        try? FileManager.default.removeItem(at: exportDir)
+    }
+
+    #expect(controller.copyCompositedPin(unverifiedPin, pasteboard: pasteboard) == false)
+    let savedURL: URL? = await withCheckedContinuation { continuation in
+        controller.saveCompositedPin(unverifiedPin, directory: exportDir) { url in
+            continuation.resume(returning: url)
+        }
+    }
+    #expect(savedURL == nil)
+    #expect(beepCount == 2)
+}

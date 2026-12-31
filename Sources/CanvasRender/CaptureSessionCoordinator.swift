@@ -147,7 +147,7 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
                 self.dismissOverlayWindows()
                 self.restorePreviousFrontmostAppIfNeeded()
                 self.onSessionStateChanged?()
-                NSSound.beep()
+                UIFeedbackRuntime.beep()
             }
         }
         onSessionStateChanged?()
@@ -278,14 +278,14 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             let mouseGlobal = NSEvent.mouseLocation
             window.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
             window.displayIfNeeded()
-            window.orderFrontRegardless()
-            NSApp?.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            UIFeedbackRuntime.orderFrontRegardless(window)
+            UIFeedbackRuntime.activateApp()
+            UIFeedbackRuntime.makeKeyAndOrderFront(window)
             window.makeFirstResponder(window.overlayView)
             activeOverlayView = window.overlayView
         } else {
             window.displayIfNeeded()
-            window.orderFrontRegardless()
+            UIFeedbackRuntime.orderFrontRegardless(window)
         }
         CATransaction.commit()
         onSessionStateChanged?()
@@ -302,13 +302,13 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             targetWindow.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
-            NSApp?.activate(ignoringOtherApps: true)
-            targetWindow.makeKeyAndOrderFront(nil)
+            UIFeedbackRuntime.activateApp()
+            UIFeedbackRuntime.makeKeyAndOrderFront(targetWindow)
             targetWindow.makeFirstResponder(targetWindow.overlayView)
             activeOverlayView = targetWindow.overlayView
             CATransaction.commit()
         } else if NSApp?.isActive != true {
-            NSApp?.activate(ignoringOtherApps: true)
+            UIFeedbackRuntime.activateApp()
         }
         onSessionStateChanged?()
     }
@@ -345,10 +345,10 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         targetWindow.overlayView.setActive(true, initialGlobalMouseLocation: mouseGlobal)
         for window in windows {
             window.displayIfNeeded()
-            window.orderFrontRegardless()
+            UIFeedbackRuntime.orderFrontRegardless(window)
         }
-        NSApp?.activate(ignoringOtherApps: true)
-        targetWindow.makeKeyAndOrderFront(nil)
+        UIFeedbackRuntime.activateApp()
+        UIFeedbackRuntime.makeKeyAndOrderFront(targetWindow)
         targetWindow.makeFirstResponder(targetWindow.overlayView)
         activeOverlayView = targetWindow.overlayView
         CATransaction.commit()
@@ -397,10 +397,10 @@ public final class CaptureSessionCoordinator: CaptureOverlayViewDelegate {
         view.setActive(true, initialGlobalMouseLocation: nil)
 
         if NSApp?.isActive != true {
-            NSApp?.activate(ignoringOtherApps: true)
+            UIFeedbackRuntime.activateApp()
         }
         if let window = view.window {
-            window.makeKeyAndOrderFront(nil)
+            UIFeedbackRuntime.makeKeyAndOrderFront(window)
             window.makeFirstResponder(view)
         }
     }

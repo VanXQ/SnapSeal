@@ -400,10 +400,10 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
         let toolbar = FloatingToolbarPanel(mode: .pinEditing, initialState: canvasView.toolbarState)
         toolbar.toolbarDelegate = self
         toolbar.position(near: frame)
-        toolbar.orderFrontRegardless()
+        UIFeedbackRuntime.orderFrontRegardless(toolbar)
         toolbarPanel = toolbar
 
-        makeKeyAndOrderFront(nil)
+        UIFeedbackRuntime.makeKeyAndOrderFront(self)
         makeFirstResponder(canvasView)
     }
 
@@ -968,7 +968,7 @@ final class PinContentView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let panel = pinPanel else { return }
-        panel.makeKeyAndOrderFront(nil)
+        UIFeedbackRuntime.makeKeyAndOrderFront(panel)
         panel.makeFirstResponder(self)
 
         if event.modifierFlags.intersection(Self.chordModifierMask).contains(.control) {
@@ -1204,7 +1204,7 @@ final class PinContentView: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         if let panel = pinPanel {
-            panel.makeKeyAndOrderFront(nil)
+            UIFeedbackRuntime.makeKeyAndOrderFront(panel)
             if !item.isEditing {
                 panel.makeFirstResponder(self)
             }
@@ -1214,7 +1214,7 @@ final class PinContentView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         guard let panel = pinPanel else { return }
-        panel.makeKeyAndOrderFront(nil)
+        UIFeedbackRuntime.makeKeyAndOrderFront(panel)
         if !item.isEditing {
             panel.makeFirstResponder(self)
         }

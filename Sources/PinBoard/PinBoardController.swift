@@ -59,6 +59,7 @@ internal struct ZoomEventDeduplicator: Sendable {
 @MainActor
 public final class PinBoardController: NSObject, PinPanelDelegate {
     internal typealias ImageCompositor = @Sendable (CanvasDocument, ImageBackingStore) throws -> ImageBackingStore
+    internal typealias FeedbackBeep = @MainActor () -> Void
 
     public var onShowHUDMessage: (@MainActor (String, String?) -> Void)?
     public var onStateDidChange: (@MainActor () -> Void)?
@@ -111,6 +112,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     private let memoryArchiveQueue = DispatchQueue(label: "com.snapseal.closed-pins.memory", qos: .userInitiated)
     private let compositor: ImageCompositor
     private let redactionConfigProvider: @MainActor () -> RedactionConfig
+    private let feedbackBeep: FeedbackBeep
     private var panelsByID: [UUID: PinPanel] = [:]
     nonisolated(unsafe) private var localZoomEventMonitor: Any?
     nonisolated(unsafe) private var globalZoomEventMonitor: Any?
@@ -179,11 +181,13 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         maxClosedHistoryBytes: Int = 32 * 1024 * 1024,
         closedPinArchiveStore: ClosedPinArchiveStore? = nil,
         compositor: @escaping ImageCompositor,
-        redactionConfigProvider: @escaping @MainActor () -> RedactionConfig = { RedactionConfigStore.shared.currentResult().config }
+        redactionConfigProvider: @escaping @MainActor () -> RedactionConfig = { RedactionConfigStore.shared.currentResult().config },
+        feedbackBeep: @escaping FeedbackBeep = { UIFeedbackRuntime.beep() }
     ) {
         self.closedPinArchiveStore = closedPinArchiveStore
         self.compositor = compositor
         self.redactionConfigProvider = redactionConfigProvider
+        self.feedbackBeep = feedbackBeep
         self.store = PinBoardStore(
             maxClosedHistory: closedPinArchiveStore == nil ? maxClosedHistory : 0,
             maxClosedHistoryBytes: maxClosedHistoryBytes
@@ -814,7 +818,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             message = "Blocked \(action): redaction scan required before export"
         }
         onShowHUDMessage?(message, "exclamationmark.shield")
-        NSSound.beep()
+        feedbackBeep()
     }
 
     @discardableResult
@@ -868,7 +872,11 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         onStateDidChange?()
         Self.saveImageToDesktopPNGAsync(composited, directory: directory, date: date) { [weak self] savedURL in
             if savedURL == nil {
-                NSSound.beep()
+                if let self {
+                    self.feedbackBeep()
+                } else {
+                    UIFeedbackRuntime.beep()
+                }
             }
             if let self {
                 self.inFlightSaveCount = max(0, self.inFlightSaveCount - 1)
@@ -936,7 +944,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
                 self.ocrTask = nil
                 self.onStateDidChange?()
                 self.onShowHUDMessage?("OCR failed", "exclamationmark.triangle")
-                NSSound.beep()
+                self.feedbackBeep()
                 onComplete?(false)
             }
         }
@@ -947,7 +955,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         let detail = (error as? LocalizedError)?.errorDescription
             ?? "Compositing failed; \(action) blocked."
         onShowHUDMessage?(detail, "exclamationmark.triangle")
-        NSSound.beep()
+        feedbackBeep()
     }
 
     func pinPanelDidRequestClose(_ panel: PinPanel) {
@@ -1044,7 +1052,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
                !ignoredFrontmostPIDs.contains(frontmost.processIdentifier) {
                 previousFrontmostAppBeforeEditing = frontmost
             }
-            NSApp?.activate(ignoringOtherApps: true)
+            UIFeedbackRuntime.activateApp()
         } else if wasEditing && !isNowEditing {
             restorePreviousFrontmostAppAfterEditing()
         }
@@ -1064,7 +1072,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         let panel = PinPanel(item: item)
         panel.pinDelegate = self
         panelsByID[item.id] = panel
-        panel.orderFrontRegardless()
+        UIFeedbackRuntime.orderFrontRegardless(panel)
         installZoomEventMonitorsIfNeeded()
     }
 
