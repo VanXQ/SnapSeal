@@ -1,15 +1,17 @@
 import AppKit
 import Foundation
+import MachO
 
 /// Centralized runtime seam for desktop window presentation, app activation, and system alert
 /// sound feedback.
 ///
 /// - In production app/helper bundles, defaults to `liveHandlers` (standard AppKit ordering,
 ///   app activation, and `NSSound.beep()`).
-/// - Under Swift Testing / XCTest harnesses (`isRunningUnderTestHarness == true`), defaults to
-///   `silentHeadlessHandlers` so `swift test` never flashes windows onto the user's desktop or
-///   emits real speaker alert beeps while remaining observable via monotonic counters and
-///   injectable handlers.
+/// - Under verified XCTest / Swift Testing host processes (`isRunningUnderTestHarness == true`,
+///   backed by loaded test-framework runtime evidence rather than bare inherited env vars),
+///   defaults to `silentHeadlessHandlers` so `swift test` never flashes windows onto the user's
+///   desktop or emits real speaker alert beeps while remaining observable via monotonic counters
+///   and injectable handlers.
 @MainActor
 public enum UIFeedbackRuntime {
     public struct Handlers: Sendable {
@@ -31,23 +33,51 @@ public enum UIFeedbackRuntime {
         }
     }
 
-    /// True only when running inside an XCTest or Swift Testing host process.
+    /// Evaluates whether a process has genuine in-process test-host evidence (test-runner process
+    /// name, loaded `XCTestCase` class, loaded `.xctest` bundle, or mapped Swift Testing / XCTest
+    /// dyld image). Bare inherited environment variables (such as `XCTestConfigurationFilePath`)
+    /// are intentionally ignored so production binaries launched from a test-tainted shell never
+    /// silently hide UI or mute alerts.
+    internal nonisolated static func shouldUseSilentHeadlessByDefault(
+        processName: String,
+        hasXCTestCaseClass: Bool,
+        loadedBundlePaths: [String],
+        loadedImagePaths: [String]
+    ) -> Bool {
+        if hasXCTestCaseClass {
+            return true
+        }
+        let loweredName = processName.lowercased()
+        if loweredName == "xctest" || loweredName == "swiftpm-testing-helper" {
+            return true
+        }
+        if loadedBundlePaths.contains(where: { $0.hasSuffix(".xctest") }) {
+            return true
+        }
+        return loadedImagePaths.contains { imagePath in
+            imagePath.contains("/XCTest.framework/")
+                || imagePath.contains("/Testing.framework/")
+                || imagePath.contains(".xctest/")
+                || imagePath.hasSuffix("/libTestingMacros.dylib")
+        }
+    }
+
+    /// True only when the current process contains loaded XCTest or Swift Testing host evidence.
     public nonisolated static let isRunningUnderTestHarness: Bool = {
-        let info = ProcessInfo.processInfo
-        let env = info.environment
-        if env["XCTestConfigurationFilePath"] != nil
-            || env["XCTestBundlePath"] != nil
-            || env["XCTestSessionIdentifier"] != nil {
-            return true
+        let imageCount = _dyld_image_count()
+        var loadedImages: [String] = []
+        loadedImages.reserveCapacity(Int(imageCount))
+        for index in 0..<imageCount {
+            if let cName = _dyld_get_image_name(index) {
+                loadedImages.append(String(cString: cName))
+            }
         }
-        let processName = info.processName.lowercased()
-        if processName == "xctest" || processName == "swiftpm-testing-helper" {
-            return true
-        }
-        if NSClassFromString("XCTestCase") != nil {
-            return true
-        }
-        return Bundle.allBundles.contains { $0.bundlePath.hasSuffix(".xctest") }
+        return shouldUseSilentHeadlessByDefault(
+            processName: ProcessInfo.processInfo.processName,
+            hasXCTestCaseClass: NSClassFromString("XCTestCase") != nil,
+            loadedBundlePaths: Bundle.allBundles.map(\.bundlePath),
+            loadedImagePaths: loadedImages
+        )
     }()
 
     public static let liveHandlers = Handlers(

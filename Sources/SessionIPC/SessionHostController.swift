@@ -284,6 +284,7 @@ public final class SessionHostController {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
+        process.environment = Self.sanitizedChildEnvironment()
         process.standardInput = toSessionPipe
         process.standardOutput = fromSessionPipe
         process.standardError = FileHandle.nullDevice
@@ -444,5 +445,22 @@ public final class SessionHostController {
         guard state != nextState else { return }
         state = nextState
         onStateDidChange?(nextState)
+    }
+
+    /// Strips inherited test-runner environment variables so production helper child processes
+    /// spawned from a test-tainted shell/IDE never receive XCTest or Swift Testing markers.
+    internal nonisolated static func sanitizedChildEnvironment(
+        _ baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        baseEnvironment.filter { key, _ in
+            let lowered = key.lowercased()
+            if lowered.hasPrefix("xctest") || lowered.hasPrefix("__xpc_xctest") {
+                return false
+            }
+            if key.uppercased().hasPrefix("SWIFT_TESTING") {
+                return false
+            }
+            return true
+        }
     }
 }

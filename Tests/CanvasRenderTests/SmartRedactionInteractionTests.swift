@@ -1047,3 +1047,53 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
     #expect(beepCount == 2)
     canvas.teardown()
 }
+
+@MainActor
+@Test func uiFeedbackRuntimeRequiresLoadedTestHostEvidenceAndIgnoresBareInheritedEnvVars() {
+    // Production SnapSealSession with NO loaded test frameworks/bundles/images MUST use live
+    // presentation and alert audio even if the shell/parent environment carried XCTest* variables.
+    let shouldSilenceProduction = UIFeedbackRuntime.shouldUseSilentHeadlessByDefault(
+        processName: "SnapSealSession",
+        hasXCTestCaseClass: false,
+        loadedBundlePaths: ["/Applications/SnapSeal.app"],
+        loadedImagePaths: [
+            "/Applications/SnapSeal.app/Contents/Helpers/SnapSealSession",
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        ]
+    )
+    #expect(shouldSilenceProduction == false)
+
+    // Genuine test host evidence (loaded XCTestCase, .xctest bundle, or Testing.framework image) enables silent mode.
+    #expect(
+        UIFeedbackRuntime.shouldUseSilentHeadlessByDefault(
+            processName: "SnapSealSession",
+            hasXCTestCaseClass: true,
+            loadedBundlePaths: [],
+            loadedImagePaths: []
+        ) == true
+    )
+    #expect(
+        UIFeedbackRuntime.shouldUseSilentHeadlessByDefault(
+            processName: "swiftpm-testing-helper",
+            hasXCTestCaseClass: false,
+            loadedBundlePaths: [],
+            loadedImagePaths: []
+        ) == true
+    )
+    #expect(
+        UIFeedbackRuntime.shouldUseSilentHeadlessByDefault(
+            processName: "custom-runner",
+            hasXCTestCaseClass: false,
+            loadedBundlePaths: ["/tmp/CanvasRenderTests.xctest"],
+            loadedImagePaths: []
+        ) == true
+    )
+    #expect(
+        UIFeedbackRuntime.shouldUseSilentHeadlessByDefault(
+            processName: "custom-runner",
+            hasXCTestCaseClass: false,
+            loadedBundlePaths: [],
+            loadedImagePaths: ["/Library/Frameworks/Testing.framework/Versions/A/Testing"]
+        ) == true
+    )
+}
