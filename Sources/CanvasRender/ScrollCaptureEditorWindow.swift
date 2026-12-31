@@ -158,8 +158,8 @@ internal final class ScrollCaptureEditorWindow: NSWindow, NSWindowDelegate, Anno
     }
 
     func showAndFocus() {
-        NSApp?.activate(ignoringOtherApps: true)
-        makeKeyAndOrderFront(nil)
+        UIFeedbackRuntime.activateApp()
+        UIFeedbackRuntime.makeKeyAndOrderFront(self)
         makeFirstResponder(canvasView)
 
         if toolbarPanel == nil, NSApp != nil {
@@ -170,11 +170,11 @@ internal final class ScrollCaptureEditorWindow: NSWindow, NSWindowDelegate, Anno
             toolbar.hidesOnDeactivate = true
             toolbar.toolbarDelegate = self
             toolbar.position(near: frame)
-            toolbar.orderFrontRegardless()
+            UIFeedbackRuntime.orderFrontRegardless(toolbar)
             toolbarPanel = toolbar
-        } else {
-            toolbarPanel?.position(near: frame)
-            toolbarPanel?.orderFrontRegardless()
+        } else if let toolbar = toolbarPanel {
+            toolbar.position(near: frame)
+            UIFeedbackRuntime.orderFrontRegardless(toolbar)
         }
     }
 
@@ -280,7 +280,7 @@ internal final class ScrollCaptureEditorWindow: NSWindow, NSWindowDelegate, Anno
         let detail = (error as? LocalizedError)?.errorDescription
             ?? "Compositing failed; \(action) blocked."
         HUDToastController.shared.show(message: detail, symbol: "exclamationmark.triangle", duration: 2.5)
-        NSSound.beep()
+        UIFeedbackRuntime.beep()
     }
 
     // MARK: - AnnotationCanvasViewDelegate

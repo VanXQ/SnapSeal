@@ -527,12 +527,20 @@ private final class SessionTestObserver {
         "\(ClosedPinDirectoryHelper.directoryPrefix)\(deadPID)\(ClosedPinDirectoryHelper.pendingDeletesSuffix)",
         isDirectory: false
     )
+    let deadLock = baseDir.appendingPathComponent(
+        "\(ClosedPinDirectoryHelper.directoryPrefix)\(deadPID)\(ClosedPinDirectoryHelper.pendingDeletesLockSuffix)",
+        isDirectory: false
+    )
     let liveDir = baseDir.appendingPathComponent(
         "\(ClosedPinDirectoryHelper.directoryPrefix)\(livePID)",
         isDirectory: true
     )
     let liveSidecar = baseDir.appendingPathComponent(
         "\(ClosedPinDirectoryHelper.directoryPrefix)\(livePID)\(ClosedPinDirectoryHelper.pendingDeletesSuffix)",
+        isDirectory: false
+    )
+    let liveLock = baseDir.appendingPathComponent(
+        "\(ClosedPinDirectoryHelper.directoryPrefix)\(livePID)\(ClosedPinDirectoryHelper.pendingDeletesLockSuffix)",
         isDirectory: false
     )
     let unrelatedDir = baseDir.appendingPathComponent("unrelated-temp-dir", isDirectory: true)
@@ -542,9 +550,11 @@ private final class SessionTestObserver {
     try fm.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
     try Data("stale".utf8).write(to: deadDir.appendingPathComponent("00000000000000000001-a.png"))
     try Data("[]".utf8).write(to: deadSidecar)
+    try Data().write(to: deadLock)
     try Data("[]".utf8).write(to: liveSidecar)
+    try Data().write(to: liveLock)
 
-    // 1. When preserving livePID (opt-in disk mode), dead PID dir + sidecar are removed while livePID + unrelated stay.
+    // 1. When preserving livePID (opt-in disk mode), dead PID dir + sidecars are removed while livePID + unrelated stay.
     let removedWithPreserve = ClosedPinDirectoryHelper.cleanupStaleDirectories(
         in: baseDir,
         preservingHostPID: livePID
@@ -552,11 +562,13 @@ private final class SessionTestObserver {
     #expect(removedWithPreserve == 1)
     #expect(!fm.fileExists(atPath: deadDir.path))
     #expect(!fm.fileExists(atPath: deadSidecar.path))
+    #expect(!fm.fileExists(atPath: deadLock.path))
     #expect(fm.fileExists(atPath: liveDir.path))
     #expect(fm.fileExists(atPath: liveSidecar.path))
+    #expect(fm.fileExists(atPath: liveLock.path))
     #expect(fm.fileExists(atPath: unrelatedDir.path))
 
-    // 2. When preservingHostPID == nil (default zero-disk mode), current PID dir + sidecar are also cleaned while unrelated stays.
+    // 2. When preservingHostPID == nil (default zero-disk mode), current PID dir + sidecars are also cleaned while unrelated stays.
     let removedWithoutPreserve = ClosedPinDirectoryHelper.cleanupStaleDirectories(
         in: baseDir,
         preservingHostPID: nil
@@ -564,7 +576,104 @@ private final class SessionTestObserver {
     #expect(removedWithoutPreserve == 1)
     #expect(!fm.fileExists(atPath: liveDir.path))
     #expect(!fm.fileExists(atPath: liveSidecar.path))
+    #expect(!fm.fileExists(atPath: liveLock.path))
     #expect(fm.fileExists(atPath: unrelatedDir.path))
+}
+
+@Test func closedPinDirectoryHelperSkipsActiveFlockHeldArchiveWithoutChangingLockInode() throws {
+    let fm = FileManager.default
+    let baseDir = fm.temporaryDirectory.appendingPathComponent(
+        "snapseal-active-flock-cleanup-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    try fm.createDirectory(at: baseDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: baseDir) }
+
+    var deadPID: pid_t = 999_881
+    while Darwin.kill(deadPID, 0) == 0 || errno != ESRCH {
+        deadPID -= 1
+    }
+
+    let deadDir = baseDir.appendingPathComponent(
+        "\(ClosedPinDirectoryHelper.directoryPrefix)\(deadPID)",
+        isDirectory: true
+    )
+    let deadManifest = baseDir.appendingPathComponent(
+        "\(ClosedPinDirectoryHelper.directoryPrefix)\(deadPID)\(ClosedPinDirectoryHelper.pendingDeletesSuffix)",
+        isDirectory: false
+    )
+    let deadLock = baseDir.appendingPathComponent(
+        "\(ClosedPinDirectoryHelper.directoryPrefix)\(deadPID)\(ClosedPinDirectoryHelper.pendingDeletesLockSuffix)",
+        isDirectory: false
+    )
+
+    try fm.createDirectory(at: deadDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let payloadFile = deadDir.appendingPathComponent("00000000000000000001-active.png")
+    try Data("active-session-drain".utf8).write(to: payloadFile)
+    try Data("[]".utf8).write(to: deadManifest)
+
+    // Hold an independent exclusive `flock` on the lock file (simulating a draining Session after Host exit).
+    let lockFD: Int32 = deadLock.withUnsafeFileSystemRepresentation { path in
+        guard let path else { return -1 }
+        return open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+    }
+    #expect(lockFD >= 0)
+    #expect(flock(lockFD, LOCK_EX) == 0)
+
+    var beforeStat = stat()
+    #expect(fstat(lockFD, &beforeStat) == 0)
+
+    // Both `cleanupStaleDirectories` and `removeDirectory` MUST skip the locked group completely.
+    let removedWhileLocked = ClosedPinDirectoryHelper.cleanupStaleDirectories(in: baseDir)
+    #expect(removedWhileLocked == 0)
+    ClosedPinDirectoryHelper.removeDirectory(deadDir)
+
+    #expect(fm.fileExists(atPath: deadDir.path))
+    #expect(fm.fileExists(atPath: payloadFile.path))
+    #expect(fm.fileExists(atPath: deadManifest.path))
+    #expect(fm.fileExists(atPath: deadLock.path))
+
+    var afterPathStat = stat()
+    let lstatOK: Bool = deadLock.withUnsafeFileSystemRepresentation { path in
+        guard let path else { return false }
+        return lstat(path, &afterPathStat) == 0
+    }
+    #expect(lstatOK == true)
+    #expect(afterPathStat.st_dev == beforeStat.st_dev)
+    #expect(afterPathStat.st_ino == beforeStat.st_ino)
+
+    // Release the exclusive lock -> subsequent stale cleanup removes dir, manifest, and lock cleanly.
+    #expect(flock(lockFD, LOCK_UN) == 0)
+    close(lockFD)
+
+    let removedAfterUnlock = ClosedPinDirectoryHelper.cleanupStaleDirectories(in: baseDir)
+    #expect(removedAfterUnlock == 1)
+    #expect(!fm.fileExists(atPath: deadDir.path))
+    #expect(!fm.fileExists(atPath: deadManifest.path))
+    #expect(!fm.fileExists(atPath: deadLock.path))
+}
+
+@Test func sessionHostControllerSanitizedChildEnvironmentStripsTestHarnessVars() {
+    let tainted: [String: String] = [
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/Users/example",
+        "XCTestConfigurationFilePath": "/tmp/fake.xctestconfiguration",
+        "XCTestBundlePath": "/tmp/fake.xctest",
+        "XCTestSessionIdentifier": "session-123",
+        "__XPC_XCTestBundlePath": "/tmp/fake.xctest",
+        "SWIFT_TESTING_ENABLED": "1",
+        "SWIFT_TESTING_XCTEST_COMPATIBILITY_MODE": "1"
+    ]
+
+    let sanitized = SessionHostController.sanitizedChildEnvironment(tainted)
+    #expect(sanitized["PATH"] == "/usr/bin:/bin")
+    #expect(sanitized["HOME"] == "/Users/example")
+    #expect(sanitized["XCTestConfigurationFilePath"] == nil)
+    #expect(sanitized["XCTestBundlePath"] == nil)
+    #expect(sanitized["XCTestSessionIdentifier"] == nil)
+    #expect(sanitized["__XPC_XCTestBundlePath"] == nil)
+    #expect(sanitized["SWIFT_TESTING_ENABLED"] == nil)
+    #expect(sanitized["SWIFT_TESTING_XCTEST_COMPATIBILITY_MODE"] == nil)
 }
 
 @Test @MainActor func defaultSessionHostControllerRunsZeroDiskAndCreatesNoClosedPinTempDirectory() async throws {

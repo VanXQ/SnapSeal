@@ -478,7 +478,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
         reevaluateIdleWatchdog()
         PinBoardController.saveImageToDesktopPNGAsync(backing) { [weak self] savedURL in
             if savedURL == nil {
-                NSSound.beep()
+                UIFeedbackRuntime.beep()
             }
             guard let self else { return }
             self.inFlightSaveCount = max(0, self.inFlightSaveCount - 1)
@@ -538,7 +538,7 @@ final class SessionAppDelegate: NSObject, NSApplicationDelegate, CaptureSessionC
                     message: "OCR failed",
                     symbol: "exclamationmark.triangle"
                 )
-                NSSound.beep()
+                UIFeedbackRuntime.beep()
             }
         }
         reevaluateIdleWatchdog()

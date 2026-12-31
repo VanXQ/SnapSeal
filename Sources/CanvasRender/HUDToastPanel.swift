@@ -54,7 +54,7 @@ public final class HUDToastController {
         toastPanel.setFrame(targetFrame, display: true)
         toastPanel.updateCornerRadius(targetFrame.height * 0.5)
         toastPanel.invalidateShadow()
-        toastPanel.orderFrontRegardless()
+        UIFeedbackRuntime.orderFrontRegardless(toastPanel)
         onVisibilityChanged?()
 
         let effectiveDuration = (duration.isFinite && duration > 0) ? duration : 1.5

@@ -242,6 +242,7 @@ public enum SessionIPCCodec {
 public enum ClosedPinDirectoryHelper {
     public static let directoryPrefix = "com.vanxq.SnapSeal-closed-pins-"
     public static let pendingDeletesSuffix = ".pending-deletes.json"
+    public static let pendingDeletesLockSuffix = ".pending-deletes.json.lock"
     private static let logger = Logger(subsystem: "com.vanxq.SnapSeal", category: "ClosedPinDirectoryHelper")
 
     public static func directoryURL(
@@ -254,7 +255,10 @@ public enum ClosedPinDirectoryHelper {
     }
 
     /// Removes stale `com.vanxq.SnapSeal-closed-pins-<pid>` directories (and their paired
-    /// `.pending-deletes.json` sidecar manifests) whose owning host process is no longer alive.
+    /// `.pending-deletes.json` / `.pending-deletes.json.lock` sidecars) whose owning host
+    /// process is no longer alive. Participates in non-blocking `flock(LOCK_EX | LOCK_NB)`
+    /// with `O_NOFOLLOW` + `fstat` validation so any group actively held by a live/draining
+    /// session is skipped completely without disturbing its lock inode or files.
     @discardableResult
     public static func cleanupStaleDirectories(
         in baseDirectory: URL = FileManager.default.temporaryDirectory,
@@ -270,64 +274,102 @@ public enum ClosedPinDirectoryHelper {
         }
 
         let currentPID = getpid()
-        var removedCount = 0
-        var staleSidecars: [(pid: pid_t, url: URL)] = []
+        var candidatePIDs: Set<pid_t> = []
 
         for url in urls {
             let name = url.lastPathComponent
             guard name.hasPrefix(directoryPrefix) else { continue }
             let remainder = String(name.dropFirst(directoryPrefix.count))
 
-            if remainder.hasSuffix(pendingDeletesSuffix) {
-                let pidString = String(remainder.dropLast(pendingDeletesSuffix.count))
-                guard let pid = parseOwnerPID(pidString) else { continue }
-                staleSidecars.append((pid: pid, url: url))
-                continue
-            }
-
-            guard let pid = parseOwnerPID(remainder) else { continue }
-            if let preservingHostPID, pid == preservingHostPID {
-                continue
-            }
-
-            let shouldRemove = (pid == currentPID) || (Darwin.kill(pid, 0) != 0 && errno == ESRCH)
-            if shouldRemove {
-                do {
-                    try fileManager.removeItem(at: url)
-                    removedCount += 1
-                } catch where isFileNotFoundError(error) {
-                    // Already removed concurrently.
-                } catch {
-                    logger.error(
-                        "Failed to remove stale closed-pin directory \(name, privacy: .public): \(error.localizedDescription, privacy: .public)"
-                    )
+            if remainder.hasSuffix(pendingDeletesLockSuffix) {
+                let pidString = String(remainder.dropLast(pendingDeletesLockSuffix.count))
+                if let pid = parseOwnerPID(pidString) {
+                    candidatePIDs.insert(pid)
                 }
+            } else if remainder.hasSuffix(pendingDeletesSuffix) {
+                let pidString = String(remainder.dropLast(pendingDeletesSuffix.count))
+                if let pid = parseOwnerPID(pidString) {
+                    candidatePIDs.insert(pid)
+                }
+            } else if let pid = parseOwnerPID(remainder) {
+                candidatePIDs.insert(pid)
             }
         }
 
-        for sidecar in staleSidecars {
-            if let preservingHostPID, sidecar.pid == preservingHostPID {
+        var removedCount = 0
+        for pid in candidatePIDs.sorted() {
+            if let preservingHostPID, pid == preservingHostPID {
                 continue
             }
-            let shouldRemove = (sidecar.pid == currentPID)
-                || (Darwin.kill(sidecar.pid, 0) != 0 && errno == ESRCH)
-            guard shouldRemove else { continue }
+            guard isPIDCleanable(pid, currentPID: currentPID) else {
+                continue
+            }
 
-            let matchingDir = baseDirectory.appendingPathComponent(
-                "\(directoryPrefix)\(sidecar.pid)",
-                isDirectory: true
+            let dirURL = baseDirectory.appendingPathComponent("\(directoryPrefix)\(pid)", isDirectory: true)
+            let manifestURL = baseDirectory.appendingPathComponent(
+                "\(directoryPrefix)\(pid)\(pendingDeletesSuffix)",
+                isDirectory: false
             )
-            // Keep the pending-deletes manifest intact if its directory still exists on disk.
-            guard !fileManager.fileExists(atPath: matchingDir.path) else { continue }
+            let lockURL = baseDirectory.appendingPathComponent(
+                "\(directoryPrefix)\(pid)\(pendingDeletesLockSuffix)",
+                isDirectory: false
+            )
 
-            do {
-                try fileManager.removeItem(at: sidecar.url)
-            } catch where isFileNotFoundError(error) {
-                // Already removed.
-            } catch {
-                logger.error(
-                    "Failed to remove stale pending-deletes manifest \(sidecar.url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
-                )
+            guard let lockHandle = tryAcquireNonBlockingArchiveLock(lockURL: lockURL) else {
+                // Busy (`EWOULDBLOCK`) or lock validation failed: skip entire group intact.
+                continue
+            }
+            defer { lockHandle.releaseAndClose() }
+
+            // Re-verify ownership liveness while holding the exclusive lock.
+            guard isPIDCleanable(pid, currentPID: currentPID) else {
+                continue
+            }
+
+            let dirExisted = fileManager.fileExists(atPath: dirURL.path)
+            if dirExisted {
+                do {
+                    try fileManager.removeItem(at: dirURL)
+                    removedCount += 1
+                } catch where isFileNotFoundError(error) {
+                    // Already removed.
+                } catch {
+                    logger.error(
+                        "Failed to remove stale closed-pin directory \(dirURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                }
+            }
+
+            // Keep pending-deletes manifest and lock intact if archive directory still exists.
+            guard !fileManager.fileExists(atPath: dirURL.path) else {
+                continue
+            }
+
+            if fileManager.fileExists(atPath: manifestURL.path) {
+                do {
+                    try fileManager.removeItem(at: manifestURL)
+                } catch where isFileNotFoundError(error) {
+                    // Already removed.
+                } catch {
+                    logger.error(
+                        "Failed to remove stale pending-deletes manifest \(manifestURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                }
+            }
+
+            // Only unlink the lock file if both archive directory and manifest are gone AND the
+            // directory entry still points to our exact locked inode.
+            if !fileManager.fileExists(atPath: manifestURL.path),
+               lockHandle.matchesCurrentPathInode() {
+                do {
+                    try fileManager.removeItem(at: lockURL)
+                } catch where isFileNotFoundError(error) {
+                    // Already removed.
+                } catch {
+                    logger.error(
+                        "Failed to remove stale pending-deletes lock \(lockURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                }
             }
         }
 
@@ -370,34 +412,164 @@ public enum ClosedPinDirectoryHelper {
 
     public static func removeDirectory(_ directoryURL: URL) {
         let fileManager = FileManager.default
+        let standardized = directoryURL.standardizedFileURL
+        let parentDir = standardized.deletingLastPathComponent()
+        let baseName = standardized.lastPathComponent
+        let manifestURL = parentDir.appendingPathComponent("\(baseName)\(pendingDeletesSuffix)", isDirectory: false)
+        let lockURL = parentDir.appendingPathComponent("\(baseName)\(pendingDeletesLockSuffix)", isDirectory: false)
+
+        guard fileManager.fileExists(atPath: standardized.path)
+            || fileManager.fileExists(atPath: manifestURL.path)
+            || fileManager.fileExists(atPath: lockURL.path) else {
+            return
+        }
+
+        guard let lockHandle = tryAcquireNonBlockingArchiveLock(lockURL: lockURL) else {
+            // Busy or lock validation failed: skip removal to preserve active lock/files.
+            return
+        }
+        defer { lockHandle.releaseAndClose() }
+
         var directoryRemoved = false
         do {
-            try fileManager.removeItem(at: directoryURL)
+            try fileManager.removeItem(at: standardized)
             directoryRemoved = true
         } catch where isFileNotFoundError(error) {
             directoryRemoved = true
         } catch {
             logger.error(
-                "Failed to remove closed-pin directory \(directoryURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Failed to remove closed-pin directory \(baseName, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
         }
 
-        guard directoryRemoved else { return }
+        guard directoryRemoved, !fileManager.fileExists(atPath: standardized.path) else { return }
 
-        let standardized = directoryURL.standardizedFileURL
-        let sidecarURL = standardized.deletingLastPathComponent().appendingPathComponent(
-            "\(standardized.lastPathComponent)\(pendingDeletesSuffix)",
-            isDirectory: false
-        )
         do {
-            try fileManager.removeItem(at: sidecarURL)
+            try fileManager.removeItem(at: manifestURL)
         } catch where isFileNotFoundError(error) {
-            // Sidecar already absent.
+            // Manifest already absent.
         } catch {
             logger.error(
-                "Failed to remove closed-pin pending-deletes manifest \(sidecarURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Failed to remove closed-pin sidecar \(manifestURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
             )
         }
+
+        if !fileManager.fileExists(atPath: manifestURL.path),
+           lockHandle.matchesCurrentPathInode() {
+            do {
+                try fileManager.removeItem(at: lockURL)
+            } catch where isFileNotFoundError(error) {
+                // Lock file already absent.
+            } catch {
+                logger.error(
+                    "Failed to remove closed-pin sidecar \(lockURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+    }
+
+    private struct NonBlockingLockHandle {
+        let fd: Int32
+        let lockURL: URL
+        let dev: dev_t
+        let ino: ino_t
+
+        func matchesCurrentPathInode() -> Bool {
+            var currentStat = stat()
+            let ok: Bool = lockURL.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return false }
+                return lstat(path, &currentStat) == 0
+            }
+            return ok
+                && (currentStat.st_mode & S_IFMT) == S_IFREG
+                && currentStat.st_dev == dev
+                && currentStat.st_ino == ino
+        }
+
+        func releaseAndClose() {
+            while flock(fd, LOCK_UN) != 0 && errno == EINTR {}
+            close(fd)
+        }
+    }
+
+    private static func isPIDCleanable(_ pid: pid_t, currentPID: pid_t) -> Bool {
+        (pid == currentPID) || (Darwin.kill(pid, 0) != 0 && errno == ESRCH)
+    }
+
+    private static func tryAcquireNonBlockingArchiveLock(lockURL: URL) -> NonBlockingLockHandle? {
+        let fd: Int32 = lockURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        }
+        guard fd >= 0 else {
+            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            logger.error(
+                "Skipping stale archive cleanup: failed to open lock \(lockURL.lastPathComponent, privacy: .public): \(err.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
+
+        var fdStat = stat()
+        guard fstat(fd, &fdStat) == 0 else {
+            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            close(fd)
+            logger.error(
+                "Skipping stale archive cleanup: fstat failed for \(lockURL.lastPathComponent, privacy: .public): \(err.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
+
+        let isRegular = (fdStat.st_mode & S_IFMT) == S_IFREG
+        guard isRegular, fdStat.st_uid == geteuid(), fdStat.st_nlink == 1 else {
+            close(fd)
+            logger.error(
+                "Skipping stale archive cleanup: lock file failed regular/owner/link validation for \(lockURL.lastPathComponent, privacy: .public)"
+            )
+            return nil
+        }
+
+        guard fchmod(fd, mode_t(0o600)) == 0 else {
+            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            close(fd)
+            logger.error(
+                "Skipping stale archive cleanup: fchmod failed for \(lockURL.lastPathComponent, privacy: .public): \(err.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
+
+        var flockStatus: Int32 = -1
+        while true {
+            flockStatus = flock(fd, LOCK_EX | LOCK_NB)
+            if flockStatus == 0 || errno != EINTR {
+                break
+            }
+        }
+        guard flockStatus == 0 else {
+            let code = errno
+            close(fd)
+            if code != EWOULDBLOCK && code != EAGAIN {
+                let err = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                logger.error(
+                    "Skipping stale archive cleanup: flock failed for \(lockURL.lastPathComponent, privacy: .public): \(err.localizedDescription, privacy: .public)"
+                )
+            }
+            return nil
+        }
+
+        let handle = NonBlockingLockHandle(
+            fd: fd,
+            lockURL: lockURL,
+            dev: fdStat.st_dev,
+            ino: fdStat.st_ino
+        )
+        guard handle.matchesCurrentPathInode() else {
+            handle.releaseAndClose()
+            return nil
+        }
+        return handle
     }
 
     private static func parseOwnerPID(_ pidString: String) -> pid_t? {

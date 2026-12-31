@@ -927,3 +927,375 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     #expect(tallZoom >= PinItem.minZoom && tallZoom < 1.0)
     #expect(abs(6000 * tallZoom - 700.0) < 1e-6)
 }
+
+@Test func closedPinArchiveStoreCrossInstanceFlockPreventsSidecarLossAndCorruptionUnderConcurrency() throws {
+    let fm = FileManager.default
+    let parentDir = fm.temporaryDirectory
+        .appendingPathComponent("SnapSealArchiveFlockConcurrency-\(UUID().uuidString)", isDirectory: true)
+    let archiveDir = parentDir.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: parentDir) }
+
+    let blockRemovals = OSAllocatedUnfairLock<Bool>(initialState: true)
+    let protectedIDs = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    let sharedRemover: ClosedPinArchiveStore.ItemRemover = { url in
+        let shouldBlock = blockRemovals.withLock { $0 }
+        if shouldBlock {
+            let name = url.lastPathComponent
+            let isProtected = protectedIDs.withLock { ids in
+                ids.contains { name.contains($0) }
+            }
+            if isProtected {
+                throw POSIXError(.EACCES)
+            }
+        }
+        try FileManager.default.removeItem(at: url)
+    }
+
+    let storeA = ClosedPinArchiveStore(
+        directoryURL: archiveDir,
+        maxEntries: 1,
+        itemRemover: sharedRemover
+    )
+    let storeB = ClosedPinArchiveStore(
+        directoryURL: archiveDir,
+        maxEntries: 1,
+        itemRemover: sharedRemover
+    )
+
+    #expect(storeA.pendingDeletionsURL == storeB.pendingDeletionsURL)
+    #expect(storeA.pendingDeletionsLockURL == storeB.pendingDeletionsLockURL)
+    #expect(fm.fileExists(atPath: storeA.pendingDeletionsLockURL.path))
+    let lockAttrs = try fm.attributesOfItem(atPath: storeA.pendingDeletionsLockURL.path)
+    let lockMode = try #require((lockAttrs[.posixPermissions] as? NSNumber)?.intValue)
+    #expect((lockMode & 0o777) == 0o600)
+
+    // Pre-build 10 compressed records per instance whose deletions fail while `blockRemovals == true`.
+    let perInstanceCount = 10
+    var recordsA: [ClosedPinRecord] = []
+    var recordsB: [ClosedPinRecord] = []
+    for i in 0..<perInstanceCount {
+        let pinA = PinItem(
+            backingStore: makePinBacking(width: 32, height: 32, scale: 2.0),
+            lastFrameOnScreen: CGRect(x: CGFloat(i), y: 0, width: 16, height: 16)
+        )
+        let pinB = PinItem(
+            backingStore: makePinBacking(width: 32, height: 32, scale: 2.0),
+            lastFrameOnScreen: CGRect(x: 100 + CGFloat(i), y: 0, width: 16, height: 16)
+        )
+        protectedIDs.withLock {
+            $0.insert(pinA.id.uuidString)
+            $0.insert(pinB.id.uuidString)
+        }
+        recordsA.append(try #require(ClosedPinRecord.compress(from: pinA)))
+        recordsB.append(try #require(ClosedPinRecord.compress(from: pinB)))
+    }
+
+    let finalSurvivorRecord = try #require(
+        ClosedPinRecord.compress(
+            from: PinItem(
+                backingStore: makePinBacking(width: 32, height: 32, scale: 2.0),
+                lastFrameOnScreen: CGRect(x: 200, y: 0, width: 16, height: 16)
+            )
+        )
+    )
+
+    let workerA = DispatchQueue(label: "com.snapseal.test.flock.a")
+    let workerB = DispatchQueue(label: "com.snapseal.test.flock.b")
+    let workerReader = DispatchQueue(label: "com.snapseal.test.flock.reader")
+    let group = DispatchGroup()
+    let readErrorCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let jsonCorruptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let successfulManifestReads = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let inFlightManifestReads = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let writesFinished = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let stopReader = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let manifestURL = storeA.pendingDeletionsURL
+
+    // Synchronization barriers ensure workerA, workerB, and concurrent reader/retry truly interleave,
+    // and guarantee at least one valid manifest read occurs DURING active concurrent writes.
+    let readyGroup = DispatchGroup()
+    let startSignalA = DispatchSemaphore(value: 0)
+    let startSignalB = DispatchSemaphore(value: 0)
+    let startSignalReader = DispatchSemaphore(value: 0)
+    let observedInFlightRead = DispatchSemaphore(value: 0)
+    let signaledInFlightRead = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    readyGroup.enter()
+    group.enter()
+    workerReader.async {
+        defer { group.leave() }
+        readyGroup.leave()
+        startSignalReader.wait()
+        while !stopReader.withLock({ $0 }) {
+            do {
+                let data = try Data(contentsOf: manifestURL)
+                do {
+                    _ = try JSONDecoder().decode([String].self, from: data)
+                    successfulManifestReads.withLock { $0 += 1 }
+                    if !writesFinished.withLock({ $0 }) {
+                        inFlightManifestReads.withLock { $0 += 1 }
+                        let shouldSignal = signaledInFlightRead.withLock { already -> Bool in
+                            guard !already else { return false }
+                            already = true
+                            return true
+                        }
+                        if shouldSignal {
+                            observedInFlightRead.signal()
+                        }
+                    }
+                } catch {
+                    jsonCorruptCount.withLock { $0 += 1 }
+                }
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                // Manifest has not been created yet before the first failed eviction.
+            } catch let error as POSIXError where error.code == .ENOENT {
+                // Manifest absent prior to first failed eviction.
+            } catch {
+                readErrorCount.withLock { $0 += 1 }
+            }
+            _ = storeA.retryPendingDeletions()
+        }
+    }
+
+    let batchRecordsA = recordsA
+    let batchRecordsB = recordsB
+    let batchGroup = DispatchGroup()
+    readyGroup.enter()
+    batchGroup.enter()
+    workerA.async {
+        defer { batchGroup.leave() }
+        readyGroup.leave()
+        startSignalA.wait()
+        for (index, record) in batchRecordsA.enumerated() {
+            storeA.push(record)
+            // After triggering the first eviction, synchronize with the concurrent reader so
+            // at least one valid manifest read deterministically happens while writes are in flight.
+            if index == 1 {
+                _ = observedInFlightRead.wait(timeout: .now() + 2.0)
+            }
+        }
+    }
+
+    readyGroup.enter()
+    batchGroup.enter()
+    workerB.async {
+        defer { batchGroup.leave() }
+        readyGroup.leave()
+        startSignalB.wait()
+        for record in batchRecordsB {
+            storeB.push(record)
+        }
+    }
+
+    // Release all three workers simultaneously to maximize lock contention and interleaving.
+    readyGroup.wait()
+    startSignalReader.signal()
+    startSignalA.signal()
+    startSignalB.signal()
+
+    batchGroup.wait()
+    // Push one unprotected final record so all 20 protected records from both instances have been evicted.
+    storeA.push(finalSurvivorRecord)
+    writesFinished.withLock { $0 = true }
+    stopReader.withLock { $0 = true }
+    group.wait()
+
+    // Zero read errors, zero torn/corrupt JSON decodes, and verified concurrent manifest sampling > 0 during active writes.
+    #expect(readErrorCount.withLock { $0 } == 0)
+    #expect(jsonCorruptCount.withLock { $0 } == 0)
+    #expect(successfulManifestReads.withLock { $0 } > 0)
+    #expect(inFlightManifestReads.withLock { $0 } > 0)
+
+    // All 20 protected records (2 files each = 40 paths) MUST be tracked in the shared sidecar with zero loss.
+    let expectedProtectedCount = perInstanceCount * 2 * 2
+    let pendingFromA = Set(storeA.pendingDeletionPaths())
+    let pendingFromB = Set(storeB.pendingDeletionPaths())
+    #expect(pendingFromA == pendingFromB)
+    #expect(pendingFromA.count == expectedProtectedCount)
+
+    let persistedData = try Data(contentsOf: manifestURL)
+    let persistedPaths = try JSONDecoder().decode([String].self, from: persistedData)
+    #expect(Set(persistedPaths) == pendingFromA)
+
+    let allProtectedIDs = protectedIDs.withLock { $0 }
+    for id in allProtectedIDs {
+        let matches = pendingFromA.filter { $0.contains(id) }
+        #expect(matches.count == 2, "Expected both PNG and JSON tracked for evicted pin \(id)")
+    }
+
+    // Unblock deletions and verify cross-instance drain clears all 40 residue files and removes the manifest.
+    blockRemovals.withLock { $0 = false }
+    let remaining = storeB.retryPendingDeletions()
+    #expect(remaining == 0)
+    #expect(storeA.pendingDeletionPaths().isEmpty)
+    #expect(!fm.fileExists(atPath: manifestURL.path))
+
+    let remainingArchiveFiles = try fm.contentsOfDirectory(at: archiveDir, includingPropertiesForKeys: nil)
+    #expect(remainingArchiveFiles.count == 2)
+    #expect(remainingArchiveFiles.allSatisfy { $0.lastPathComponent.contains(finalSurvivorRecord.id.uuidString) })
+}
+
+@Test func closedPinArchiveStoreLockFailureIsFailClosedCorruptManifestPreservedAndPopValidatesBeforeDelete() throws {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory
+        .appendingPathComponent("SnapSealArchiveFailClosed-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: rootDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        // Restore writable permissions on any locked subdirs before cleanup.
+        let subdirs = (try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: nil)) ?? []
+        for sub in subdirs {
+            _ = sub.withUnsafeFileSystemRepresentation { path in
+                path.map { chmod($0, 0o700) } ?? 0
+            }
+        }
+        try? fm.removeItem(at: rootDir)
+    }
+
+    let samplePin = PinItem(
+        backingStore: makePinBacking(width: 48, height: 48, scale: 2.0),
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 24, height: 24)
+    )
+    let sampleRecord = try #require(ClosedPinRecord.compress(from: samplePin))
+
+    // 1. Symlink at lock file path -> `O_NOFOLLOW` fails closed, decoy untouched, `body` NEVER runs!
+    let symlinkParent = rootDir.appendingPathComponent("symlink-case", isDirectory: true)
+    let symlinkArchive = symlinkParent.appendingPathComponent("archive", isDirectory: true)
+    let decoyTarget = rootDir.appendingPathComponent("decoy-target.txt", isDirectory: false)
+    try fm.createDirectory(at: symlinkParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let decoyBytes = Data("do-not-touch".utf8)
+    try decoyBytes.write(to: decoyTarget)
+    let symlinkLockURL = ClosedPinArchiveStore.defaultPendingDeletionsLockURL(
+        for: ClosedPinArchiveStore.defaultPendingDeletionsURL(for: symlinkArchive)
+    )
+    try fm.createSymbolicLink(at: symlinkLockURL, withDestinationURL: decoyTarget)
+
+    let symlinkFailures = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let symlinkStore = ClosedPinArchiveStore(
+        directoryURL: symlinkArchive,
+        onDeletionFailure: { _, context, _ in
+            symlinkFailures.withLock { $0.append(context) }
+        }
+    )
+    symlinkStore.push(sampleRecord)
+    #expect(symlinkStore.popLatest() == nil)
+    symlinkStore.clearAll()
+    #expect(symlinkFailures.withLock { $0.contains("openPendingDeletionsLock") })
+    #expect(!fm.fileExists(atPath: symlinkArchive.path))
+    #expect(try Data(contentsOf: decoyTarget) == decoyBytes)
+
+    // 2. Unwritable parent directory (0500) -> lock open fails closed, `body` NEVER runs!
+    let readOnlyParent = rootDir.appendingPathComponent("ro-parent", isDirectory: true)
+    let readOnlyArchive = readOnlyParent.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: readOnlyParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    #expect(readOnlyParent.withUnsafeFileSystemRepresentation { $0.map { chmod($0, 0o500) } ?? -1 } == 0)
+
+    let roFailures = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let roStore = ClosedPinArchiveStore(
+        directoryURL: readOnlyArchive,
+        onDeletionFailure: { _, context, _ in
+            roFailures.withLock { $0.append(context) }
+        }
+    )
+    roStore.push(sampleRecord)
+    #expect(roFailures.withLock { $0.contains("openPendingDeletionsLock") })
+    #expect(!fm.fileExists(atPath: readOnlyArchive.path))
+    #expect(readOnlyParent.withUnsafeFileSystemRepresentation { $0.map { chmod($0, 0o700) } ?? -1 } == 0)
+
+    // 3. Corrupt `.pending-deletes.json` MUST preserve raw on-disk bytes across retry, new delete failure, and clearAll.
+    let corruptParent = rootDir.appendingPathComponent("corrupt-manifest", isDirectory: true)
+    let corruptArchive = corruptParent.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: corruptParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+    let failAllDeletes = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let corruptFailures = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let corruptStore = ClosedPinArchiveStore(
+        directoryURL: corruptArchive,
+        itemRemover: { url in
+            if failAllDeletes.withLock({ $0 }) {
+                throw POSIXError(.EACCES)
+            }
+            try FileManager.default.removeItem(at: url)
+        },
+        onDeletionFailure: { _, context, _ in
+            corruptFailures.withLock { $0.append(context) }
+        }
+    )
+    corruptStore.push(sampleRecord)
+
+    let corruptBytes = Data("{corrupt-pending-deletes-raw-bytes".utf8)
+    try corruptBytes.write(to: corruptStore.pendingDeletionsURL, options: .atomic)
+
+    // Trigger retry, a new deletion failure on popLatest, and clearAll while manifest is corrupt.
+    failAllDeletes.withLock { $0 = true }
+    _ = corruptStore.retryPendingDeletions()
+    _ = corruptStore.popLatest()
+    corruptStore.clearAll()
+
+    let observedCorruptContexts = corruptFailures.withLock { Set($0) }
+    #expect(observedCorruptContexts.contains("decodePendingDeletionsManifest"))
+    #expect(observedCorruptContexts.contains("popPNG"))
+    #expect(fm.fileExists(atPath: corruptStore.pendingDeletionsURL.path))
+    #expect(try Data(contentsOf: corruptStore.pendingDeletionsURL) == corruptBytes)
+
+    // 4. `popLatest` MUST validate read & decode BEFORE deleting on-disk PNG/JSON.
+    let badEntryParent = rootDir.appendingPathComponent("bad-entry", isDirectory: true)
+    let badEntryArchive = badEntryParent.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: badEntryParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+    let badEntryFailures = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let badEntryStore = ClosedPinArchiveStore(
+        directoryURL: badEntryArchive,
+        onDeletionFailure: { _, context, _ in
+            badEntryFailures.withLock { $0.append(context) }
+        }
+    )
+    badEntryStore.push(sampleRecord)
+    let archiveFilesBefore = try fm.contentsOfDirectory(at: badEntryArchive, includingPropertiesForKeys: nil)
+    let jsonFile = try #require(archiveFilesBefore.first { $0.pathExtension == "json" })
+    let pngFile = try #require(archiveFilesBefore.first { $0.pathExtension == "png" })
+    try Data("not-valid-metadata-json".utf8).write(to: jsonFile, options: .atomic)
+
+    #expect(badEntryStore.popLatest() == nil)
+    #expect(badEntryFailures.withLock { $0.contains("popDecodeJSON") })
+    #expect(fm.fileExists(atPath: pngFile.path))
+    #expect(fm.fileExists(atPath: jsonFile.path))
+
+    // 5. `popLatest` MUST decode and validate PNG via ImageIO BEFORE deleting PNG/JSON:
+    //    both truncated PNG bytes AND non-empty bogus bytes with valid JSON MUST preserve both files byte-for-byte.
+    let badPNGParent = rootDir.appendingPathComponent("bad-png-entry", isDirectory: true)
+    let badPNGArchive = badPNGParent.appendingPathComponent("archive", isDirectory: true)
+    try fm.createDirectory(at: badPNGParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+    let badPNGFailures = OSAllocatedUnfairLock<[String]>(initialState: [])
+    let badPNGStore = ClosedPinArchiveStore(
+        directoryURL: badPNGArchive,
+        onDeletionFailure: { _, context, _ in
+            badPNGFailures.withLock { $0.append(context) }
+        }
+    )
+    badPNGStore.push(sampleRecord)
+    let badPNGFiles = try fm.contentsOfDirectory(at: badPNGArchive, includingPropertiesForKeys: nil)
+    let validJSONFile = try #require(badPNGFiles.first { $0.pathExtension == "json" })
+    let targetPNGFile = try #require(badPNGFiles.first { $0.pathExtension == "png" })
+    let originalJSONBytes = try Data(contentsOf: validJSONFile)
+    let originalPNGBytes = try Data(contentsOf: targetPNGFile)
+
+    // 5a. Truncated real PNG + valid JSON -> rejected via ImageIO, both files preserved byte-for-byte.
+    let truncatedPNGBytes = Data(originalPNGBytes.prefix(max(16, originalPNGBytes.count / 2)))
+    try truncatedPNGBytes.write(to: targetPNGFile, options: .atomic)
+    #expect(badPNGStore.popLatest() == nil)
+    #expect(badPNGFailures.withLock { $0.contains("popInvalidPNG") })
+    #expect(try Data(contentsOf: targetPNGFile) == truncatedPNGBytes)
+    #expect(try Data(contentsOf: validJSONFile) == originalJSONBytes)
+
+    // 5b. Non-empty non-PNG bytes + valid JSON -> rejected via ImageIO, both files preserved byte-for-byte.
+    badPNGFailures.withLock { $0.removeAll() }
+    let bogusPNGBytes = Data("not-a-valid-png-payload-12345".utf8)
+    try bogusPNGBytes.write(to: targetPNGFile, options: .atomic)
+    #expect(badPNGStore.popLatest() == nil)
+    #expect(badPNGFailures.withLock { $0.contains("popInvalidPNG") })
+    #expect(try Data(contentsOf: targetPNGFile) == bogusPNGBytes)
+    #expect(try Data(contentsOf: validJSONFile) == originalJSONBytes)
+}
