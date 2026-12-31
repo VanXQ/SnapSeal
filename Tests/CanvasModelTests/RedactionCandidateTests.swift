@@ -555,3 +555,158 @@ import Testing
     doc.redactionCandidates = [infiniteCandidate, nullCandidate, overflowCandidate]
     #expect(doc.applyRedactionCandidates(style: .smartFill) == 0)
 }
+
+@Test func independentHorizontallyOffsetHighRiskCandidatesAreGuardedIndividually() {
+    let docID = UUID()
+    let leftSecret = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "secret_token_a",
+        pixelRect: CGRect(x: 0, y: 100, width: 100, height: 24),
+        severity: .high
+    )
+    let rightSecret = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "secret_token_a_longer",
+        pixelRect: CGRect(x: 60, y: 100, width: 100, height: 24),
+        severity: .high
+    )
+
+    var doc = CanvasDocument(
+        id: docID,
+        baseImageSize: CGSize(width: 400, height: 300),
+        baseScaleFactor: 2.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: leftSecret.pixelRect,
+                    style: .smartFill,
+                    source: .manual,
+                    severity: nil
+                )
+            )
+        ],
+        redactionCandidates: [leftSecret, rightSecret],
+        redactionScanState: .succeeded(documentID: docID, generation: 1)
+    )
+
+    // Left box is 100% covered, right box is only 40% covered (< 60%): export MUST remain blocked.
+    #expect(doc.coverageRatio(of: leftSecret) >= 0.999)
+    #expect(abs(doc.coverageRatio(of: rightSecret) - 0.4) < 1e-6)
+    #expect(doc.evaluateRedactionExportGuard(guardEnabled: true) == .block(.uncoveredHighRisk(count: 1)))
+
+    // Covering the second box as well allows export cleanly.
+    doc.items.append(
+        AnnotationItem(
+            payload: .redaction(
+                rect: rightSecret.pixelRect,
+                style: .smartFill,
+                source: .manual,
+                severity: nil
+            )
+        )
+    )
+    #expect(doc.evaluateRedactionExportGuard(guardEnabled: true) == .allow)
+}
+
+@Test func legacyCanvasDocumentJSONWithoutScanStateDecodesFailClosedAsUnverified() throws {
+    let candidate = RedactionCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")LegacyArchiveToken123456",
+        pixelRect: CGRect(x: 20, y: 30, width: 180, height: 24),
+        severity: .high
+    )
+    let modernDoc = CanvasDocument(
+        baseImageSize: CGSize(width: 600, height: 400),
+        baseScaleFactor: 2.0,
+        redactionCandidates: [candidate]
+    )
+
+    // Strip `redactionScanState` to simulate a legacy archive persisted before PR #2.
+    let encoded = try JSONEncoder().encode(modernDoc)
+    var jsonObject = try #require(
+        try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    )
+    jsonObject.removeValue(forKey: "redactionScanState")
+    let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+
+    let decoded = try JSONDecoder().decode(CanvasDocument.self, from: legacyData)
+    #expect(decoded.id == modernDoc.id)
+    #expect(decoded.redactionCandidates == [candidate])
+    #expect(decoded.redactionScanState == .unverified)
+    #expect(decoded.evaluateRedactionExportGuard(guardEnabled: true) == .block(.scanUnverified))
+}
+
+@Test func mergedCandidateWithOffsetMemberRectsRequiresEveryOriginalMemberToMeetCoverageThreshold() throws {
+    let memberA = CGRect(x: 100, y: 1580, width: 100, height: 20) // [100, 200)
+    let memberB = CGRect(x: 145, y: 1580, width: 100, height: 20) // [145, 245)
+    let merged = RedactionCandidate(
+        ruleID: "kv-secret",
+        label: "Secret",
+        matchedText: "merged_offset_secret",
+        pixelRect: memberA.union(memberB), // [100, 245), width 145
+        severity: .high,
+        memberRects: [memberA, memberB]
+    )
+
+    // Codable round-trip preserves `memberRects`, while legacy JSON without `memberRects` falls back cleanly.
+    let encoded = try JSONEncoder().encode(merged)
+    let decoded = try JSONDecoder().decode(RedactionCandidate.self, from: encoded)
+    #expect(decoded == merged)
+    #expect(decoded.requiredCoverageRects == [memberA, memberB])
+
+    var rawDict = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    rawDict.removeValue(forKey: "memberRects")
+    let legacyData = try JSONSerialization.data(withJSONObject: rawDict)
+    let legacyDecoded = try JSONDecoder().decode(RedactionCandidate.self, from: legacyData)
+    #expect(legacyDecoded.memberRects.isEmpty)
+    #expect(legacyDecoded.requiredCoverageRects == [merged.pixelRect])
+
+    // Masking ONLY memberA `[100, 200)` covers union `[100, 245)` at 100/145 = 68.97% (>= 60%),
+    // yet covers memberB `[145, 245)` at only 55/100 = 55% (< 60%) -> guard MUST strictly block.
+    let docID = UUID()
+    var doc = CanvasDocument(
+        id: docID,
+        baseImageSize: CGSize(width: 600, height: 2000),
+        baseScaleFactor: 2.0,
+        items: [
+            AnnotationItem(
+                payload: .redaction(
+                    rect: memberA,
+                    style: .smartFill,
+                    source: .manual,
+                    severity: nil
+                )
+            )
+        ],
+        redactionCandidates: [merged],
+        redactionScanState: .succeeded(documentID: docID, generation: 1)
+    )
+    #expect(doc.coverageRatio(ofRect: merged.pixelRect) >= 0.68)
+    #expect(abs(doc.coverageRatio(of: merged) - 0.55) < 1e-6)
+    #expect(doc.isCandidateCovered(merged) == false)
+    #expect(doc.evaluateRedactionExportGuard(guardEnabled: true) == .block(.uncoveredHighRisk(count: 1)))
+
+    // Expanding mask to `[100, 206)` brings memberB to 61/100 = 61% (>= 60%) -> guard allows.
+    doc.items = [
+        AnnotationItem(
+            payload: .redaction(
+                rect: CGRect(x: 100, y: 1580, width: 106, height: 20),
+                style: .smartFill,
+                source: .manual,
+                severity: nil
+            )
+        )
+    ]
+    #expect(doc.isCandidateCovered(merged) == true)
+    #expect(doc.evaluateRedactionExportGuard(guardEnabled: true) == .allow)
+
+    // One-click applyRedactionCandidates still masks the full union box, achieving 100% on both members.
+    doc.items = []
+    #expect(doc.applyRedactionCandidates(style: .smartFill) == 1)
+    #expect(doc.coverageRatio(ofRect: memberA) >= 0.999)
+    #expect(doc.coverageRatio(ofRect: memberB) >= 0.999)
+    #expect(doc.evaluateRedactionExportGuard(guardEnabled: true) == .allow)
+}

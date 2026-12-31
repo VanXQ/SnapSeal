@@ -2,6 +2,7 @@ import AppKit
 import CanvasModel
 import CaptureCore
 import CoreGraphics
+import RedactionCore
 import Testing
 @testable import CanvasRender
 
@@ -415,7 +416,11 @@ private func makeMouseEvent(type: NSEvent.EventType, location: CGPoint) throws -
     overlay.delegate = delegate
 
     let selectionRect = CGRect(x: 50, y: 40, width: 120, height: 80)
-    overlay.enterAnnotationEditing(for: selectionRect)
+    overlay.enterAnnotationEditing(
+        for: selectionRect,
+        redactionConfigProvider: { RedactionConfig(enableHighRiskCopyGuard: false) },
+        autoStartRedactionScan: false
+    )
 
     let canvas = try #require(overlay.annotationCanvasView)
     #expect(canvas.mode == .captureSelection)

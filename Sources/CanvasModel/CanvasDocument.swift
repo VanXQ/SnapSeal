@@ -9,6 +9,14 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
     public let matchedText: String
     public let pixelRect: CGRect
     public let severity: RedactionSeverity
+    /// Original per-tile bounding boxes merged into `pixelRect` during cross-band deduplication.
+    /// Empty for unmerged candidates; when non-empty, export coverage checks validate each original
+    /// member rect independently so slight cross-band horizontal offsets cannot dilute coverage.
+    public let memberRects: [CGRect]
+
+    public var requiredCoverageRects: [CGRect] {
+        memberRects.isEmpty ? [pixelRect] : memberRects
+    }
 
     public init(
         id: UUID = UUID(),
@@ -16,7 +24,8 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
         label: String,
         matchedText: String,
         pixelRect: CGRect,
-        severity: RedactionSeverity
+        severity: RedactionSeverity,
+        memberRects: [CGRect] = []
     ) {
         self.id = id
         self.ruleID = ruleID
@@ -24,10 +33,11 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
         self.matchedText = matchedText
         self.pixelRect = pixelRect.standardized
         self.severity = severity
+        self.memberRects = memberRects.map(\.standardized)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, ruleID, label, matchedText, pixelRect, severity
+        case id, ruleID, label, matchedText, pixelRect, severity, memberRects
     }
 
     public init(from decoder: any Decoder) throws {
@@ -38,9 +48,88 @@ public struct RedactionCandidate: Sendable, Equatable, Identifiable, Codable {
             label: try container.decode(String.self, forKey: .label),
             matchedText: try container.decode(String.self, forKey: .matchedText),
             pixelRect: try container.decode(CGRect.self, forKey: .pixelRect),
-            severity: try container.decode(RedactionSeverity.self, forKey: .severity)
+            severity: try container.decode(RedactionSeverity.self, forKey: .severity),
+            memberRects: try container.decodeIfPresent([CGRect].self, forKey: .memberRects) ?? []
         )
     }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(ruleID, forKey: .ruleID)
+        try container.encode(label, forKey: .label)
+        try container.encode(matchedText, forKey: .matchedText)
+        try container.encode(pixelRect, forKey: .pixelRect)
+        try container.encode(severity, forKey: .severity)
+        if !memberRects.isEmpty {
+            try container.encode(memberRects, forKey: .memberRects)
+        }
+    }
+}
+
+/// Explicit fail-closed redaction scan state bound to a `CanvasDocument` base image identity
+/// (`documentID`) and monotonic scan generation.
+public enum RedactionScanState: Sendable, Equatable, Codable {
+    case unverified
+    case pending(documentID: UUID, generation: UInt64)
+    case succeeded(documentID: UUID, generation: UInt64)
+    case failed(documentID: UUID, generation: UInt64, reason: String)
+    case cancelled(documentID: UUID, generation: UInt64)
+
+    public func isVerifiedSucceeded(
+        forDocumentID documentID: UUID,
+        generation: UInt64? = nil
+    ) -> Bool {
+        guard case .succeeded(let boundID, let gen) = self, boundID == documentID else {
+            return false
+        }
+        if let generation {
+            return gen == generation
+        }
+        return true
+    }
+
+    public var isPending: Bool {
+        if case .pending = self { return true }
+        return false
+    }
+
+    public var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+
+    public var isCancelled: Bool {
+        if case .cancelled = self { return true }
+        return false
+    }
+
+    public var generation: UInt64 {
+        switch self {
+        case .unverified:
+            return 0
+        case .pending(_, let gen),
+             .succeeded(_, let gen),
+             .failed(_, let gen, _),
+             .cancelled(_, let gen):
+            return gen
+        }
+    }
+}
+
+/// Specific reason an export (copy/save) is blocked by the fail-closed redaction guard.
+public enum RedactionExportBlockReason: Sendable, Equatable {
+    case uncoveredHighRisk(count: Int)
+    case scanPending
+    case scanFailed
+    case scanCancelled
+    case scanUnverified
+}
+
+/// Unified fail-closed export gate decision shared across editors and desktop pins.
+public enum RedactionExportGuardDecision: Sendable, Equatable {
+    case allow
+    case block(RedactionExportBlockReason)
 }
 
 /// Single source of truth shared between capture editing and desktop pinning.
@@ -52,6 +141,7 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
     public var items: [AnnotationItem]
     public var selectedItemID: UUID?
     public var redactionCandidates: [RedactionCandidate]
+    public var redactionScanState: RedactionScanState
 
     public init(
         id: UUID = UUID(),
@@ -59,7 +149,8 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
         baseScaleFactor: CGFloat,
         items: [AnnotationItem] = [],
         selectedItemID: UUID? = nil,
-        redactionCandidates: [RedactionCandidate] = []
+        redactionCandidates: [RedactionCandidate] = [],
+        redactionScanState: RedactionScanState? = nil
     ) {
         self.id = id
         self.baseImageSize = baseImageSize
@@ -67,22 +158,70 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
         self.items = items
         self.selectedItemID = selectedItemID
         self.redactionCandidates = redactionCandidates
+        if let redactionScanState {
+            self.redactionScanState = redactionScanState
+        } else if !redactionCandidates.isEmpty {
+            self.redactionScanState = .succeeded(documentID: id, generation: 0)
+        } else {
+            self.redactionScanState = .unverified
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, baseImageSize, baseScaleFactor, items, selectedItemID, redactionCandidates
+        case id, baseImageSize, baseScaleFactor, items, selectedItemID, redactionCandidates, redactionScanState
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let candidates = try container.decode([RedactionCandidate].self, forKey: .redactionCandidates)
+        // Legacy archives predating `redactionScanState` cannot prove scan completeness even when
+        // prior `redactionCandidates` are present, so decode missing scan state fail-closed as `.unverified`.
+        let decodedScanState = try container.decodeIfPresent(RedactionScanState.self, forKey: .redactionScanState) ?? .unverified
         self.init(
-            id: try container.decode(UUID.self, forKey: .id),
+            id: id,
             baseImageSize: try container.decode(CGSize.self, forKey: .baseImageSize),
             baseScaleFactor: try container.decode(CGFloat.self, forKey: .baseScaleFactor),
             items: try container.decode([AnnotationItem].self, forKey: .items),
             selectedItemID: try container.decodeIfPresent(UUID.self, forKey: .selectedItemID),
-            redactionCandidates: try container.decode([RedactionCandidate].self, forKey: .redactionCandidates)
+            redactionCandidates: candidates,
+            redactionScanState: decodedScanState
         )
+    }
+
+    /// Evaluates whether exporting (copying/saving) this document is allowed under fail-closed
+    /// redaction guard rules. Scan-state checks strictly precede uncovered-candidate checks so
+    /// stale candidates from a prior generation never downgrade a pending/failed/cancelled scan.
+    public func evaluateRedactionExportGuard(
+        guardEnabled: Bool,
+        expectedGeneration: UInt64? = nil
+    ) -> RedactionExportGuardDecision {
+        guard guardEnabled else {
+            return .allow
+        }
+
+        switch redactionScanState {
+        case .pending:
+            return .block(.scanPending)
+        case .failed:
+            return .block(.scanFailed)
+        case .cancelled:
+            return .block(.scanCancelled)
+        case .unverified:
+            return .block(.scanUnverified)
+        case .succeeded(let boundDocumentID, let generation):
+            guard boundDocumentID == id else {
+                return .block(.scanUnverified)
+            }
+            if let expectedGeneration, generation != expectedGeneration {
+                return .block(.scanPending)
+            }
+            let uncoveredHighCount = uncoveredHighRiskCandidates().count
+            if uncoveredHighCount > 0 {
+                return .block(.uncoveredHighRisk(count: uncoveredHighCount))
+            }
+            return .allow
+        }
     }
 
     public var logicalSize: CGSize {
@@ -143,9 +282,24 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
 
     public static let defaultRedactionCoverageThreshold: CGFloat = 0.60
 
-    /// Exact 2D union coverage ratio (0...1) of `.redaction` items over `candidate.pixelRect`.
+    /// Conservative 2D union coverage ratio (0...1) of `.redaction` items over `candidate`.
+    /// For cross-band merged candidates retaining `memberRects`, returns the minimum coverage
+    /// across all original member rects so partial masking cannot dilute per-member protection.
     public func coverageRatio(of candidate: RedactionCandidate) -> CGFloat {
-        let target = candidate.pixelRect.standardized
+        let targets = candidate.requiredCoverageRects
+        var minimumRatio: CGFloat = 1
+        for targetRect in targets {
+            let ratio = coverageRatio(ofRect: targetRect)
+            if ratio < minimumRatio {
+                minimumRatio = ratio
+            }
+        }
+        return minimumRatio
+    }
+
+    /// Exact 2D union coverage ratio (0...1) of `.redaction` items over a single pixel rect.
+    public func coverageRatio(ofRect rawTarget: CGRect) -> CGFloat {
+        let target = rawTarget.standardized
         guard Self.isValidFinitePositiveRect(target) else { return 0 }
         let targetArea = (target.maxX - target.minX) * (target.maxY - target.minY)
         guard targetArea.isFinite, targetArea > 0 else { return 0 }
@@ -231,13 +385,15 @@ public struct CanvasDocument: Sendable, Equatable, Identifiable, Codable {
         threshold: CGFloat = defaultRedactionCoverageThreshold
     ) -> Bool {
         guard threshold.isFinite else { return false }
-        let ratio = coverageRatio(of: candidate)
-        if threshold <= 0 {
-            return ratio >= 0
+        let tolerance = threshold > 0 ? min(CGFloat(1e-9), threshold * 1e-9) : 0
+        return candidate.requiredCoverageRects.allSatisfy { targetRect in
+            let ratio = coverageRatio(ofRect: targetRect)
+            if threshold <= 0 {
+                return ratio >= 0
+            }
+            guard ratio > 0 else { return false }
+            return ratio + tolerance >= threshold
         }
-        guard ratio > 0 else { return false }
-        let tolerance = min(CGFloat(1e-9), threshold * 1e-9)
-        return ratio + tolerance >= threshold
     }
 
     public func uncoveredCandidates(

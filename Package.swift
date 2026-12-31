@@ -13,6 +13,7 @@ let package = Package(
         .library(name: "SessionIPC", targets: ["SessionIPC"]),
         .library(name: "CanvasModel", targets: ["CanvasModel"]),
         .library(name: "CaptureCore", targets: ["CaptureCore"]),
+        .library(name: "ScrollCaptureCore", targets: ["ScrollCaptureCore"]),
         .library(name: "RedactionCore", targets: ["RedactionCore"]),
         .library(name: "VisionEngine", targets: ["VisionEngine"]),
         .library(name: "PinBoard", targets: ["PinBoard"]),
@@ -31,6 +32,11 @@ let package = Package(
             name: "CaptureCore",
             dependencies: ["CanvasModel"],
             path: "Sources/CaptureCore"
+        ),
+        .target(
+            name: "ScrollCaptureCore",
+            dependencies: ["CanvasModel"],
+            path: "Sources/ScrollCaptureCore"
         ),
         .target(
             name: "RedactionCore",
@@ -54,12 +60,12 @@ let package = Package(
         ),
         .target(
             name: "CanvasRender",
-            dependencies: ["CanvasModel", "CaptureCore", "RedactionCore"],
+            dependencies: ["CanvasModel", "CaptureCore", "ScrollCaptureCore", "RedactionCore"],
             path: "Sources/CanvasRender"
         ),
         .executableTarget(
             name: "SnapSealSession",
-            dependencies: ["SessionIPC", "CanvasModel", "CaptureCore", "PinBoard", "CanvasRender", "RedactionCore"],
+            dependencies: ["SessionIPC", "CanvasModel", "CaptureCore", "ScrollCaptureCore", "PinBoard", "CanvasRender", "RedactionCore"],
             path: "Sources/SnapSealSession",
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -96,13 +102,18 @@ let package = Package(
             path: "Tests/CaptureCoreTests"
         ),
         .testTarget(
+            name: "ScrollCaptureCoreTests",
+            dependencies: ["ScrollCaptureCore", "CanvasModel"],
+            path: "Tests/ScrollCaptureCoreTests"
+        ),
+        .testTarget(
             name: "PinBoardTests",
             dependencies: ["PinBoard", "CanvasModel", "CanvasRender", "RedactionCore", "VisionEngine"],
             path: "Tests/PinBoardTests"
         ),
         .testTarget(
             name: "CanvasRenderTests",
-            dependencies: ["CanvasRender", "CaptureCore", "CanvasModel", "RedactionCore"],
+            dependencies: ["CanvasRender", "CaptureCore", "CanvasModel", "RedactionCore", "ScrollCaptureCore"],
             path: "Tests/CanvasRenderTests"
         ),
         .testTarget(

@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CoreText
 import Foundation
+import os
 import Testing
 import VisionEngine
 @testable import CanvasModel
@@ -311,10 +312,13 @@ private func makeSyntheticColorBlockBacking(width: Int = 160, height: Int = 100)
             ),
             style: .defaultAnnotation
         )
+        let docID = UUID()
         let doc = CanvasDocument(
+            id: docID,
             baseImageSize: backing.pixelSize,
             baseScaleFactor: backing.scaleFactor,
-            items: [item]
+            items: [item],
+            redactionScanState: .succeeded(documentID: docID, generation: 1)
         )
         return PinItem(
             backingStore: backing,
@@ -449,4 +453,265 @@ private func makeSyntheticColorBlockBacking(width: Int = 160, height: Int = 100)
         #expect(pasteboard.string(forType: .string) == sentinelText)
         #expect(hudMessages.count == 3)
     }
+}
+
+// MARK: - 6. Unified Fail-Closed Redaction Guard on Non-Editing Pins & Close/Reopen (S2)
+
+@MainActor
+@Test func pinExportEnforcesUnifiedFailClosedGuardAcrossPendingFailedUncoveredAndReopenLifecycles() async throws {
+    let backing = makeSolidBacking(width: 320, height: 200)
+    let highCandidate = RedactionCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")PinGuardSecret1234567890abcd",
+        pixelRect: CGRect(x: 20, y: 20, width: 180, height: 28),
+        severity: .high
+    )
+
+    let controller = PinBoardController(
+        compositor: { document, backingStore in
+            try CanvasCompositor.render(document: document, backingStore: backingStore)
+        },
+        redactionConfigProvider: {
+            RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true)
+        }
+    )
+
+    let pasteboard = NSPasteboard.withUniqueName()
+    let exportDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealPinGuardExport-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+    defer {
+        PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+        try? FileManager.default.removeItem(at: exportDir)
+    }
+
+    func assertCopyAndSaveBlocked(_ item: PinItem, label: String, allowConfirmedUncovered: Bool = false) async throws {
+        let sentinel = "sentinel-\(label)"
+        pasteboard.clearContents()
+        pasteboard.setString(sentinel, forType: .string)
+
+        let copied = controller.copyCompositedPin(
+            item,
+            pasteboard: pasteboard,
+            allowConfirmedUncoveredSecrets: allowConfirmedUncovered
+        )
+        #expect(copied == false, "Expected copy blocked for \(label)")
+        #expect(pasteboard.data(forType: .png) == nil)
+        #expect(pasteboard.string(forType: .string) == sentinel)
+
+        let savedURL: URL? = await withCheckedContinuation { continuation in
+            controller.saveCompositedPin(
+                item,
+                directory: exportDir,
+                allowConfirmedUncoveredSecrets: allowConfirmedUncovered
+            ) { url in
+                continuation.resume(returning: url)
+            }
+        }
+        #expect(savedURL == nil, "Expected save blocked for \(label)")
+        let files = try FileManager.default.contentsOfDirectory(at: exportDir, includingPropertiesForKeys: nil)
+        #expect(files.isEmpty, "Expected 0 files written for \(label)")
+    }
+
+    // 1. Pinned mid-scan (`.pending`): immediate copy & save strictly blocked (even with allowConfirmedUncovered=true).
+    let pendingDocID = UUID()
+    let pendingDoc = CanvasDocument(
+        id: pendingDocID,
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor,
+        redactionScanState: .pending(documentID: pendingDocID, generation: 1)
+    )
+    let pendingPin = PinItem(
+        backingStore: backing,
+        document: pendingDoc,
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 160, height: 100)
+    )
+    try await assertCopyAndSaveBlocked(pendingPin, label: "pending-scan", allowConfirmedUncovered: true)
+
+    // 2. Pinned with failed scan (`.failed`): immediate copy & save strictly blocked (even with allowConfirmedUncovered=true).
+    let failedDocID = UUID()
+    let failedDoc = CanvasDocument(
+        id: failedDocID,
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor,
+        redactionScanState: .failed(documentID: failedDocID, generation: 1, reason: "Vision worker error")
+    )
+    let failedPin = PinItem(
+        backingStore: backing,
+        document: failedDoc,
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 160, height: 100)
+    )
+    try await assertCopyAndSaveBlocked(failedPin, label: "failed-scan", allowConfirmedUncovered: true)
+
+    // 3. Pinned with succeeded scan + uncovered high-risk secret: non-editing copy & save blocked.
+    let uncoveredDocID = UUID()
+    let uncoveredDoc = CanvasDocument(
+        id: uncoveredDocID,
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor,
+        redactionCandidates: [highCandidate],
+        redactionScanState: .succeeded(documentID: uncoveredDocID, generation: 1)
+    )
+    let uncoveredPin = PinItem(
+        backingStore: backing,
+        document: uncoveredDoc,
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 160, height: 100)
+    )
+    try await assertCopyAndSaveBlocked(uncoveredPin, label: "uncovered-high-risk", allowConfirmedUncovered: false)
+
+    // 4. Close and reopen (both in-memory PinBoardStore and on-disk ClosedPinArchiveStore) preserves
+    //    scan state and continues to enforce the fail-closed export guard!
+    var memoryStore = PinBoardStore()
+    let addedFailed = memoryStore.addPin(
+        backingStore: backing,
+        document: failedDoc,
+        initialOrigin: CGPoint(x: 20, y: 20)
+    )
+    _ = memoryStore.closePin(id: addedFailed.id)
+    let maybeReopenedMemory = memoryStore.reopenLastClosed()
+    let reopenedMemoryFailed = try #require(maybeReopenedMemory)
+    #expect(reopenedMemoryFailed.document.redactionScanState == failedDoc.redactionScanState)
+    try await assertCopyAndSaveBlocked(reopenedMemoryFailed, label: "reopened-memory-failed", allowConfirmedUncovered: true)
+
+    let archiveDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealPinGuardArchive-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: archiveDir) }
+    let archiveStore = ClosedPinArchiveStore(directoryURL: archiveDir)
+    let compressedRecord = try #require(ClosedPinRecord.compress(from: uncoveredPin))
+    archiveStore.push(compressedRecord)
+    let poppedRecord = try #require(archiveStore.popLatest())
+    let reopenedDiskUncovered = try #require(poppedRecord.materializePinItem())
+    #expect(reopenedDiskUncovered.document.redactionScanState == uncoveredDoc.redactionScanState)
+    #expect(reopenedDiskUncovered.document.redactionCandidates == [highCandidate])
+    try await assertCopyAndSaveBlocked(reopenedDiskUncovered, label: "reopened-disk-uncovered", allowConfirmedUncovered: false)
+
+    // 5. Once redacted on verified `.succeeded` scan, copy & save succeed cleanly!
+    var redactedDoc = reopenedDiskUncovered.document
+    #expect(redactedDoc.applyRedactionCandidates(style: .smartFill) == 1)
+    let redactedPin = PinItem(
+        backingStore: backing,
+        document: redactedDoc,
+        lastFrameOnScreen: CGRect(x: 0, y: 0, width: 160, height: 100)
+    )
+    #expect(controller.copyCompositedPin(redactedPin, pasteboard: pasteboard) == true)
+    #expect(PinBoardController.pasteboardPromiseController.hasPendingEntry(for: pasteboard) == true)
+    // Cancel the promise synchronously before awaiting async disk save so concurrent `@MainActor`
+    // tests checking `hasInFlightBackgroundWork` never observe a transient shared pasteboard promise.
+    PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+    let savedURL: URL? = await withCheckedContinuation { continuation in
+        controller.saveCompositedPin(redactedPin, directory: exportDir) { url in
+            continuation.resume(returning: url)
+        }
+    }
+    #expect(savedURL != nil)
+    if let savedURL {
+        #expect(FileManager.default.fileExists(atPath: savedURL.path))
+    }
+}
+
+@MainActor
+@Test func legacyDiskArchiveWithoutScanStateReopensAsUnverifiedAndBlocksExportUntilScanned() async throws {
+    let backing = makeSolidBacking(width: 320, height: 200)
+    let legacyCandidate = RedactionCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")LegacyDiskArchiveSecret1234",
+        pixelRect: CGRect(x: 20, y: 20, width: 180, height: 28),
+        severity: .high
+    )
+    let originalDoc = CanvasDocument(
+        baseImageSize: backing.pixelSize,
+        baseScaleFactor: backing.scaleFactor,
+        redactionCandidates: [legacyCandidate]
+    )
+    let pin = PinItem(
+        backingStore: backing,
+        document: originalDoc,
+        lastFrameOnScreen: CGRect(x: 10, y: 10, width: 160, height: 100)
+    )
+
+    let archiveDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealLegacyArchiveDecode-\(UUID().uuidString)", isDirectory: true)
+    let exportDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SnapSealLegacyArchiveExport-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer {
+        PinBoardController.pasteboardPromiseController.cancelPending(for: pasteboard)
+        pasteboard.releaseGlobally()
+        try? FileManager.default.removeItem(at: archiveDir)
+        try? FileManager.default.removeItem(at: exportDir)
+    }
+
+    let archiveStore = ClosedPinArchiveStore(directoryURL: archiveDir)
+    let record = try #require(ClosedPinRecord.compress(from: pin))
+    archiveStore.push(record)
+
+    // Strip `redactionScanState` from the persisted metadata JSON to simulate a legacy archive.
+    let entries = try FileManager.default.contentsOfDirectory(at: archiveDir, includingPropertiesForKeys: nil)
+    let jsonURL = try #require(entries.first { $0.pathExtension == "json" })
+    let rawJSON = try Data(contentsOf: jsonURL)
+    var rootObj = try #require(try JSONSerialization.jsonObject(with: rawJSON) as? [String: Any])
+    var docObj = try #require(rootObj["document"] as? [String: Any])
+    docObj.removeValue(forKey: "redactionScanState")
+    rootObj["document"] = docObj
+    let strippedJSON = try JSONSerialization.data(withJSONObject: rootObj)
+    try strippedJSON.write(to: jsonURL, options: .atomic)
+
+    // Reopen through ClosedPinArchiveStore -> MUST decode as `.unverified` (NOT `.succeeded`)!
+    let popped = try #require(archiveStore.popLatest())
+    let reopened = try #require(popped.materializePinItem())
+    #expect(reopened.document.redactionCandidates == [legacyCandidate])
+    #expect(reopened.document.redactionScanState == .unverified)
+
+    let controller = PinBoardController(
+        compositor: { document, backingStore in
+            try CanvasCompositor.render(document: document, backingStore: backingStore)
+        },
+        redactionConfigProvider: {
+            RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true)
+        }
+    )
+
+    // Immediate copy & save on reopened legacy pin MUST be strictly blocked (even with allowConfirmedUncovered=true).
+    #expect(
+        controller.copyCompositedPin(
+            reopened,
+            pasteboard: pasteboard,
+            allowConfirmedUncoveredSecrets: true
+        ) == false
+    )
+    let savedURL: URL? = await withCheckedContinuation { continuation in
+        controller.saveCompositedPin(
+            reopened,
+            directory: exportDir,
+            allowConfirmedUncoveredSecrets: true
+        ) { url in
+            continuation.resume(returning: url)
+        }
+    }
+    #expect(savedURL == nil)
+
+    // Opening the reopened legacy pin in `AnnotationCanvasView` MUST automatically trigger a full scan.
+    let scanCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 160, height: 100),
+        backingStore: reopened.backingStore,
+        document: reopened.document,
+        mode: .pinEditing,
+        redactionConfigProvider: { RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true) },
+        redactionScanner: { _, _ in
+            scanCount.withLock { $0 += 1 }
+            return [legacyCandidate]
+        },
+        autoStartRedactionScan: true
+    )
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(scanCount.withLock { $0 } == 1)
+    #expect(canvas.redactionScanState.isVerifiedSucceeded(forDocumentID: reopened.document.id) == true)
+    canvas.teardown()
 }

@@ -907,3 +907,23 @@ private func makePinBacking(width: Int = 400, height: Int = 200, scale: CGFloat 
     #expect(failures.withLock { $0.isEmpty })
     #expect(noSuchFileStore.pendingDeletionPaths().isEmpty)
 }
+
+@Test func clampedInitialZoomKeepsNormalPinsAtOneAndFitsTallScrollingPinsWithinScreenHeight() {
+    let screen = CGRect(x: 0, y: 25, width: 1440, height: 875)
+
+    // Standard screenshot fits inside 80% height -> zoom stays 1.0.
+    #expect(
+        PinBoardController.clampedInitialZoom(
+            forLogicalSize: CGSize(width: 600, height: 500),
+            screenVisibleFrame: screen
+        ) == 1.0
+    )
+
+    // Tall 800 x 6000 pt scrolling capture clamps so displayed height <= 80% of 875 (700 pt).
+    let tallZoom = PinBoardController.clampedInitialZoom(
+        forLogicalSize: CGSize(width: 800, height: 6000),
+        screenVisibleFrame: screen
+    )
+    #expect(tallZoom >= PinItem.minZoom && tallZoom < 1.0)
+    #expect(abs(6000 * tallZoom - 700.0) < 1e-6)
+}

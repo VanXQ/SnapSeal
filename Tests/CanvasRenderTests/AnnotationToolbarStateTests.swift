@@ -350,7 +350,13 @@ private func makeKeyEvent(
 @MainActor
 @Test func canvasKeyboardShortcutsDispatchToolsAndModeSpecificActions() throws {
     let store = makeSolidBackingStore(width: 200, height: 160, scaleFactor: 2.0)
-    let emptyDoc = CanvasDocument(baseImageSize: store.pixelSize, baseScaleFactor: 2.0)
+    let docID = UUID()
+    let emptyDoc = CanvasDocument(
+        id: docID,
+        baseImageSize: store.pixelSize,
+        baseScaleFactor: 2.0,
+        redactionScanState: .succeeded(documentID: docID, generation: 1)
+    )
 
     // Capture selection mode: 1-9 (including 8 toggle), Return -> copy, T -> pin, ⌘S -> save, Esc -> finish
     let captureCanvas = AnnotationCanvasView(

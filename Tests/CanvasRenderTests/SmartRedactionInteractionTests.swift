@@ -3,7 +3,9 @@ import CanvasModel
 import CaptureCore
 import CoreGraphics
 import Foundation
+import os
 import RedactionCore
+import ScrollCaptureCore
 import Testing
 @testable import CanvasRender
 
@@ -696,4 +698,307 @@ private final class RecordingOverlayOCRDelegate: CaptureOverlayViewDelegate {
     #expect(secondaryFrame.minX == secondary.minX + FloatingToolbarPanel.screenEdgeMargin)
     #expect(secondaryFrame.minY == secondaryAnchor.maxY + FloatingToolbarPanel.defaultAnchorGap)
     #expect(secondaryFrame.maxY <= secondary.maxY - FloatingToolbarPanel.screenEdgeMargin)
+}
+
+// MARK: - 6. Fail-Closed Redaction Scan Failure Guard, Tiled Tall Layers & Scroll Capture Toolbar Entry
+
+@MainActor
+@Test func failedRedactionScanTriggersHighRiskGuardRetryAndTiledBaseLayersActivateForTallImages() async throws {
+    struct SimulatedScanFailure: Error {}
+
+    let scanAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    let tallStore = makeSolidBackingStore(width: 400, height: 5000, scaleFactor: 2.0)
+    let tallDoc = CanvasDocument(baseImageSize: tallStore.pixelSize, baseScaleFactor: tallStore.scaleFactor)
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 200, height: 2500),
+        backingStore: tallStore,
+        document: tallDoc,
+        mode: .captureSelection,
+        allowsScrollCapture: true,
+        redactionConfigProvider: { RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true) },
+        redactionScanner: { _, _ in
+            let attempt: Int = scanAttempts.withLock { count in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                throw SimulatedScanFailure()
+            }
+            return []
+        },
+        autoStartRedactionScan: true
+    )
+    let delegate = RecordingSmartCanvasDelegate()
+    canvas.delegate = delegate
+
+    // Tall image (> 4096 px) splits into 2 vertical GPU tile sublayers (4096 + 904).
+    #expect(canvas.baseTileLayerCountForTesting == 2)
+    #expect(canvas.toolbarState.allowsScrollCapture == true)
+
+    // Verify toolbar shows Scroll Capture button strictly when allowsScrollCapture is enabled.
+    let toolbarWithScroll = FloatingToolbarContentView(initialState: canvas.toolbarState)
+    #expect(toolbarWithScroll.isScrollCaptureButtonVisible == true)
+    let toolbarWithoutScroll = FloatingToolbarContentView(
+        initialState: AnnotationToolbarState(mode: .captureSelection, allowsScrollCapture: false)
+    )
+    #expect(toolbarWithoutScroll.isScrollCaptureButtonVisible == false)
+
+    // Wait briefly for initial failing background scan task to finish.
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(canvas.didRedactionScanFail == true)
+    #expect(canvas.toolbarState.didRedactionScanFail == true)
+
+    // Attempting copy while scan failed MUST fail closed and surface scanFailed guard prompt.
+    canvas.requestGuardedCopy()
+    #expect(delegate.copyCount == 0)
+    #expect(
+        canvas.toolbarState.highRiskGuardPrompt
+            == HighRiskGuardPrompt(uncoveredHighRiskCount: 0, pendingAction: .copy, reason: .scanFailed)
+    )
+
+    // Confirming primary guard button retries the scan instead of silently copying unverified pixels.
+    canvas.confirmRedactAndProceed()
+    #expect(delegate.copyCount == 0)
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(canvas.didRedactionScanFail == false)
+    #expect(canvas.toolbarState.highRiskGuardPrompt == nil)
+
+    // Once retry succeeds with 0 uncovered high-risk secrets, copy proceeds cleanly.
+    canvas.requestGuardedCopy()
+    #expect(delegate.copyCount == 1)
+
+    canvas.teardown()
+}
+
+@MainActor
+@Test func failClosedScanStateMachineBlocksCopyAndSaveAcrossPendingFailedRetryAndCancelledScenarios() async throws {
+    struct SimulatedBandFailure: Error {}
+
+    final class ControlledScanner: @unchecked Sendable {
+        enum Mode {
+            case suspend
+            case fail
+            case succeed([RedactionCandidate])
+        }
+
+        private let lock = OSAllocatedUnfairLock<(mode: Mode, waiters: [CheckedContinuation<[RedactionCandidate], Error>])>(
+            initialState: (.suspend, [])
+        )
+
+        func setMode(_ mode: Mode) {
+            lock.withLock { $0.mode = mode }
+        }
+
+        func scan() async throws -> [RedactionCandidate] {
+            let currentMode = lock.withLock { $0.mode }
+            switch currentMode {
+            case .fail:
+                throw SimulatedBandFailure()
+            case .succeed(let candidates):
+                return candidates
+            case .suspend:
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        lock.withLock { $0.waiters.append(continuation) }
+                    }
+                } onCancel: {
+                    let waiters = lock.withLock { state -> [CheckedContinuation<[RedactionCandidate], Error>] in
+                        let w = state.waiters
+                        state.waiters.removeAll()
+                        return w
+                    }
+                    for waiter in waiters {
+                        waiter.resume(throwing: CancellationError())
+                    }
+                }
+            }
+        }
+    }
+
+    let scanner = ControlledScanner()
+    let store = makeSolidBackingStore(width: 400, height: 300, scaleFactor: 2.0)
+
+    // Seed with a stale prior candidate AND an unverified/pending scan state to verify
+    // stale candidates NEVER downgrade `.pending` / `.failed` / `.cancelled` guards.
+    let staleCandidate = makeCandidate(
+        ruleID: "github-token",
+        label: "GitHub Token",
+        matchedText: "\("ghp_")StaleCandidate1234567890abcd",
+        pixelRect: CGRect(x: 20, y: 20, width: 160, height: 24),
+        severity: .high
+    )
+    let doc = CanvasDocument(
+        baseImageSize: store.pixelSize,
+        baseScaleFactor: store.scaleFactor,
+        redactionCandidates: [staleCandidate],
+        redactionScanState: .unverified
+    )
+
+    let canvas = AnnotationCanvasView(
+        frame: CGRect(x: 0, y: 0, width: 200, height: 150),
+        backingStore: store,
+        document: doc,
+        mode: .captureSelection,
+        redactionConfigProvider: { RedactionConfig(defaultStyle: .smartFill, enableHighRiskCopyGuard: true) },
+        redactionScanner: { _, _ in
+            try await scanner.scan()
+        },
+        autoStartRedactionScan: true
+    )
+    let delegate = RecordingSmartCanvasDelegate()
+    canvas.delegate = delegate
+
+    // 1. In-flight initial scan (e.g., second tile suspended): copy, save, Return, Shift+Return ALL blocked.
+    #expect(canvas.isScanningRedactions == true)
+    #expect(canvas.redactionScanState.isPending == true)
+    canvas.requestGuardedCopy()
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanPending)
+    canvas.confirmRedactAndProceed()
+    canvas.confirmProceedWithoutRedacting() // Shift+Return must NOT bypass pending scan
+    canvas.requestGuardedSave()
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanPending)
+    canvas.confirmProceedWithoutRedacting()
+    #expect(delegate.copyCount == 0)
+    #expect(delegate.saveCount == 0)
+
+    // 2. Scan cancelled: copy, save, and Shift+Return ALL blocked (must NOT downgrade to stale candidates).
+    canvas.cancelBackgroundRedactionScan()
+    #expect(canvas.redactionScanState.isCancelled == true)
+    canvas.requestGuardedCopy()
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanCancelled)
+    canvas.confirmProceedWithoutRedacting()
+    canvas.requestGuardedSave()
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanCancelled)
+    canvas.confirmProceedWithoutRedacting()
+    #expect(delegate.copyCount == 0)
+    #expect(delegate.saveCount == 0)
+
+    // 3. Scan fails (with stale prior high-risk candidate still present): MUST surface `.scanFailed`
+    // and strictly block copy, save, and Shift+Return.
+    scanner.setMode(.fail)
+    canvas.startBackgroundRedactionScan()
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(canvas.redactionScanState.isFailed == true)
+    canvas.requestGuardedCopy()
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanFailed)
+    canvas.confirmProceedWithoutRedacting()
+    canvas.requestGuardedSave()
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanFailed)
+    canvas.confirmProceedWithoutRedacting()
+    #expect(delegate.copyCount == 0)
+    #expect(delegate.saveCount == 0)
+
+    // 4. Retry in progress (suspended again): copy, save, and Shift+Return remain strictly blocked.
+    scanner.setMode(.suspend)
+    canvas.confirmRedactAndProceed() // Triggers retry scan -> `.pending`
+    #expect(canvas.redactionScanState.isPending == true)
+    #expect(canvas.toolbarState.highRiskGuardPrompt?.reason == .scanPending)
+    canvas.requestGuardedCopy()
+    canvas.confirmProceedWithoutRedacting()
+    canvas.requestGuardedSave()
+    canvas.confirmProceedWithoutRedacting()
+    #expect(delegate.copyCount == 0)
+    #expect(delegate.saveCount == 0)
+
+    // 5. Final retry succeeds cleanly with 0 high-risk secrets -> copy & save now allowed!
+    scanner.setMode(.succeed([]))
+    canvas.startBackgroundRedactionScan()
+    for _ in 0..<40 where canvas.isScanningRedactions {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(canvas.redactionScanState.isVerifiedSucceeded(forDocumentID: canvas.document.id) == true)
+    canvas.requestGuardedCopy()
+    canvas.requestGuardedSave()
+    #expect(delegate.copyCount == 1)
+    #expect(delegate.saveCount == 1)
+
+    canvas.teardown()
+}
+
+@MainActor
+@Test func scrollCoordinatorOverloadDropAlertBypassesThrottleAndRemainsStickyDuringHighFrequencyUpdates() {
+    let virtualClock = OSAllocatedUnfairLock<CFAbsoluteTime>(initialState: 100.0)
+    let coordinator = ScrollCaptureCoordinator(
+        limits: .default,
+        nowProvider: { virtualClock.withLock { $0 } }
+    )
+
+    var observedAlerts: [ScrollCaptureHUDAlert] = []
+    coordinator.onChromeUpdatedForTesting = { _, alert in
+        observedAlerts.append(alert)
+    }
+
+    let initialProgress = ScrollStitchProgress(
+        widthPx: 800,
+        totalHeightPx: 600,
+        maxHeightPx: 16_384,
+        framesAccepted: 1,
+        topStickyPx: 0,
+        bottomStickyPx: 0,
+        reachedLimit: false,
+        isNearLimit: false
+    )
+    let token = coordinator.beginTestingCaptureSession(initialProgress: initialProgress)
+
+    // 1. Regular append at t = 100.000 updates HUD and arms the 50 ms throttle window.
+    let progress2 = ScrollStitchProgress(
+        widthPx: 800,
+        totalHeightPx: 720,
+        maxHeightPx: 16_384,
+        framesAccepted: 2,
+        topStickyPx: 0,
+        bottomStickyPx: 0,
+        reachedLimit: false,
+        isNearLimit: false
+    )
+    coordinator.handleFrameOutcome(
+        .appended(deltaY: 120, totalHeightPx: 720, reachedLimit: false),
+        progress: progress2,
+        token: token
+    )
+    #expect(observedAlerts == [.none])
+
+    // 2. Backpressure drop arrives ONLY 10 ms later (deep inside the 50 ms regular throttle window):
+    //    MUST bypass throttle and immediately emit `.tooFast`!
+    virtualClock.withLock { $0 = 100.010 }
+    coordinator.handleBackpressureOverload(token: token)
+    #expect(observedAlerts == [.none, .tooFast])
+
+    // 3. Subsequent normal append at t = 100.080 (past 50 ms throttle, still inside sticky window):
+    //    MUST keep `.tooFast` sticky rather than immediately clearing it back to `.none`.
+    virtualClock.withLock { $0 = 100.080 }
+    let progress3 = ScrollStitchProgress(
+        widthPx: 800,
+        totalHeightPx: 840,
+        maxHeightPx: 16_384,
+        framesAccepted: 3,
+        topStickyPx: 0,
+        bottomStickyPx: 0,
+        reachedLimit: false,
+        isNearLimit: false
+    )
+    coordinator.handleFrameOutcome(
+        .appended(deltaY: 120, totalHeightPx: 840, reachedLimit: false),
+        progress: progress3,
+        token: token
+    )
+    #expect(observedAlerts == [.none, .tooFast, .tooFast])
+
+    // 4. Once sticky window expires (t = 101.500), regular append cleanly clears alert to `.none`.
+    virtualClock.withLock { $0 = 101.500 }
+    coordinator.handleFrameOutcome(
+        .appended(deltaY: 120, totalHeightPx: 960, reachedLimit: false),
+        progress: progress3,
+        token: token
+    )
+    #expect(observedAlerts == [.none, .tooFast, .tooFast, .none])
+
+    coordinator.cancelActiveSession(restorePreviousApp: false)
 }

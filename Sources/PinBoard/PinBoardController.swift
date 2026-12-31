@@ -110,6 +110,7 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
     private let closedPinArchiveStore: ClosedPinArchiveStore?
     private let memoryArchiveQueue = DispatchQueue(label: "com.snapseal.closed-pins.memory", qos: .userInitiated)
     private let compositor: ImageCompositor
+    private let redactionConfigProvider: @MainActor () -> RedactionConfig
     private var panelsByID: [UUID: PinPanel] = [:]
     nonisolated(unsafe) private var localZoomEventMonitor: Any?
     nonisolated(unsafe) private var globalZoomEventMonitor: Any?
@@ -168,7 +169,8 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
             closedPinArchiveStore: closedPinArchiveStore,
             compositor: { document, backingStore in
                 try CanvasCompositor.render(document: document, backingStore: backingStore)
-            }
+            },
+            redactionConfigProvider: { RedactionConfigStore.shared.currentResult().config }
         )
     }
 
@@ -176,10 +178,12 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         maxClosedHistory: Int = 10,
         maxClosedHistoryBytes: Int = 32 * 1024 * 1024,
         closedPinArchiveStore: ClosedPinArchiveStore? = nil,
-        compositor: @escaping ImageCompositor
+        compositor: @escaping ImageCompositor,
+        redactionConfigProvider: @escaping @MainActor () -> RedactionConfig = { RedactionConfigStore.shared.currentResult().config }
     ) {
         self.closedPinArchiveStore = closedPinArchiveStore
         self.compositor = compositor
+        self.redactionConfigProvider = redactionConfigProvider
         self.store = PinBoardStore(
             maxClosedHistory: closedPinArchiveStore == nil ? maxClosedHistory : 0,
             maxClosedHistoryBytes: maxClosedHistoryBytes
@@ -240,19 +244,62 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         atGlobalFrame globalFrame: CGRect? = nil
     ) -> UUID {
         let resolvedLogicalSize = Self.resolvedLogicalSize(backingStore: backingStore, document: document)
+        let targetVisibleFrame = Self.targetScreenVisibleFrame(for: globalFrame)
+        let initialZoom = Self.clampedInitialZoom(
+            forLogicalSize: resolvedLogicalSize,
+            screenVisibleFrame: targetVisibleFrame
+        )
+        let displayedSize = CGSize(
+            width: resolvedLogicalSize.width * initialZoom,
+            height: resolvedLogicalSize.height * initialZoom
+        )
         let initialOrigin = Self.resolveInitialOrigin(
             requestedFrame: globalFrame,
-            logicalSize: resolvedLogicalSize
+            logicalSize: displayedSize
         )
 
         let item = store.addPin(
             backingStore: backingStore,
             document: document,
-            initialOrigin: initialOrigin
+            initialOrigin: initialOrigin,
+            initialZoom: initialZoom
         )
         presentPanel(for: item)
         onStateDidChange?()
         return item.id
+    }
+
+    /// Computes an initial zoom factor `<= 1.0` for oversized/tall pins (such as stitched
+    /// scrolling captures) so they fit comfortably within 80% of screen height without clipping off-screen.
+    internal nonisolated static func clampedInitialZoom(
+        forLogicalSize logicalSize: CGSize,
+        screenVisibleFrame: CGRect?
+    ) -> CGFloat {
+        guard let visible = screenVisibleFrame,
+              visible.width > 0, visible.height > 0,
+              logicalSize.width > 0, logicalSize.height > 0 else {
+            return 1.0
+        }
+        let maxW = visible.width * 0.90
+        let maxH = visible.height * 0.80
+        guard logicalSize.width > maxW || logicalSize.height > maxH else {
+            return 1.0
+        }
+        let fitZoom = min(maxW / logicalSize.width, maxH / logicalSize.height)
+        guard fitZoom.isFinite, fitZoom > 0 else { return 1.0 }
+        return min(1.0, max(PinItem.minZoom, fitZoom))
+    }
+
+    private static func targetScreenVisibleFrame(for requestedFrame: CGRect?) -> CGRect? {
+        if let requestedFrame,
+           requestedFrame.width > 0,
+           requestedFrame.height > 0 {
+            let center = CGPoint(x: requestedFrame.midX, y: requestedFrame.midY)
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                return screen.visibleFrame
+            }
+        }
+        return (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
     }
 
     @discardableResult
@@ -681,12 +728,28 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
 
     func pinPanelDidRequestCopy(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
+        if handleInteractiveRedactionGuardIfBlocked(for: item, panel: panel, action: .copy) {
+            return
+        }
         _ = copyCompositedPin(item)
     }
 
     func pinPanelDidRequestSave(_ panel: PinPanel) {
         guard let item = store.pin(for: panel.pinID) else { return }
+        if handleInteractiveRedactionGuardIfBlocked(for: item, panel: panel, action: .save) {
+            return
+        }
         saveCompositedPin(item)
+    }
+
+    func pinPanelDidConfirmGuardedCopy(_ panel: PinPanel) {
+        guard let item = store.pin(for: panel.pinID) else { return }
+        _ = copyCompositedPin(item, allowConfirmedUncoveredSecrets: true)
+    }
+
+    func pinPanelDidConfirmGuardedSave(_ panel: PinPanel) {
+        guard let item = store.pin(for: panel.pinID) else { return }
+        saveCompositedPin(item, allowConfirmedUncoveredSecrets: true)
     }
 
     func pinPanelDidRequestOCR(_ panel: PinPanel) {
@@ -694,11 +757,79 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         runOCRForPin(item)
     }
 
+    /// Evaluates the unified fail-closed redaction export guard for interactive pin shortcuts/menus.
+    /// When blocked, prevents immediate export, opens the pin's editor toolbar (if not already open),
+    /// and displays the exact same fail-closed guard banner inside `AnnotationCanvasView`.
+    private func handleInteractiveRedactionGuardIfBlocked(
+        for item: PinItem,
+        panel: PinPanel,
+        action: HighRiskExportAction
+    ) -> Bool {
+        let decision = evaluatePinExportGuard(for: item, allowConfirmedUncoveredSecrets: false)
+        guard case .block(let reason) = decision else {
+            return false
+        }
+
+        reportRedactionGuardBlocked(reason, action: action == .copy ? "copy" : "save")
+        if !item.isEditing {
+            pinPanelDidToggleEditing(panel)
+        }
+        panel.triggerGuardedExportInEditor(action: action)
+        return true
+    }
+
+    private func evaluatePinExportGuard(
+        for item: PinItem,
+        allowConfirmedUncoveredSecrets: Bool
+    ) -> RedactionExportGuardDecision {
+        let guardEnabled = redactionConfigProvider().enableHighRiskCopyGuard
+        let decision = item.document.evaluateRedactionExportGuard(guardEnabled: guardEnabled)
+        switch decision {
+        case .allow:
+            return .allow
+        case .block(.uncoveredHighRisk) where allowConfirmedUncoveredSecrets:
+            // Only permitted when scan state is verified `.succeeded` for this exact document ID.
+            if item.document.redactionScanState.isVerifiedSucceeded(forDocumentID: item.document.id) {
+                return .allow
+            }
+            return .block(.scanUnverified)
+        case .block(let reason):
+            return .block(reason)
+        }
+    }
+
+    private func reportRedactionGuardBlocked(_ reason: RedactionExportBlockReason, action: String) {
+        let message: String
+        switch reason {
+        case .uncoveredHighRisk(let count):
+            let noun = count == 1 ? "secret" : "secrets"
+            message = "Blocked \(action): \(count) unredacted high-risk \(noun)"
+        case .scanPending:
+            message = "Blocked \(action): redaction scan in progress"
+        case .scanFailed:
+            message = "Blocked \(action): redaction scan failed — retry in editor"
+        case .scanCancelled:
+            message = "Blocked \(action): redaction scan cancelled — retry in editor"
+        case .scanUnverified:
+            message = "Blocked \(action): redaction scan required before export"
+        }
+        onShowHUDMessage?(message, "exclamationmark.shield")
+        NSSound.beep()
+    }
+
     @discardableResult
     internal func copyCompositedPin(
         _ item: PinItem,
-        pasteboard: NSPasteboard = .general
+        pasteboard: NSPasteboard = .general,
+        allowConfirmedUncoveredSecrets: Bool = false
     ) -> Bool {
+        if case .block(let reason) = evaluatePinExportGuard(
+            for: item,
+            allowConfirmedUncoveredSecrets: allowConfirmedUncoveredSecrets
+        ) {
+            reportRedactionGuardBlocked(reason, action: "copy")
+            return false
+        }
         do {
             let composited = try compositor(item.document, item.backingStore)
             Self.copyImageToPasteboardDeferred(composited, pasteboard: pasteboard)
@@ -713,8 +844,17 @@ public final class PinBoardController: NSObject, PinPanelDelegate {
         _ item: PinItem,
         directory: URL? = nil,
         date: Date = Date(),
+        allowConfirmedUncoveredSecrets: Bool = false,
         onComplete: (@MainActor @Sendable (URL?) -> Void)? = nil
     ) {
+        if case .block(let reason) = evaluatePinExportGuard(
+            for: item,
+            allowConfirmedUncoveredSecrets: allowConfirmedUncoveredSecrets
+        ) {
+            reportRedactionGuardBlocked(reason, action: "save")
+            onComplete?(nil)
+            return
+        }
         let composited: ImageBackingStore
         do {
             composited = try compositor(item.document, item.backingStore)

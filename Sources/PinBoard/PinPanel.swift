@@ -142,8 +142,20 @@ protocol PinPanelDelegate: AnyObject {
     func pinPanel(_ panel: PinPanel, didUpdateDocument document: CanvasDocument)
     func pinPanelDidRequestCopy(_ panel: PinPanel)
     func pinPanelDidRequestSave(_ panel: PinPanel)
+    func pinPanelDidConfirmGuardedCopy(_ panel: PinPanel)
+    func pinPanelDidConfirmGuardedSave(_ panel: PinPanel)
     func pinPanelDidRequestOCR(_ panel: PinPanel)
     func pinPanelDidRequestClose(_ panel: PinPanel)
+}
+
+@MainActor
+extension PinPanelDelegate {
+    func pinPanelDidConfirmGuardedCopy(_ panel: PinPanel) {
+        pinPanelDidRequestCopy(panel)
+    }
+    func pinPanelDidConfirmGuardedSave(_ panel: PinPanel) {
+        pinPanelDidRequestSave(panel)
+    }
 }
 
 /// Non-activating floating borderless panel that displays a pinned image across Spaces and full-screen apps.
@@ -239,6 +251,16 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
             canvasView.requestGuardedSave()
         } else {
             pinDelegate?.pinPanelDidRequestSave(self)
+        }
+    }
+
+    func triggerGuardedExportInEditor(action: HighRiskExportAction) {
+        guard let canvasView = annotationCanvasView else { return }
+        switch action {
+        case .copy:
+            canvasView.requestGuardedCopy()
+        case .save:
+            canvasView.requestGuardedSave()
         }
     }
 
@@ -451,12 +473,12 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
 
     func annotationCanvasDidRequestCopy(_ view: AnnotationCanvasView) {
         pinDelegate?.pinPanel(self, didUpdateDocument: view.document)
-        pinDelegate?.pinPanelDidRequestCopy(self)
+        pinDelegate?.pinPanelDidConfirmGuardedCopy(self)
     }
 
     func annotationCanvasDidRequestSave(_ view: AnnotationCanvasView) {
         pinDelegate?.pinPanel(self, didUpdateDocument: view.document)
-        pinDelegate?.pinPanelDidRequestSave(self)
+        pinDelegate?.pinPanelDidConfirmGuardedSave(self)
     }
 
     func annotationCanvasDidRequestPin(_ view: AnnotationCanvasView) {
@@ -511,7 +533,9 @@ final class PinPanel: NSPanel, AnnotationCanvasViewDelegate, FloatingToolbarPane
 
     func toolbarDidRequestSmartRedact() {
         guard let canvasView = annotationCanvasView else { return }
-        if !canvasView.document.uncoveredCandidates().isEmpty {
+        if canvasView.didRedactionScanFail || !canvasView.redactionScanState.isVerifiedSucceeded(forDocumentID: canvasView.document.id) {
+            canvasView.handleSmartRedactShortcut()
+        } else if !canvasView.document.uncoveredCandidates().isEmpty {
             _ = canvasView.applySmartRedaction(forceApply: true)
         } else {
             canvasView.handleSmartRedactShortcut()
