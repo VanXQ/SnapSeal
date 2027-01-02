@@ -86,9 +86,9 @@ public enum VisionWorkerServer {
             }
 
             let header: VisionWorkerRequestHeader
-            let payload: Data
+            let payload: VisionWorkerPayload
             do {
-                (header, payload) = try VisionWorkerCodec.readRequestFrame(from: inputFD)
+                (header, payload) = try VisionWorkerCodec.readRequest(from: inputFD)
             } catch VisionWorkerError.endOfFile {
                 return 0
             } catch {
@@ -111,7 +111,7 @@ public enum VisionWorkerServer {
 
     private static func processRequest(
         header: VisionWorkerRequestHeader,
-        payload: Data
+        payload: VisionWorkerPayload
     ) -> VisionWorkerResponse {
         guard let cgImage = VisionWorkerCodec.makeCGImage(
             from: payload,

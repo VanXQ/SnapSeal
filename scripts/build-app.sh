@@ -58,9 +58,8 @@ BUILD_FLAGS=(
     -Xcc "-DGIT_DESC=\"${GIT_DESC}\""
     -Xlinker -dead_strip
 )
-swift build "${BUILD_FLAGS[@]}" --product "$APP_NAME"
-swift build "${BUILD_FLAGS[@]}" --product "$SESSION_NAME"
-swift build "${BUILD_FLAGS[@]}" --product "$VISION_WORKER_NAME"
+# Build all three executable products in a single SwiftPM dependency graph pass.
+swift build "${BUILD_FLAGS[@]}"
 
 BIN_DIR="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 HOST_BIN="${BIN_DIR}/${APP_NAME}"

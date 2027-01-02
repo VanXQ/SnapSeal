@@ -310,7 +310,7 @@ private final class SessionTestObserver {
     let controller = SessionHostController(
         executableURLProvider: { sessionURL },
         closedPinsDirectoryURL: closedPinsDir,
-        idleTimeoutSeconds: 0.6,
+        idleTimeoutSeconds: 0.25,
         autoCopyProvider: { true }
     )
     defer {
@@ -395,7 +395,7 @@ private final class SessionTestObserver {
     let controller = SessionHostController(
         executableURLProvider: { sessionURL },
         closedPinsDirectoryURL: closedPinsDir,
-        idleTimeoutSeconds: 0.35,
+        idleTimeoutSeconds: 0.12,
         autoCopyProvider: { true }
     )
     defer {
@@ -422,9 +422,9 @@ private final class SessionTestObserver {
     #expect(controller.currentSessionPID == pid1)
     #expect(observer.currentExitCount == exitsBeforeStale)
 
-    // 3. Fire commands right across the 0.35s idle boundary: 100% of pongs MUST arrive with zero drops!
+    // 3. Fire commands right across the 0.12s idle boundary: 100% of pongs MUST arrive with zero drops!
     for seqID in UInt64(10)...UInt64(15) {
-        try? await Task.sleep(nanoseconds: 340_000_000) // right at the 0.35s idle boundary
+        try? await Task.sleep(nanoseconds: 110_000_000) // right at the 0.12s idle boundary
         controller.send(.ping(id: seqID))
         let gotPong = await observer.waitForPong(seqID, timeoutSeconds: 3.0)
         #expect(gotPong == true, "Command ping(\(seqID)) across idle boundary must never be dropped")
