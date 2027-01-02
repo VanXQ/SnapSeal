@@ -117,6 +117,7 @@ internal final class VisionWorkerClient: Sendable {
     private struct State: Sendable {
         var executableURL: URL?
         var idleTimeoutSeconds: TimeInterval = 45
+        var sharedMemoryThresholdBytes: Int = VisionWorkerCodec.sharedMemoryThresholdBytes
         var configEpoch: UInt64 = 0
         var activeHandle: WorkerProcessHandle?
         var nextGeneration: UInt64 = 0
@@ -134,11 +135,16 @@ internal final class VisionWorkerClient: Sendable {
         stateLock.withLock { $0.executableURL != nil }
     }
 
-    func configure(executableURL: URL?, idleTimeoutSeconds: TimeInterval = 45) {
+    func configure(
+        executableURL: URL?,
+        idleTimeoutSeconds: TimeInterval = 45,
+        sharedMemoryThresholdBytes: Int = VisionWorkerCodec.sharedMemoryThresholdBytes
+    ) {
         let handleToClose: WorkerProcessHandle? = stateLock.withLock { state in
             let changed = (state.executableURL != executableURL) || (state.idleTimeoutSeconds != idleTimeoutSeconds)
             state.executableURL = executableURL
             state.idleTimeoutSeconds = max(1, idleTimeoutSeconds)
+            state.sharedMemoryThresholdBytes = max(0, sharedMemoryThresholdBytes)
             state.configEpoch &+= 1
             guard changed || executableURL == nil else { return nil }
             let existing = state.activeHandle
@@ -183,23 +189,28 @@ internal final class VisionWorkerClient: Sendable {
 
     func recognizeText(in backingStore: ImageBackingStore) async throws -> OCRResult {
         try Task.checkCancellation()
-        guard let (rgbaData, bytesPerRow) = VisionWorkerCodec.extractPremultipliedRGBABytes(
-            from: backingStore.cgImage
+        let shmThreshold = stateLock.withLock { $0.sharedMemoryThresholdBytes }
+        guard let prepared = VisionWorkerCodec.extractPremultipliedRGBAPayload(
+            from: backingStore.cgImage,
+            maxEdge: nil,
+            sharedMemoryThreshold: shmThreshold
         ) else {
             throw VisionWorkerError.invalidImageData
         }
+        defer { prepared.payload.cleanup() }
 
         let header = VisionWorkerRequestHeader(
             op: .recognizeText,
-            width: backingStore.cgImage.width,
-            height: backingStore.cgImage.height,
+            width: prepared.width,
+            height: prepared.height,
             scaleFactor: Double(backingStore.scaleFactor),
-            bytesPerRow: bytesPerRow,
+            bytesPerRow: prepared.bytesPerRow,
             config: nil,
-            byteLength: rgbaData.count
+            byteLength: prepared.byteLength,
+            sharedMemoryPath: prepared.payload.sharedMemoryPath
         )
 
-        let response = try await sendRequest(header: header, payload: rgbaData)
+        let response = try await sendRequest(header: header, payload: prepared.payload)
         guard response.ok, let ocrResult = response.ocrResult else {
             throw VisionWorkerError.workerFailed(response.error ?? "Missing OCR result.")
         }
@@ -211,37 +222,41 @@ internal final class VisionWorkerClient: Sendable {
         config: RedactionConfig
     ) async throws -> [RedactionCandidate] {
         try Task.checkCancellation()
-        guard let extracted = VisionWorkerCodec.extractPremultipliedRGBABytes(
+        let shmThreshold = stateLock.withLock { $0.sharedMemoryThresholdBytes }
+        guard let prepared = VisionWorkerCodec.extractPremultipliedRGBAPayload(
             from: backingStore.cgImage,
-            maxEdge: VisionOCRService.defaultScanMaxEdge
+            maxEdge: VisionOCRService.defaultScanMaxEdge,
+            sharedMemoryThreshold: shmThreshold
         ) else {
             throw VisionWorkerError.invalidImageData
         }
+        defer { prepared.payload.cleanup() }
 
         let header = VisionWorkerRequestHeader(
             op: .scanRedaction,
-            width: extracted.width,
-            height: extracted.height,
+            width: prepared.width,
+            height: prepared.height,
             scaleFactor: Double(backingStore.scaleFactor),
-            bytesPerRow: extracted.bytesPerRow,
+            bytesPerRow: prepared.bytesPerRow,
             config: config,
-            byteLength: extracted.data.count,
+            byteLength: prepared.byteLength,
             originalWidth: backingStore.cgImage.width,
-            originalHeight: backingStore.cgImage.height
+            originalHeight: backingStore.cgImage.height,
+            sharedMemoryPath: prepared.payload.sharedMemoryPath
         )
 
-        let response = try await sendRequest(header: header, payload: extracted.data)
+        let response = try await sendRequest(header: header, payload: prepared.payload)
         guard response.ok, let dtos = response.candidates else {
             throw VisionWorkerError.workerFailed(response.error ?? "Missing redaction candidates.")
         }
         return dtos.map { $0.toCandidate() }
     }
 
-    // MARK: - Serialized Pipe RPC
+    // MARK: - Serialized Pipe / Shared-Memory RPC
 
     private func sendRequest(
         header: VisionWorkerRequestHeader,
-        payload: Data
+        payload: VisionWorkerPreparedPayload
     ) async throws -> VisionWorkerResponse {
         try Task.checkCancellation()
         try await serialGate.acquire()
@@ -259,7 +274,7 @@ internal final class VisionWorkerClient: Sendable {
 
     private func performSerializedRPC(
         header: VisionWorkerRequestHeader,
-        payload: Data
+        payload: VisionWorkerPreparedPayload
     ) async throws -> VisionWorkerResponse {
         let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
 
@@ -295,9 +310,11 @@ internal final class VisionWorkerClient: Sendable {
 
     private func executeRPCSync(
         header: VisionWorkerRequestHeader,
-        payload: Data,
+        payload: VisionWorkerPreparedPayload,
         cancelFlag: OSAllocatedUnfairLock<Bool>
     ) -> Result<VisionWorkerResponse, Error> {
+        defer { payload.cleanup() }
+
         if cancelFlag.withLock({ $0 }) {
             return .failure(CancellationError())
         }
@@ -326,7 +343,7 @@ internal final class VisionWorkerClient: Sendable {
             }
 
             do {
-                try VisionWorkerCodec.writeRequestFrame(to: handle.stdinFD, header: header, payload: payload)
+                try VisionWorkerCodec.writeRequest(to: handle.stdinFD, header: header, payload: payload)
                 let response = try VisionWorkerCodec.readResponseFrame(from: handle.stdoutFD)
                 let outcome = finishInFlight(handle: handle, keepAlive: !cancelFlag.withLock({ $0 }))
                 if outcome.wasCancelled || cancelFlag.withLock({ $0 }) {
@@ -346,9 +363,10 @@ internal final class VisionWorkerClient: Sendable {
                     return .failure(CancellationError())
                 }
 
-                // Never retry/respawn if configuration changed or shutdown() was invoked mid-RPC.
+                // Never retry/respawn if configuration changed, shutdown() ran mid-RPC,
+                // or the worker already unlinked a shared-memory payload before failing.
                 let epochUnchanged = stateLock.withLock { $0.configEpoch == startEpoch && $0.executableURL != nil }
-                if wasReused && attempt == 0 && epochUnchanged {
+                if wasReused && attempt == 0 && epochUnchanged && payload.canRetryAfterWorkerExit {
                     continue
                 }
                 return .failure(error)

@@ -457,6 +457,8 @@ private func findCompiledVisionWorkerExecutableURL() -> URL? {
         }
 }
 
+@Suite(.serialized)
+struct StandaloneVisionWorkerIntegrationTests {
 @Test func visionWorkerClientSpawnsStandaloneSnapSealVisionWorkerProcess() async throws {
     let workerURL = try #require(
         findCompiledVisionWorkerExecutableURL(),
@@ -498,4 +500,264 @@ private func findCompiledVisionWorkerExecutableURL() -> URL? {
     )
     #expect(candidates.contains { $0.severity == .high })
     #expect(candidates.contains { $0.ruleID == "email-address" && $0.severity == .medium })
+}
+
+@Test func visionWorkerClientEndToEndSharedMemoryTransportOverStandaloneWorkerLeavesZeroTempFiles() async throws {
+    let workerURL = try #require(
+        findCompiledVisionWorkerExecutableURL(),
+        "Expected compiled SnapSealVisionWorker executable under .build/"
+    )
+
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory
+    let pidPrefix = "\(VisionSharedMemoryRegion.filePrefix)\(getpid())-"
+    func ownShmFiles() -> [String] {
+        let names = (try? fm.contentsOfDirectory(atPath: tmpDir.path)) ?? []
+        return names.filter { $0.hasPrefix(pidPrefix) }
+    }
+
+    let client = VisionWorkerClient()
+    // Lower threshold to 1024 bytes so this end-to-end worker test exercises real mmap zero-copy transport.
+    client.configure(
+        executableURL: workerURL,
+        idleTimeoutSeconds: 5,
+        sharedMemoryThresholdBytes: 1024
+    )
+    defer { client.shutdown() }
+
+    let backing = try renderSyntheticTextImageForWorker(
+        width: 1400,
+        height: 360,
+        lines: [
+            (text: "Token: \("ghp_")SharedMemToken1234567890abcd", x: 60, baselineFromBottom: 230),
+            (text: "Contact: alice@corp.io", x: 60, baselineFromBottom: 100)
+        ],
+        fontName: "Menlo",
+        fontSize: 36
+    )
+
+    let ocrResult = try await VisionOCRService.recognizeText(
+        in: backing,
+        workerClient: client,
+        backend: nil
+    )
+    #expect(ocrResult.fullText.contains("Token"))
+    #expect(ocrResult.fullText.contains("alice@corp.io"))
+    #expect(ownShmFiles().isEmpty)
+
+    let candidates = try await VisionOCRService.scanRedactionCandidates(
+        in: backing,
+        config: .default,
+        workerClient: client,
+        backend: nil
+    )
+    #expect(candidates.contains { $0.ruleID == "github-token" && $0.severity == .high })
+    #expect(candidates.contains { $0.ruleID == "email-address" && $0.severity == .medium })
+    #expect(ownShmFiles().isEmpty)
+}
+}
+
+// MARK: - Zero-Copy Shared-Memory (mmap) Vision IPC Tests
+
+@Test func visionWorkerSharedMemoryRoundTripZeroCopyCGImageAndAutomaticCleanup() throws {
+    let fm = FileManager.default
+    let customTmp = fm.temporaryDirectory.appendingPathComponent(
+        "SnapSealVisionShmRoundTrip-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    try fm.createDirectory(at: customTmp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: customTmp) }
+
+    // 1. Small frame (<= 4 MiB default threshold) stays inline on pipe.
+    let smallBacking = try makeSolidBackingStore(width: 64, height: 64, r: 0x11, g: 0x22, b: 0x33, a: 0xFF)
+    let smallPrepared = try #require(
+        VisionWorkerCodec.extractPremultipliedRGBAPayload(
+            from: smallBacking.cgImage,
+            temporaryDirectory: customTmp
+        )
+    )
+    #expect(smallPrepared.payload.sharedMemoryPath == nil)
+    #expect(smallPrepared.byteLength == 64 * 64 * 4)
+
+    // 2. Large frame (> 4 MiB default threshold: 1280x1024 = 5.24 MiB) switches automatically to 0600 mmap file.
+    let largeBacking = try makeSolidBackingStore(width: 1280, height: 1024, r: 0x45, g: 0x9A, b: 0xE1, a: 0xFF)
+    let referenceBytes = try #require(VisionWorkerCodec.extractPremultipliedRGBABytes(from: largeBacking.cgImage))
+    #expect(referenceBytes.0.count == 1280 * 1024 * 4)
+    #expect(referenceBytes.0.count > VisionWorkerCodec.sharedMemoryThresholdBytes)
+
+    let largePrepared = try #require(
+        VisionWorkerCodec.extractPremultipliedRGBAPayload(
+            from: largeBacking.cgImage,
+            temporaryDirectory: customTmp
+        )
+    )
+    defer { largePrepared.payload.cleanup() }
+
+    let shmPath = try #require(largePrepared.payload.sharedMemoryPath)
+    #expect(fm.fileExists(atPath: shmPath))
+    let attrs = try fm.attributesOfItem(atPath: shmPath)
+    let mode = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
+    #expect((mode & 0o777) == 0o600)
+
+    // Send header-only frame over a real 64 KB POSIX pipe (would deadlock synchronously if 5.24 MB went inline!).
+    let (reqRead, reqWrite) = try makePipe()
+    defer {
+        Darwin.close(reqRead)
+        Darwin.close(reqWrite)
+    }
+
+    let header = VisionWorkerRequestHeader(
+        op: .recognizeText,
+        width: largePrepared.width,
+        height: largePrepared.height,
+        scaleFactor: 2.0,
+        bytesPerRow: largePrepared.bytesPerRow,
+        config: nil,
+        byteLength: largePrepared.byteLength,
+        sharedMemoryPath: shmPath
+    )
+    try VisionWorkerCodec.writeRequest(to: reqWrite, header: header, payload: largePrepared.payload)
+    let (decodedHeader, decodedPayload) = try VisionWorkerCodec.readRequest(
+        from: reqRead,
+        allowedSharedMemoryDirectory: customTmp,
+        unlinkSharedMemoryAfterMap: true
+    )
+
+    #expect(decodedHeader == header)
+    // Worker unlinked the backing file immediately after mmap -> zero orphan temp files on disk!
+    #expect(!fm.fileExists(atPath: shmPath))
+
+    guard case .mappedFile(let mapping) = decodedPayload else {
+        Issue.record("Expected .mappedFile payload for > 4 MiB shared-memory frame")
+        return
+    }
+    #expect(mapping.byteLength == referenceBytes.0.count)
+
+    // Reconstruct zero-copy CGImage backed directly by mmap pointer and verify bit-exact pixel parity.
+    let reconstructed = try #require(
+        VisionWorkerCodec.makeCGImage(
+            from: decodedPayload,
+            width: decodedHeader.width,
+            height: decodedHeader.height,
+            bytesPerRow: decodedHeader.bytesPerRow
+        )
+    )
+    #expect(reconstructed.width == 1280)
+    #expect(reconstructed.height == 1024)
+    let reExtracted = try #require(VisionWorkerCodec.extractPremultipliedRGBABytes(from: reconstructed))
+    #expect(reExtracted.0 == referenceBytes.0)
+
+    // 3. Producer cleanup on unopened region (e.g. cancelled/failed before worker read) removes file cleanly.
+    var scopedPath: String?
+    do {
+        let ephemeral = try #require(
+            VisionWorkerCodec.extractPremultipliedRGBAPayload(
+                from: smallBacking.cgImage,
+                sharedMemoryThreshold: 16,
+                temporaryDirectory: customTmp
+            )
+        )
+        let path = try #require(ephemeral.payload.sharedMemoryPath)
+        scopedPath = path
+        #expect(fm.fileExists(atPath: path))
+    }
+    if let scopedPath {
+        #expect(!fm.fileExists(atPath: scopedPath))
+    }
+    let leftover = try fm.contentsOfDirectory(at: customTmp, includingPropertiesForKeys: nil)
+    #expect(leftover.isEmpty)
+}
+
+@Test func visionWorkerSharedMemoryRejectsSymlinkSizeMismatchHardLinkPrefixAndOutsideTempDirFailClosed() throws {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory.appendingPathComponent(
+        "SnapSealVisionShmSecurity-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    let allowedTmp = rootDir.appendingPathComponent("allowed", isDirectory: true)
+    let outsideDir = rootDir.appendingPathComponent("outside", isDirectory: true)
+    try fm.createDirectory(at: allowedTmp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: rootDir) }
+
+    let payloadBytes = Data(repeating: 0xAB, count: 4096)
+
+    // 1. Symlink inside allowed dir pointing to external decoy -> rejected with ELOOP; decoy untouched.
+    let decoyURL = outsideDir.appendingPathComponent("decoy-secret.bin", isDirectory: false)
+    try payloadBytes.write(to: decoyURL)
+    let symlinkURL = allowedTmp.appendingPathComponent("\(VisionSharedMemoryRegion.filePrefix)symlink-test")
+    try fm.createSymbolicLink(at: symlinkURL, withDestinationURL: decoyURL)
+
+    do {
+        _ = try VisionWorkerCodec.mapSharedMemoryReadOnly(
+            path: symlinkURL.path,
+            expectedByteLength: payloadBytes.count,
+            allowedDirectory: allowedTmp
+        )
+        Issue.record("Expected symlink shared-memory path to be rejected fail-closed")
+    } catch let error as VisionWorkerError {
+        #expect(error == .ioError(ELOOP))
+    }
+    #expect(fm.fileExists(atPath: decoyURL.path))
+    #expect(try Data(contentsOf: decoyURL) == payloadBytes)
+
+    // 2. Exact byte-length mismatch -> rejected fail-closed without unlinking file.
+    let validFileURL = allowedTmp.appendingPathComponent("\(VisionSharedMemoryRegion.filePrefix)size-test")
+    try payloadBytes.write(to: validFileURL)
+    for badLength in [payloadBytes.count - 1, payloadBytes.count + 1] {
+        do {
+            _ = try VisionWorkerCodec.mapSharedMemoryReadOnly(
+                path: validFileURL.path,
+                expectedByteLength: badLength,
+                allowedDirectory: allowedTmp
+            )
+            Issue.record("Expected size mismatch (\(badLength)) to be rejected fail-closed")
+        } catch let error as VisionWorkerError {
+            #expect(error == .invalidImageData)
+        }
+        #expect(fm.fileExists(atPath: validFileURL.path))
+    }
+
+    // 3. Hard link (`st_nlink > 1`) -> rejected fail-closed.
+    let hardLinkURL = allowedTmp.appendingPathComponent("\(VisionSharedMemoryRegion.filePrefix)hardlink-alias")
+    #expect(Darwin.link(validFileURL.path, hardLinkURL.path) == 0)
+    do {
+        _ = try VisionWorkerCodec.mapSharedMemoryReadOnly(
+            path: validFileURL.path,
+            expectedByteLength: payloadBytes.count,
+            allowedDirectory: allowedTmp
+        )
+        Issue.record("Expected multi-link file (st_nlink > 1) to be rejected fail-closed")
+    } catch let error as VisionWorkerError {
+        #expect(error == .invalidImageData)
+    }
+    try fm.removeItem(at: hardLinkURL)
+
+    // 4. Disallowed basename prefix inside allowed dir -> rejected fail-closed.
+    let badPrefixURL = allowedTmp.appendingPathComponent("not-snapseal-prefix.bin")
+    try payloadBytes.write(to: badPrefixURL)
+    do {
+        _ = try VisionWorkerCodec.mapSharedMemoryReadOnly(
+            path: badPrefixURL.path,
+            expectedByteLength: payloadBytes.count,
+            allowedDirectory: allowedTmp
+        )
+        Issue.record("Expected wrong basename prefix to be rejected fail-closed")
+    } catch let error as VisionWorkerError {
+        #expect(error == .invalidImageData)
+    }
+
+    // 5. File outside allowed temp dir even with valid prefix -> rejected fail-closed.
+    let outsideValidPrefixURL = outsideDir.appendingPathComponent("\(VisionSharedMemoryRegion.filePrefix)outside-test")
+    try payloadBytes.write(to: outsideValidPrefixURL)
+    do {
+        _ = try VisionWorkerCodec.mapSharedMemoryReadOnly(
+            path: outsideValidPrefixURL.path,
+            expectedByteLength: payloadBytes.count,
+            allowedDirectory: allowedTmp
+        )
+        Issue.record("Expected file outside allowed temp directory to be rejected fail-closed")
+    } catch let error as VisionWorkerError {
+        #expect(error == .invalidImageData)
+    }
 }
